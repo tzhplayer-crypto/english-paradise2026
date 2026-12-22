@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "WebWorker"],
+    "types": ["@cloudflare/workers-types"],
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "isolatedModules": true,
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true
+  },
+  "include": [
+    "worker/**/*.ts",
+    "server/cfo.ts",
+    "server/cfoAutoApproval.ts",
+    "server/membershipDecision.ts",
+    "server/protectedLessons.ts",
+    "server/telegram.ts",
+    "src/data/defaultSeed.ts",
+    "src/utils/membershipExpiry.ts",
+    "src/types.ts"
+  ],
+  "exclude": ["node_modules", "dist", "dist-worker"]
+}

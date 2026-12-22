@@ -1,0 +1,33 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isVerifiedAdmin() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && (
+          request.auth.token.email == 'tzhplayer6@gmail.com' ||
+          firestore.exists(/databases/ai-studio-47e56bec-009f-4b38-90d4-91910b935708/documents/admins/$(request.auth.uid))
+        );
+    }
+
+    match /membership/{fileName} {
+      allow read: if true;
+      allow write: if isVerifiedAdmin()
+        && request.resource.size < 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
+
+    match /media/{fileName} {
+      allow read: if true;
+      allow write: if isVerifiedAdmin()
+        && request.resource.size < 25 * 1024 * 1024;
+    }
+
+    match /payment-proofs/{fileName} {
+      allow read: if isVerifiedAdmin();
+      allow write: if request.resource != null
+        && request.resource.size < 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
+  }
+}

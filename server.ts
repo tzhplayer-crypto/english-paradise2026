@@ -1,0 +1,3234 @@
+import 'dotenv/config';
+import express from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import multer from 'multer';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import {
+  HttpError,
+  verifyBearerRequest,
+  type VerifiedFirebaseCaller,
+} from './server/auth.ts';
+import {
+  fsCommit,
+  fsGetDoc,
+  fsGetRawDoc,
+  fsListAllRawDocs,
+  fsListDocs,
+  fsQueryDocsByField,
+  resolveCallerMembership,
+  type CommitWriteInput,
+} from './server/firestoreRest.ts';
+import {
+  isProfileExpired,
+  planExpiryTimestampMigration,
+  resolveEffectiveExpiryMs,
+} from './src/utils/membershipExpiry.ts';
+import {
+  getR2SignedDownloadUrl,
+  getR2Status,
+  isR2Configured,
+  putPrivateR2Object,
+} from './server/r2.ts';
+import {
+  getImageKitStatus,
+  getImageKitUploadAuthParams,
+  getSignedImageKitUrl,
+  hasPartialImageKitConfig,
+  isImageKitConfigured,
+  uploadBufferToImageKit,
+} from './server/imagekit.ts';
+import {
+  GMAIL_CALLBACK_PATH,
+  GMAIL_START_PATH,
+  GMAIL_STATE_COOKIE_NAME,
+  clearGmailOAuthError,
+  consumeGmailOAuthHandoffTicket,
+  consumeGmailOAuthState,
+  createGmailOAuthAuthorizationRequest,
+  createGmailOAuthHandoffTicket,
+  disconnectGmailOAuthSession,
+  exchangeGmailAuthCode,
+  getAppBaseUrlFromEnv,
+  getGmailAttachmentBinary,
+  getGmailConfigDiagnostics,
+  getGmailOAuthError,
+  getGmailPaymentMessageDetail,
+  listPaymentNotificationMessages,
+  normalizeRequestHost,
+  parseCookieHeader,
+  recordGmailOAuthError,
+  renderGmailOAuthCallbackHtml,
+} from './server/gmail.ts';
+import {
+  ALLOWED_PAYMENT_IMAGE_EXTENSIONS,
+  ALLOWED_PAYMENT_IMAGE_MIMES,
+  MAX_PAYMENT_SCREENSHOT_BYTES,
+  getEmailSetupDiagnostics,
+  isValidEmailAddress,
+  readServerAdminEmailConfig,
+  resolveAppBaseUrl,
+  sendTestNotificationEmail,
+  validatePaymentScreenshotBuffer,
+  writeServerAdminEmailConfig,
+} from './server/email.ts';
+import {
+  getTelegramStatus,
+  sendPaymentScreenshotToTelegram,
+} from './server/telegram.ts';
+import { getCfoStatus, sendPaymentToCfo } from './server/cfo.ts';
+import {
+  buildMembershipDecisionWrites,
+  computePlanEntitlement,
+} from './server/membershipDecision.ts';
+import {
+  cleanDecisionField,
+  getEffectiveCfoAutoApprovalState,
+  processCfoAutoDecision,
+  setSyncedCfoAutoApprovalEnabled,
+  verifyCfoDecisionSignature,
+  type CfoAutoDecisionPayload,
+} from './server/cfoAutoApproval.ts';
+import {
+  PROTECTED_DEFAULT_LESSONS,
+  PROTECTED_LESSON_PREVIEWS,
+} from './server/protectedLessons.ts';
+import { ALL_SKILL_MODULES, DEFAULT_MEMBERSHIP_PLANS } from './src/data/defaultSeed.ts';
+import type {
+  Lesson,
+  MembershipPlan,
+  MembershipSubscription,
+  MembershipTier,
+  SkillModule,
+  UserProfile,
+} from './src/types.ts';
+
+const IS_VERCEL = process.env.VERCEL === '1' || Boolean(process.env.VERCEL);
+const PORT = Number(process.env.PORT) || 3000;
+const ROOT_DIR = process.cwd();
+const UPLOAD_DIR = IS_VERCEL
+  ? path.resolve('/tmp', 'eclub4u-uploads')
+  : path.resolve(ROOT_DIR, 'uploads');
+const PUBLIC_UPLOAD_DIR = path.resolve(UPLOAD_DIR, 'public');
+const AVATARS_UPLOAD_DIR = path.resolve(UPLOAD_DIR, 'avatars');
+const PRIVATE_UPLOAD_DIR = path.resolve(UPLOAD_DIR, 'private');
+const PRIVATE_LESSONS_DIR = path.resolve(PRIVATE_UPLOAD_DIR, 'lessons');
+const PRIVATE_PROOFS_DIR = path.resolve(PRIVATE_UPLOAD_DIR, 'payment-proofs');
+const PRIVATE_WRITING_DIR = path.resolve(PRIVATE_UPLOAD_DIR, 'writing-attachments');
+
+for (const dir of [
+  UPLOAD_DIR,
+  PUBLIC_UPLOAD_DIR,
+  AVATARS_UPLOAD_DIR,
+  PRIVATE_UPLOAD_DIR,
+  PRIVATE_LESSONS_DIR,
+  PRIVATE_PROOFS_DIR,
+  PRIVATE_WRITING_DIR,
+]) {
+  try {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+  } catch {
+    // Non-fatal in read-only environments
+  }
+}
+
+const MEDIA_SIGNING_SECRET =
+  (process.env.MEDIA_SIGNING_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+
+const ALLOWED_EXTENSIONS = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.gif',
+  '.mp3',
+  '.wav',
+  '.ogg',
+  '.m4a',
+  '.mp4',
+  '.webm',
+  '.pdf',
+  '.txt',
+  '.doc',
+  '.docx',
+]);
+
+const ALLOWED_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
+const ALLOWED_LESSON_AUDIO_EXTENSIONS = new Set(['.mp3', '.wav', '.ogg', '.m4a']);
+
+const ALLOWED_MIME_PREFIXES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'audio/',
+  'video/mp4',
+  'video/webm',
+  'application/pdf',
+  'text/plain',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+];
+
+function isAllowedMime(mime: string): boolean {
+  return ALLOWED_MIME_PREFIXES.some((prefix) =>
+    prefix.endsWith('/') ? mime.startsWith(prefix) : mime === prefix
+  );
+}
+
+function resolveSafePath(baseDir: string, relativeOrName: string): string | null {
+  const safeName = path.basename(relativeOrName);
+  if (!safeName || safeName === '.' || safeName === '..') return null;
+  const resolved = path.resolve(baseDir, safeName);
+  if (!resolved.startsWith(baseDir + path.sep)) {
+    return null;
+  }
+  return resolved;
+}
+
+function resolvePrivateRelPath(relPath: string): string | null {
+  const normalized = relPath.replace(/^\/+/, '');
+  const resolved = path.resolve(PRIVATE_UPLOAD_DIR, normalized);
+  if (!resolved.startsWith(PRIVATE_UPLOAD_DIR + path.sep)) {
+    return null;
+  }
+  return resolved;
+}
+
+const memoryUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 25 * 1024 * 1024,
+  },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!ALLOWED_EXTENSIONS.has(ext) || !isAllowedMime(file.mimetype)) {
+      cb(new Error('Unsupported file type. Allowed: images, audio, video, PDF, and documents.'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+const paymentScreenshotUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_PAYMENT_SCREENSHOT_BYTES,
+    files: 1,
+  },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const mime = (file.mimetype || '').toLowerCase();
+    if (!ALLOWED_PAYMENT_IMAGE_EXTENSIONS.has(ext) && !ALLOWED_PAYMENT_IMAGE_MIMES.has(mime)) {
+      cb(new Error('Payment screenshots must be JPG, JPEG, PNG, or WebP images.'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+function parseOptionalPaymentMultipart(req: Request, res: Response, next: NextFunction) {
+  if (req.is('multipart/form-data')) {
+    paymentScreenshotUpload.single('screenshot')(req, res, (err: unknown) => {
+      if (err) {
+        if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+          res.status(400).json({ error: 'Payment screenshot must be 5 MB or smaller.' });
+          return;
+        }
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid payment screenshot file.',
+        });
+        return;
+      }
+      next();
+    });
+    return;
+  }
+  next();
+}
+
+function inferCategory(mime: string): 'image' | 'audio' | 'video' | 'document' {
+  if (mime.startsWith('image/')) return 'image';
+  if (mime.startsWith('audio/')) return 'audio';
+  if (mime.startsWith('video/')) return 'video';
+  return 'document';
+}
+
+const uploadWindowMs = 15 * 60 * 1000;
+const maxUploadsPerWindow = 60;
+const uploadRateMap = new Map<string, { count: number; resetAt: number }>();
+
+function checkUploadRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = uploadRateMap.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    uploadRateMap.set(ip, { count: 1, resetAt: now + uploadWindowMs });
+    return true;
+  }
+  if (entry.count >= maxUploadsPerWindow) {
+    return false;
+  }
+  entry.count += 1;
+  return true;
+}
+
+const PAYMENT_RATE_WINDOW_MS = 15 * 60 * 1000;
+const MAX_PAYMENT_SUBMITS_PER_WINDOW = 5;
+const MAX_PAYMENT_SUBMITS_PER_IP_WINDOW = 30;
+const PAYMENT_COOLDOWN_MS = 10 * 1000;
+const paymentRateMap = new Map<string, { count: number; resetAt: number; lastAt: number }>();
+const paymentIpRateMap = new Map<string, { count: number; resetAt: number }>();
+const retryEmailRateMap = new Map<string, { count: number; resetAt: number }>();
+const inFlightSubmitUids = new Set<string>();
+const inFlightTelegramIds = new Set<string>();
+
+function checkPaymentSubmitRateLimit(key: string): { allowed: true } | { allowed: false; message: string } {
+  const now = Date.now();
+  const entry = paymentRateMap.get(key);
+  if (!entry || entry.resetAt <= now) {
+    paymentRateMap.set(key, { count: 1, resetAt: now + PAYMENT_RATE_WINDOW_MS, lastAt: now });
+    return { allowed: true };
+  }
+  if (now - entry.lastAt < PAYMENT_COOLDOWN_MS) {
+    return { allowed: false, message: 'Please wait a few seconds before submitting again.' };
+  }
+  if (entry.count >= MAX_PAYMENT_SUBMITS_PER_WINDOW) {
+    return {
+      allowed: false,
+      message: 'Too many payment submissions in a short period. Please wait 15 minutes or check your pending status.',
+    };
+  }
+  entry.count += 1;
+  entry.lastAt = now;
+  return { allowed: true };
+}
+
+function checkPaymentIpRateLimit(ip: string): { allowed: true } | { allowed: false; message: string } {
+  const now = Date.now();
+  const entry = paymentIpRateMap.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    paymentIpRateMap.set(ip, { count: 1, resetAt: now + PAYMENT_RATE_WINDOW_MS });
+    return { allowed: true };
+  }
+  if (entry.count >= MAX_PAYMENT_SUBMITS_PER_IP_WINDOW) {
+    return {
+      allowed: false,
+      message: 'Too many payment submissions from this network in a short period. Please wait 15 minutes.',
+    };
+  }
+  entry.count += 1;
+  return { allowed: true };
+}
+
+function checkEmailRetryRateLimit(subId: string): boolean {
+  const now = Date.now();
+  const entry = retryEmailRateMap.get(subId);
+  if (!entry || entry.resetAt <= now) {
+    retryEmailRateMap.set(subId, { count: 1, resetAt: now + PAYMENT_RATE_WINDOW_MS });
+    return true;
+  }
+  if (entry.count >= 4) {
+    return false;
+  }
+  entry.count += 1;
+  return true;
+}
+
+interface SignedMediaPayload {
+  provider: 'local' | 'r2' | 'imagekit';
+  key: string;
+  uid: string;
+  exp: number;
+}
+
+function createSignedMediaToken(
+  provider: 'local' | 'r2' | 'imagekit',
+  key: string,
+  uid: string,
+  ttlMs = 15 * 60 * 1000
+): string {
+  const payload: SignedMediaPayload = {
+    provider,
+    key,
+    uid,
+    exp: Date.now() + ttlMs,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', MEDIA_SIGNING_SECRET)
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifySignedMediaToken(token: string): SignedMediaPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, providedSig] = parts;
+  if (!encoded || !providedSig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', MEDIA_SIGNING_SECRET)
+    .update(encoded)
+    .digest('base64url');
+
+  const a = Buffer.from(providedSig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SignedMediaPayload;
+    if (
+      !parsed ||
+      (parsed.provider !== 'local' && parsed.provider !== 'r2' && parsed.provider !== 'imagekit') ||
+      typeof parsed.key !== 'string' ||
+      typeof parsed.exp !== 'number' ||
+      parsed.exp <= Date.now()
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function signLessonAssetUrl(rawUrl: string | undefined, uid: string): string {
+  if (!rawUrl) return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith('#')) return trimmed;
+
+  if (trimmed.startsWith('ik://')) {
+    const filePath = trimmed.slice('ik://'.length);
+    const token = createSignedMediaToken('imagekit', filePath, uid);
+    return `/api/media/access?token=${encodeURIComponent(token)}`;
+  }
+
+  if (trimmed.startsWith('r2://')) {
+    const key = trimmed.slice('r2://'.length);
+    const token = createSignedMediaToken('r2', key, uid);
+    return `/api/media/access?token=${encodeURIComponent(token)}`;
+  }
+
+  if (trimmed.startsWith('/api/private/lessons/')) {
+    const filename = path.basename(trimmed);
+    const token = createSignedMediaToken('local', `lessons/${filename}`, uid);
+    return `/api/media/access?token=${encodeURIComponent(token)}`;
+  }
+
+  return trimmed;
+}
+
+function signLessonForApprovedCaller(lesson: Lesson, uid: string): Lesson {
+  return {
+    ...lesson,
+    audioUrl: lesson.audioUrl ? signLessonAssetUrl(lesson.audioUrl, uid) : lesson.audioUrl,
+    videoUrl: lesson.videoUrl ? signLessonAssetUrl(lesson.videoUrl, uid) : lesson.videoUrl,
+    downloadableDocs: (lesson.downloadableDocs || []).map((doc) => ({
+      ...doc,
+      url: signLessonAssetUrl(doc.url, uid),
+    })),
+  };
+}
+
+function mergeLessonsById(defaults: Lesson[], remote: Lesson[]): Lesson[] {
+  const map = new Map<string, Lesson>();
+  for (const item of defaults) map.set(item.id, item);
+  for (const item of remote) map.set(item.id, item);
+  return Array.from(map.values()).sort((a, b) => a.order - b.order);
+}
+
+function isValidFirestoreId(raw: string): boolean {
+  return /^[a-zA-Z0-9_-]{1,128}$/.test(raw);
+}
+
+function buildWorksheetText(lesson: Lesson): string {
+  const lines: string[] = [
+    `ECLUB4U — LESSON WORKSHEET & STUDY GUIDE`,
+    `============================================================`,
+    `Title: ${lesson.title}`,
+    `Module: ${lesson.module.toUpperCase()} | Level: ${lesson.levelName}`,
+    `Estimated Duration: ${lesson.durationMinutes} minutes`,
+    ``,
+    `SUMMARY`,
+    lesson.summary,
+    ``,
+  ];
+
+  if (lesson.contentBlocks.passage) {
+    lines.push(`READING PASSAGE`, lesson.contentBlocks.passage, ``);
+  }
+  if (lesson.contentBlocks.transcript) {
+    lines.push(`AUDIO TRANSCRIPT`, lesson.contentBlocks.transcript, ``);
+  }
+  if (lesson.contentBlocks.grammarRuleTitle || lesson.contentBlocks.grammarExplanation) {
+    lines.push(
+      `GRAMMAR FOCUS: ${lesson.contentBlocks.grammarRuleTitle || 'Core Rule'}`,
+      lesson.contentBlocks.grammarExplanation || '',
+      ``
+    );
+  }
+  if (lesson.contentBlocks.speakingPrompt) {
+    lines.push(`SPEAKING TASK`, lesson.contentBlocks.speakingPrompt, ``);
+  }
+  if (lesson.contentBlocks.writingPrompt) {
+    lines.push(`WRITING PROMPT`, lesson.contentBlocks.writingPrompt, ``);
+  }
+  if (lesson.contentBlocks.vocabulary && lesson.contentBlocks.vocabulary.length > 0) {
+    lines.push(`KEY VOCABULARY`);
+    for (const v of lesson.contentBlocks.vocabulary) {
+      lines.push(`- ${v.term} (${v.partOfSpeech}): ${v.definition}`);
+      if (v.example) lines.push(`  Example: "${v.example}"`);
+    }
+    lines.push(``);
+  }
+  if (lesson.contentBlocks.tips && lesson.contentBlocks.tips.length > 0) {
+    lines.push(`STUDY TIPS`);
+    for (const tip of lesson.contentBlocks.tips) {
+      lines.push(`* ${tip}`);
+    }
+    lines.push(``);
+  }
+
+  return lines.join('\n');
+}
+
+interface AuthedRequest extends Request {
+  verifiedCaller?: VerifiedFirebaseCaller;
+}
+
+async function requireAuthMiddleware(req: Request, res: Response, next: NextFunction) {
+  try {
+    const caller = await verifyBearerRequest(req);
+    (req as AuthedRequest).verifiedCaller = caller;
+    next();
+  } catch (err) {
+    if (err instanceof HttpError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    res.status(401).json({ error: 'Authentication required.' });
+  }
+}
+
+let cachedAppPromise: Promise<express.Express> | null = null;
+export async function createServerApp(): Promise<express.Express> {
+  if (cachedAppPromise) return cachedAppPromise;
+  cachedAppPromise = (async () => {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '2mb' }));
+
+  // Explicitly block unauthenticated static access to private directories
+  app.use('/uploads/private', (_req: Request, res: Response) => {
+    res.status(403).json({ error: 'Private files require verified authorization.' });
+  });
+
+  // Serve only explicit public/avatar upload folders without directory listing or MIME sniffing
+  const safeStaticOpts = {
+    dotfiles: 'deny' as const,
+    index: false,
+    setHeaders: (res: Response) => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+    },
+  };
+  app.use('/uploads/public', express.static(PUBLIC_UPLOAD_DIR, safeStaticOpts));
+  app.use('/uploads/avatars', express.static(AVATARS_UPLOAD_DIR, safeStaticOpts));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    const r2Status = getR2Status();
+    const imagekitStatus = getImageKitStatus();
+    const gmailDiagnostics = getGmailConfigDiagnostics();
+    res.json({
+      ok: true,
+      service: 'eclub4u',
+      r2Configured: isR2Configured(),
+      r2Status,
+      imagekitConfigured: imagekitStatus.configured,
+      imagekitStatus,
+      telegram: getTelegramStatus(),
+      cfo: getCfoStatus(),
+      emailConfigured: gmailDiagnostics.readyToSend,
+      gmailConfigured: gmailDiagnostics.readyToRead,
+      gmailSendConfigured: gmailDiagnostics.readyToSend,
+      gmailReadScopeGranted: gmailDiagnostics.readScopeGranted,
+      gmailSendScopeGranted: gmailDiagnostics.sendScopeGranted,
+      gmailReconnectRequired: gmailDiagnostics.reconnectRequired,
+      gmailClientIdConfigured: gmailDiagnostics.clientIdConfigured,
+      gmailClientSecretConfigured: gmailDiagnostics.clientSecretConfigured,
+      gmailCredentialsConfigured: gmailDiagnostics.credentialsConfigured,
+      gmailStatus: gmailDiagnostics.status,
+    });
+  });
+
+  // Public metadata-only catalog (never contains transcripts, passages, exercises, or private media)
+  app.get('/api/lessons-catalog', (_req: Request, res: Response) => {
+    res.json({
+      lessons: PROTECTED_LESSON_PREVIEWS.filter((l) => l.isPublished),
+    });
+  });
+
+  // Authoritative server-side membership status derived directly from Firestore
+  app.get('/api/membership/status', requireAuthMiddleware, async (req: Request, res: Response) => {
+    try {
+      const caller = (req as AuthedRequest).verifiedCaller!;
+      const membership = await resolveCallerMembership(caller);
+      res.json({
+        uid: membership.uid,
+        email: membership.email,
+        membershipStatus: membership.membershipStatus,
+        isExpired: membership.isExpired,
+        activePlanId: membership.activePlanId,
+        activePlanName: membership.activePlanName,
+        membershipExpiresAt: membership.membershipExpiresAt,
+        allowedModules: membership.allowedModules,
+        isAdmin: membership.isAdmin,
+        isTeacher: membership.isTeacher,
+        hasLessonAccess: membership.hasLessonAccess,
+        r2Configured: isR2Configured(),
+        r2Status: getR2Status(),
+      });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      const message = err instanceof Error ? err.message : 'Unable to verify membership status.';
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Authenticated & scoped file uploads (no unauthenticated writes; private scopes protected)
+  app.post(
+    '/api/upload',
+    (req: Request, res: Response, next: NextFunction) => {
+      const clientIp = req.ip || 'unknown';
+      if (!checkUploadRateLimit(clientIp)) {
+        res.status(429).json({ error: 'Too many uploads. Please wait a few minutes and try again.' });
+        return;
+      }
+      next();
+    },
+    requireAuthMiddleware,
+    memoryUpload.single('file'),
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        if (!req.file || req.file.size === 0) {
+          res.status(400).json({ error: 'No non-empty file provided.' });
+          return;
+        }
+
+        const membership = await resolveCallerMembership(caller);
+        const rawScope = String(req.body?.scope || req.query?.scope || '').trim();
+        const scope =
+          rawScope === 'public' ||
+          rawScope === 'avatar' ||
+          rawScope === 'lesson-media' ||
+          rawScope === 'payment-qr' ||
+          rawScope === 'payment-proof' ||
+          rawScope === 'writing-attachment'
+            ? rawScope
+            : '';
+
+        if (!scope) {
+          res.status(400).json({ error: 'A valid upload scope is required.' });
+          return;
+        }
+
+        if (scope === 'public' && !membership.isAdmin) {
+          res.status(403).json({ error: 'Only administrators can upload public website assets.' });
+          return;
+        }
+
+        if (scope === 'payment-qr' && !membership.isAdmin) {
+          res.status(403).json({ error: 'Only administrators can upload payment QR images.' });
+          return;
+        }
+
+        if (scope === 'lesson-media' && !membership.isAdmin && !membership.isTeacher) {
+          res.status(403).json({ error: 'Only administrators or instructors can upload lesson media.' });
+          return;
+        }
+
+        if (scope === 'writing-attachment' && !membership.hasLessonAccess) {
+          res.status(403).json({ error: 'Lifetime Membership approval is required for writing attachments.' });
+          return;
+        }
+
+        const ext = path.extname(req.file.originalname).toLowerCase();
+        if (scope === 'payment-proof') {
+          res.status(400).json({
+            error:
+              'Payment screenshots are processed in memory and attached directly to the admin Gmail email upon payment submission.',
+          });
+          return;
+        }
+
+        if (scope === 'avatar') {
+          if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) {
+            res.status(400).json({ error: 'Profile pictures must be JPG, PNG, WebP, or GIF images.' });
+            return;
+          }
+          if (req.file.size > 5 * 1024 * 1024) {
+            res.status(400).json({ error: 'Profile picture must be 5 MB or smaller.' });
+            return;
+          }
+          const avatarName = `${caller.uid.slice(0, 12)}-${Date.now()}-${crypto.randomUUID()}${ext}`;
+          const dest = resolveSafePath(AVATARS_UPLOAD_DIR, avatarName);
+          if (!dest) {
+            res.status(400).json({ error: 'Invalid upload path.' });
+            return;
+          }
+          await fs.promises.writeFile(dest, req.file.buffer);
+          res.json({
+            url: `/uploads/avatars/${avatarName}`,
+            filename: req.file.originalname,
+            storedName: avatarName,
+            mimeType: req.file.mimetype,
+            sizeBytes: req.file.size,
+            category: 'image',
+            storageProvider: 'server-public',
+          });
+          return;
+        }
+
+        const uniqueName = `${caller.uid.slice(0, 12)}-${Date.now()}-${crypto.randomUUID()}${ext}`;
+
+        if (scope === 'payment-qr') {
+          if (
+            !ALLOWED_IMAGE_EXTENSIONS.has(ext) ||
+            !req.file.mimetype.toLowerCase().startsWith('image/')
+          ) {
+            res.status(400).json({ error: 'Payment QR codes must be JPG, PNG, WebP, or GIF images.' });
+            return;
+          }
+          if (req.file.size > 10 * 1024 * 1024) {
+            res.status(400).json({ error: 'Payment QR image must be 10 MB or smaller.' });
+            return;
+          }
+          if (hasPartialImageKitConfig()) {
+            res.status(500).json({
+              error:
+                'ImageKit configuration is incomplete. Set IMAGEKIT_URL_ENDPOINT, IMAGEKIT_PUBLIC_KEY, and IMAGEKIT_PRIVATE_KEY on the server.',
+            });
+            return;
+          }
+          if (isImageKitConfigured()) {
+            try {
+              const ikResult = await uploadBufferToImageKit({
+                buffer: req.file.buffer,
+                fileName: uniqueName,
+                mimeType: req.file.mimetype,
+                folder: '/eclub4u/payment-qr',
+                isPrivateFile: false,
+                tags: ['payment-qr'],
+              });
+              res.json({
+                url: ikResult.url,
+                filename: req.file.originalname,
+                storedName: path.basename(ikResult.filePath),
+                fileId: ikResult.fileId,
+                filePath: ikResult.filePath,
+                mimeType: req.file.mimetype,
+                sizeBytes: req.file.size,
+                category: 'image',
+                storageProvider: 'imagekit',
+              });
+              return;
+            } catch (ikErr) {
+              console.error('[upload] ImageKit payment-qr upload failed', {
+                message: ikErr instanceof Error ? ikErr.message.slice(0, 240) : 'Unknown error',
+              });
+              res.status(502).json({
+                error:
+                  ikErr instanceof Error
+                    ? `ImageKit payment QR upload failed: ${ikErr.message}`
+                    : 'ImageKit payment QR upload failed.',
+              });
+              return;
+            }
+          }
+
+          const dest = resolveSafePath(PUBLIC_UPLOAD_DIR, uniqueName);
+          if (!dest) {
+            res.status(400).json({ error: 'Invalid upload path.' });
+            return;
+          }
+          await fs.promises.writeFile(dest, req.file.buffer);
+          res.json({
+            url: `/uploads/public/${uniqueName}`,
+            filename: req.file.originalname,
+            storedName: uniqueName,
+            mimeType: req.file.mimetype,
+            sizeBytes: req.file.size,
+            category: 'image',
+            storageProvider: 'server-public',
+          });
+          return;
+        }
+
+        if (scope === 'public') {
+          const dest = resolveSafePath(PUBLIC_UPLOAD_DIR, uniqueName);
+          if (!dest) {
+            res.status(400).json({ error: 'Invalid upload path.' });
+            return;
+          }
+          await fs.promises.writeFile(dest, req.file.buffer);
+          res.json({
+            url: `/uploads/public/${uniqueName}`,
+            filename: req.file.originalname,
+            storedName: uniqueName,
+            mimeType: req.file.mimetype,
+            sizeBytes: req.file.size,
+            category: inferCategory(req.file.mimetype),
+            storageProvider: 'server-public',
+          });
+          return;
+        }
+
+        // Lesson audio files use ImageKit private storage when configured (never silently falling back to disk on error)
+        const isLessonAudio =
+          scope === 'lesson-media' &&
+          (ALLOWED_LESSON_AUDIO_EXTENSIONS.has(ext) ||
+            req.file.mimetype.toLowerCase().startsWith('audio/'));
+
+        if (isLessonAudio) {
+          if (hasPartialImageKitConfig()) {
+            res.status(500).json({
+              error:
+                'ImageKit configuration is incomplete. Set IMAGEKIT_URL_ENDPOINT, IMAGEKIT_PUBLIC_KEY, and IMAGEKIT_PRIVATE_KEY on the server.',
+            });
+            return;
+          }
+          if (isImageKitConfigured()) {
+            try {
+              const ikResult = await uploadBufferToImageKit({
+                buffer: req.file.buffer,
+                fileName: uniqueName,
+                mimeType: req.file.mimetype,
+                folder: '/eclub4u/lesson-audio',
+                isPrivateFile: true,
+                tags: ['lesson-audio'],
+              });
+              const normalizedFilePath = ikResult.filePath.replace(/^\/+/, '');
+              res.json({
+                url: `ik://${normalizedFilePath}`,
+                filename: req.file.originalname,
+                storedName: path.basename(ikResult.filePath),
+                fileId: ikResult.fileId,
+                filePath: ikResult.filePath,
+                mimeType: req.file.mimetype,
+                sizeBytes: req.file.size,
+                category: 'audio',
+                storageProvider: 'imagekit',
+              });
+              return;
+            } catch (ikErr) {
+              console.error('[upload] ImageKit lesson-audio upload failed', {
+                message: ikErr instanceof Error ? ikErr.message.slice(0, 240) : 'Unknown error',
+              });
+              res.status(502).json({
+                error:
+                  ikErr instanceof Error
+                    ? `ImageKit lesson audio upload failed: ${ikErr.message}`
+                    : 'ImageKit lesson audio upload failed.',
+              });
+              return;
+            }
+          }
+        }
+
+        // Private scopes: use Cloudflare R2 if configured, else isolated private disk directory (lesson-media & writing-attachment only)
+        if (isR2Configured()) {
+          const r2Folder = scope === 'lesson-media' ? 'lessons' : 'writing-attachments';
+          const objectKey = `${r2Folder}/${uniqueName}`;
+          await putPrivateR2Object(objectKey, req.file.buffer, req.file.mimetype);
+          const apiUrl =
+            scope === 'lesson-media'
+              ? `r2://${objectKey}`
+              : `/api/private/writing-attachments/r2-${encodeURIComponent(uniqueName)}`;
+
+          res.json({
+            url: apiUrl,
+            filename: req.file.originalname,
+            storedName: uniqueName,
+            mimeType: req.file.mimetype,
+            sizeBytes: req.file.size,
+            category: inferCategory(req.file.mimetype),
+            storageProvider: 'cloudflare-r2',
+          });
+          return;
+        }
+
+        const targetDir = scope === 'lesson-media' ? PRIVATE_LESSONS_DIR : PRIVATE_WRITING_DIR;
+        const dest = resolveSafePath(targetDir, uniqueName);
+        if (!dest) {
+          res.status(400).json({ error: 'Invalid private upload path.' });
+          return;
+        }
+        await fs.promises.writeFile(dest, req.file.buffer);
+
+        const privateUrl =
+          scope === 'lesson-media'
+            ? `/api/private/lessons/${uniqueName}`
+            : `/api/private/writing-attachments/${uniqueName}`;
+
+        res.json({
+          url: privateUrl,
+          filename: req.file.originalname,
+          storedName: uniqueName,
+          mimeType: req.file.mimetype,
+          sizeBytes: req.file.size,
+          category: inferCategory(req.file.mimetype),
+          storageProvider: 'server-private',
+        });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        const message = err instanceof Error ? err.message : 'Upload failed.';
+        res.status(status).json({ error: message });
+      }
+    }
+  );
+
+  // Authenticated ImageKit upload signature endpoint (Admin or Instructor only; never exposes private key)
+  app.get(
+    '/api/admin/imagekit/auth',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin && !membership.isTeacher) {
+          res.status(403).json({
+            error: 'Only administrators or instructors can request ImageKit upload signatures.',
+          });
+          return;
+        }
+        if (!isImageKitConfigured()) {
+          res.status(503).json({
+            error:
+              'ImageKit is not configured on this server. Set IMAGEKIT_URL_ENDPOINT, IMAGEKIT_PUBLIC_KEY, and IMAGEKIT_PRIVATE_KEY.',
+          });
+          return;
+        }
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.json(getImageKitUploadAuthParams());
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        res.status(status).json({
+          error: err instanceof Error ? err.message : 'Unable to generate ImageKit upload auth.',
+        });
+      }
+    }
+  );
+
+  // Student payment proof submission -> validates 5MB screenshot in memory, saves pending request in Firestore, sends screenshot directly to Telegram Group
+  app.post(
+    '/api/payments/submit',
+    requireAuthMiddleware,
+    parseOptionalPaymentMultipart,
+    async (req: Request, res: Response) => {
+      let lockedUid: string | null = null;
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const clientIp = req.ip || 'unknown';
+        const uidRate = checkPaymentSubmitRateLimit(`uid:${caller.uid}`);
+        if (!uidRate.allowed) {
+          res.status(429).json({ error: uidRate.message });
+          return;
+        }
+        const ipRate = checkPaymentIpRateLimit(clientIp);
+        if (!ipRate.allowed) {
+          res.status(429).json({ error: ipRate.message });
+          return;
+        }
+
+        if (inFlightSubmitUids.has(caller.uid)) {
+          res.status(409).json({ error: 'Your payment submission is already being processed. Please wait.' });
+          return;
+        }
+        inFlightSubmitUids.add(caller.uid);
+        lockedUid = caller.uid;
+
+        const membership = await resolveCallerMembership(caller);
+
+        if (membership.hasLessonAccess && membership.profile?.lifetimeAccess && !membership.isAdmin) {
+          res.status(400).json({ error: 'Your Lifetime Membership is already active.' });
+          return;
+        }
+        if (membership.membershipStatus === 'pending' && !membership.isAdmin) {
+          res.status(409).json({ error: 'Your payment is already waiting for admin approval.' });
+          return;
+        }
+        if (membership.profile?.pendingSubscriptionId && !membership.isAdmin) {
+          const pendingSub = await fsGetDoc<MembershipSubscription>(
+            'membershipSubscriptions',
+            membership.profile.pendingSubscriptionId,
+            caller.idToken
+          ).catch(() => null);
+          if (pendingSub && pendingSub.status === 'pending_verification') {
+            res.status(409).json({ error: 'Your upgrade payment is already waiting for admin approval.' });
+            return;
+          }
+        }
+
+        const body = (req.body || {}) as Record<string, unknown>;
+        const fullName = String(body.fullName || '').trim().slice(0, 120);
+        const email = String(body.email || caller.email || '').trim().slice(0, 200);
+        const transactionId = String(body.transactionId || '').trim().slice(0, 200);
+        const paymentDate = String(body.paymentDate || '').trim().slice(0, 40);
+        const paymentMethod = String(body.paymentMethod || '').trim().slice(0, 120);
+        const requestedPlanId = isValidFirestoreId(String(body.planId || ''))
+          ? String(body.planId)
+          : 'plan_lifetime';
+
+        if (!fullName || !email || !paymentDate) {
+          res.status(400).json({
+            error: 'Full name, email, and payment date are required.',
+          });
+          return;
+        }
+        if (!isValidEmailAddress(email)) {
+          res.status(400).json({ error: 'Please provide a valid email address.' });
+          return;
+        }
+
+        // Validate uploaded screenshot strictly in memory (JPG, JPEG, PNG, WebP up to 5 MB with magic-byte check)
+        if (!req.file) {
+          res.status(400).json({
+            error: 'Please upload your payment screenshot (JPG, JPEG, PNG, or WebP, max 5 MB).',
+          });
+          return;
+        }
+
+        const check = validatePaymentScreenshotBuffer(
+          req.file.buffer,
+          req.file.originalname,
+          req.file.mimetype
+        );
+        if (!check.valid) {
+          res.status(400).json({ error: check.error });
+          return;
+        }
+        const screenshotSha256 = crypto
+          .createHash('sha256')
+          .update(req.file.buffer)
+          .digest('hex');
+        const validatedImage = {
+          buffer: req.file.buffer,
+          filename: path.basename(req.file.originalname || `receipt${check.ext}`).slice(0, 180),
+          mimeType: check.normalizedMime,
+          ext: check.ext,
+          sizeBytes: req.file.size,
+          sha256: screenshotSha256,
+        };
+
+        // Prevent duplicate submissions (by pending status, duplicate screenshot hash, or duplicate transaction ID)
+        const normalizedTx = transactionId.toLowerCase();
+        const existingSubs = await fsQueryDocsByField<MembershipSubscription>(
+          'membershipSubscriptions',
+          'userId',
+          caller.uid,
+          caller.idToken,
+          50
+        ).catch(() => []);
+
+        if (!membership.isAdmin) {
+          const existingPending = existingSubs.find(
+            (item) => item.status === 'pending_verification'
+          );
+          if (existingPending) {
+            res.status(409).json({
+              error: 'Your payment is already waiting for admin approval.',
+            });
+            return;
+          }
+        }
+
+        if (normalizedTx) {
+          const duplicateTx = existingSubs.find(
+            (item) =>
+              item.status !== 'rejected' &&
+              String(item.transactionId || item.paymentReference || '').trim().toLowerCase() ===
+                normalizedTx
+          );
+          if (duplicateTx) {
+            res.status(409).json({
+              error: 'This Transaction ID has already been submitted for verification.',
+            });
+            return;
+          }
+        }
+
+        const duplicateScreenshot = existingSubs.find(
+          (item) =>
+            item.status !== 'rejected' &&
+            typeof item.screenshotSha256 === 'string' &&
+            item.screenshotSha256 === screenshotSha256
+        );
+        if (duplicateScreenshot) {
+          res.status(409).json({
+            error: 'This payment screenshot has already been submitted for verification.',
+          });
+          return;
+        }
+
+        // Authoritative plan lookup: prefer persisted Firestore plan doc, fallback to default plan catalog
+        let resolvedPlan: MembershipPlan | null = null;
+        try {
+          resolvedPlan = await fsGetDoc<MembershipPlan>(
+            'membershipPlans',
+            requestedPlanId,
+            caller.idToken
+          );
+        } catch {
+          resolvedPlan = null;
+        }
+        const fallbackPlan =
+          DEFAULT_MEMBERSHIP_PLANS.find((p) => p.id === requestedPlanId) || null;
+        if (!resolvedPlan && !fallbackPlan) {
+          res.status(400).json({ error: 'Selected membership plan was not found.' });
+          return;
+        }
+        const authoritativePlan: MembershipPlan = {
+          ...(fallbackPlan || DEFAULT_MEMBERSHIP_PLANS[2]),
+          ...(resolvedPlan || {}),
+        };
+        if (authoritativePlan.isPublished === false) {
+          res.status(400).json({ error: 'This membership plan is currently disabled.' });
+          return;
+        }
+
+        const planId = authoritativePlan.id;
+        const planName = (authoritativePlan.name || 'Membership Plan').trim().slice(0, 100);
+        const amount = Math.max(0, Number(authoritativePlan.priceAmount ?? 10000));
+        const currency = (authoritativePlan.currency || 'MMK').trim().slice(0, 16);
+        const durationDays =
+          typeof authoritativePlan.durationDays === 'number' && !Number.isNaN(authoritativePlan.durationDays)
+            ? Math.max(0, Math.min(36500, Math.round(authoritativePlan.durationDays)))
+            : fallbackPlan?.durationDays ?? 0;
+        const durationLabel = (authoritativePlan.durationLabel || '').trim().slice(0, 100);
+        const planAllowedModules =
+          Array.isArray(authoritativePlan.allowedModules) && authoritativePlan.allowedModules.length > 0
+            ? authoritativePlan.allowedModules.filter((m): m is SkillModule =>
+                ALL_SKILL_MODULES.includes(m)
+              )
+            : [...ALL_SKILL_MODULES];
+
+        if (Number.isNaN(amount) || amount < 0 || amount > 100000000) {
+          res.status(400).json({ error: 'Invalid payment amount.' });
+          return;
+        }
+
+        // Screenshots are NEVER stored on server disk, Firebase Storage, R2, or sent to Gmail — delivered directly to Telegram Group from memory
+        const subId = `sub_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        const submittedAtIso = new Date().toISOString();
+
+        const subFields: Record<string, unknown> = {
+          id: subId,
+          userId: caller.uid,
+          userEmail: email,
+          userName: fullName,
+          fullName,
+          planId,
+          planName,
+          billingType: authoritativePlan.billingType === 'recurring' ? 'recurring' : 'one_time',
+          billingCycle: 'one_time',
+          durationDays,
+          durationLabel,
+          allowedModules: planAllowedModules,
+          amount,
+          currency,
+          paymentVerified: false,
+          ...(transactionId ? { paymentReference: transactionId, transactionId } : {}),
+          paymentDate,
+          screenshotAttached: false,
+          screenshotSha256: validatedImage.sha256,
+          screenshotStorageMode: 'telegram-group',
+          screenshotFilename: validatedImage.filename,
+          screenshotMimeType: validatedImage.mimeType,
+          screenshotSizeBytes: validatedImage.sizeBytes,
+          telegramNotificationStatus: 'pending',
+          status: 'pending_verification',
+        };
+        if (paymentMethod) subFields.paymentMethod = paymentMethod;
+
+        const writes: CommitWriteInput[] = [
+          {
+            collection: 'membershipSubscriptions',
+            docId: subId,
+            fields: subFields,
+            serverTimestampFields: ['createdAt', 'updatedAt'],
+            mustExist: false,
+          },
+        ];
+
+        const keepApprovedForUpgrade = Boolean(
+          membership.profile?.membershipStatus === 'approved' && !membership.isExpired
+        );
+        const userWriteBranch: 'create' | 'update-keep-approved' | 'update-set-pending' =
+          !membership.profile
+            ? 'create'
+            : keepApprovedForUpgrade
+              ? 'update-keep-approved'
+              : 'update-set-pending';
+
+        if (membership.profile) {
+          writes.push({
+            collection: 'users',
+            docId: caller.uid,
+            fields: keepApprovedForUpgrade
+              ? {
+                  pendingSubscriptionId: subId,
+                }
+              : {
+                  membershipStatus: 'pending',
+                  pendingSubscriptionId: subId,
+                },
+            updateMaskPaths: keepApprovedForUpgrade
+              ? ['pendingSubscriptionId']
+              : ['membershipStatus', 'pendingSubscriptionId'],
+            serverTimestampFields: ['updatedAt'],
+            mustExist: true,
+          });
+        } else {
+          writes.push({
+            collection: 'users',
+            docId: caller.uid,
+            fields: {
+              uid: caller.uid,
+              displayName: fullName,
+              email: caller.email || email,
+              role: 'student',
+              membershipTier: 'free',
+              membershipStatus: 'pending',
+              lifetimeAccess: false,
+              pendingSubscriptionId: subId,
+            },
+            serverTimestampFields: ['createdAt', 'updatedAt'],
+            mustExist: false,
+          });
+        }
+
+        try {
+          await fsCommit(writes, caller.idToken);
+        } catch (commitErr) {
+          if (commitErr instanceof HttpError && commitErr.status === 403) {
+            const failedChecks: string[] = [];
+            const validIdRe = /^[a-zA-Z0-9_\-]{1,128}$/;
+
+            // Zero-PII check of membershipSubscriptions create payload
+            const subRequired = [
+              'id',
+              'userId',
+              'userEmail',
+              'planId',
+              'planName',
+              'billingType',
+              'amount',
+              'currency',
+              'paymentVerified',
+              'status',
+            ];
+            const subAllowed = new Set([
+              'id',
+              'userId',
+              'userEmail',
+              'userName',
+              'fullName',
+              'planId',
+              'planName',
+              'billingType',
+              'billingCycle',
+              'durationDays',
+              'durationLabel',
+              'allowedModules',
+              'amount',
+              'currency',
+              'paymentVerified',
+              'paymentReference',
+              'transactionId',
+              'paymentDate',
+              'screenshotUrl',
+              'screenshotFilename',
+              'screenshotMimeType',
+              'screenshotSizeBytes',
+              'screenshotAttached',
+              'screenshotSha256',
+              'screenshotStorageMode',
+              'telegramNotificationStatus',
+              'telegramNotificationSentAt',
+              'telegramMessageId',
+              'telegramNotificationError',
+              'telegramChatType',
+              'emailNotificationStatus',
+              'emailNotificationSentAt',
+              'emailNotificationId',
+              'emailNotificationError',
+              'emailNotificationRecipient',
+              'paymentMethod',
+              'verifiedBy',
+              'verifiedByUid',
+              'verifiedAt',
+              'rejectionReason',
+              'status',
+              'createdAt',
+              'updatedAt',
+            ]);
+            for (const k of subRequired) {
+              if (!(k in subFields)) failedChecks.push(`sub.missing:${k}`);
+            }
+            for (const k of Object.keys(subFields)) {
+              if (!subAllowed.has(k)) failedChecks.push(`sub.unexpected:${k}`);
+            }
+            if (!validIdRe.test(String(subFields.id || ''))) failedChecks.push('sub.invalid:id');
+            if (!validIdRe.test(String(subFields.userId || ''))) failedChecks.push('sub.invalid:userId');
+            if (!validIdRe.test(String(subFields.planId || ''))) failedChecks.push('sub.invalid:planId');
+            if (typeof subFields.planName !== 'string' || subFields.planName.length < 1 || subFields.planName.length > 100) {
+              failedChecks.push('sub.invalid:planName');
+            }
+            if (typeof subFields.userEmail !== 'string' || subFields.userEmail.length < 3 || subFields.userEmail.length > 200) {
+              failedChecks.push('sub.invalid:userEmail');
+            }
+            if (typeof subFields.currency !== 'string' || subFields.currency.length < 1 || subFields.currency.length > 16) {
+              failedChecks.push('sub.invalid:currency');
+            }
+            if (typeof subFields.amount !== 'number' || Number.isNaN(subFields.amount) || subFields.amount < 0 || subFields.amount > 100000000) {
+              failedChecks.push('sub.invalid:amount');
+            }
+            if (typeof subFields.screenshotFilename !== 'string' || subFields.screenshotFilename.length > 200) {
+              failedChecks.push('sub.invalid:screenshotFilename');
+            }
+
+            // Zero-PII check of existing users/{uid} document shape (raw REST value types)
+            const userRequired = ['uid', 'displayName', 'email', 'role', 'membershipTier', 'createdAt', 'updatedAt'];
+            const userAllowed = new Set([
+              'uid',
+              'displayName',
+              'email',
+              'photoURL',
+              'role',
+              'membershipTier',
+              'membershipStatus',
+              'lifetimeAccess',
+              'lifetimeActivatedAt',
+              'membershipExpiresAt',
+              'membershipExpiresAtTs',
+              'activePlanId',
+              'activePlanName',
+              'allowedModules',
+              'pendingSubscriptionId',
+              'approvedByAdminId',
+              'currentLevel',
+              'bio',
+              'learningGoal',
+              'preferredModule',
+              'levelTestScore',
+              'enrolledCourseIds',
+              'themePreference',
+              'createdAt',
+              'updatedAt',
+            ]);
+            const rawUserFields = membership.profile
+              ? await fsGetRawDoc('users', caller.uid, caller.idToken).catch(() => null)
+              : null;
+            if (membership.profile && rawUserFields) {
+              const rawKeys = Object.keys(rawUserFields);
+              const valType = (v: Record<string, unknown> | undefined) =>
+                v ? Object.keys(v)[0] || 'unknown' : 'missing';
+              for (const k of userRequired) {
+                if (!(k in rawUserFields)) failedChecks.push(`user.missing:${k}`);
+              }
+              for (const k of rawKeys) {
+                if (!userAllowed.has(k)) failedChecks.push(`user.unexpected:${k}`);
+                const t = valType(rawUserFields[k] as Record<string, unknown>);
+                if (t === 'nullValue' && k !== 'membershipExpiresAtTs') failedChecks.push(`user.null:${k}`);
+              }
+              if (valType(rawUserFields.createdAt as Record<string, unknown>) !== 'timestampValue') {
+                failedChecks.push(`user.createdAtType:${valType(rawUserFields.createdAt as Record<string, unknown>)}`);
+              }
+              if (valType(rawUserFields.updatedAt as Record<string, unknown>) !== 'timestampValue') {
+                failedChecks.push(`user.updatedAtType:${valType(rawUserFields.updatedAt as Record<string, unknown>)}`);
+              }
+              const dispVal = (rawUserFields.displayName as { stringValue?: string } | undefined)?.stringValue;
+              if (typeof dispVal !== 'string' || dispVal.length < 1 || dispVal.length > 120) {
+                failedChecks.push(`user.invalid:displayName(len=${typeof dispVal === 'string' ? dispVal.length : -1})`);
+              }
+              const emailVal = (rawUserFields.email as { stringValue?: string } | undefined)?.stringValue;
+              if (typeof emailVal !== 'string' || emailVal.length < 3 || emailVal.length > 200) {
+                failedChecks.push('user.invalid:email');
+              }
+              const uidVal = (rawUserFields.uid as { stringValue?: string } | undefined)?.stringValue;
+              if (!uidVal || !validIdRe.test(uidVal) || uidVal !== caller.uid) {
+                failedChecks.push('user.invalid:uid');
+              }
+              const roleVal = (rawUserFields.role as { stringValue?: string } | undefined)?.stringValue;
+              if (!roleVal || !['student', 'teacher', 'admin'].includes(roleVal)) {
+                failedChecks.push(`user.invalid:role(${roleVal || 'missing'})`);
+              }
+              const tierVal = (rawUserFields.membershipTier as { stringValue?: string } | undefined)?.stringValue;
+              if (!tierVal || !['free', 'lifetime', 'plus', 'pro'].includes(tierVal)) {
+                failedChecks.push(`user.invalid:membershipTier(${tierVal || 'missing'})`);
+              }
+              const statusVal = (rawUserFields.membershipStatus as { stringValue?: string } | undefined)?.stringValue;
+              if (statusVal && !['inactive', 'pending', 'approved', 'rejected'].includes(statusVal)) {
+                failedChecks.push(`user.invalid:membershipStatus(${statusVal})`);
+              }
+              if (userWriteBranch === 'update-set-pending' && statusVal === 'pending' && !membership.isAdmin) {
+                failedChecks.push('user.transition:already_pending');
+              }
+              if (userWriteBranch === 'update-set-pending' && statusVal === 'approved') {
+                const expVal = (rawUserFields.membershipExpiresAt as { stringValue?: string } | undefined)?.stringValue;
+                const expTsVal = (rawUserFields.membershipExpiresAtTs as { timestampValue?: string } | undefined)?.timestampValue;
+                if (!expVal && !expTsVal) failedChecks.push('user.transition:approved_without_expiry');
+              }
+              const prefMod = (rawUserFields.preferredModule as { stringValue?: string } | undefined)?.stringValue;
+              if (
+                'preferredModule' in rawUserFields &&
+                (!prefMod || !['listening', 'reading', 'speaking', 'writing', 'grammar'].includes(prefMod))
+              ) {
+                failedChecks.push('user.invalid:preferredModule');
+              }
+              const themePref = (rawUserFields.themePreference as { stringValue?: string } | undefined)?.stringValue;
+              if (
+                'themePreference' in rawUserFields &&
+                (!themePref || !['light', 'dark', 'system'].includes(themePref))
+              ) {
+                failedChecks.push('user.invalid:themePreference');
+              }
+              const mods = (rawUserFields.allowedModules as { arrayValue?: { values?: Record<string, unknown>[] } } | undefined)?.arrayValue?.values;
+              if ('allowedModules' in rawUserFields) {
+                if (!Array.isArray(mods)) failedChecks.push('user.invalid:allowedModules_not_list');
+                else if (mods.length > 10) failedChecks.push('user.invalid:allowedModules_len');
+                else if (mods.length > 0 && !('stringValue' in mods[0])) {
+                  failedChecks.push('user.invalid:allowedModules_item_type');
+                }
+              }
+              const enrolled = (rawUserFields.enrolledCourseIds as { arrayValue?: { values?: Record<string, unknown>[] } } | undefined)?.arrayValue?.values;
+              if ('enrolledCourseIds' in rawUserFields) {
+                if (!Array.isArray(enrolled)) failedChecks.push('user.invalid:enrolledCourseIds_not_list');
+                else if (enrolled.length > 50) failedChecks.push('user.invalid:enrolledCourseIds_len');
+                else if (enrolled.length > 0 && !('stringValue' in enrolled[0])) {
+                  failedChecks.push('user.invalid:enrolledCourseIds_item_type');
+                }
+              }
+            } else if (!membership.profile) {
+              const createEmail = caller.email || email;
+              if (fullName.length < 1 || fullName.length > 120) failedChecks.push('userCreate.invalid:displayName');
+              if (createEmail.length < 3 || createEmail.length > 200) failedChecks.push('userCreate.invalid:email');
+              if (!validIdRe.test(caller.uid)) failedChecks.push('userCreate.invalid:uid');
+            }
+
+            const diagSummary = {
+              branch: userWriteBranch,
+              isAdmin: membership.isAdmin,
+              isTeacher: membership.isTeacher,
+              emailVerified: caller.emailVerified,
+              provider: caller.signInProvider || 'none',
+              profileStatus: membership.profile?.membershipStatus || (membership.profile ? 'absent' : 'no-doc'),
+              failedChecks: failedChecks.slice(0, 12),
+            };
+            console.error('[payments/submit] 403-diagnosis ' + JSON.stringify(diagSummary));
+
+            const hint =
+              failedChecks.length > 0
+                ? ` [checks: ${failedChecks.slice(0, 6).join(', ')}]`
+                : ` [branch: ${userWriteBranch}, status: ${diagSummary.profileStatus}]`;
+            throw new HttpError(403, `${commitErr.message}${hint}`);
+          }
+          throw commitErr;
+        }
+
+        // Deliver screenshot directly from memory to the configured Telegram Group (never Gmail, never disk/R2/Storage)
+        let telegramSent = false;
+        let telegramStatus: 'sent' | 'failed' = 'failed';
+        let telegramMessageId = '';
+        let telegramErrorMsg = '';
+
+        if (!inFlightTelegramIds.has(subId)) {
+          inFlightTelegramIds.add(subId);
+          try {
+            const tgResult = await sendPaymentScreenshotToTelegram({
+              subscriptionId: subId,
+              studentName: fullName,
+              studentUid: caller.uid,
+              studentEmail: email,
+              planName,
+              durationLabel: durationLabel || undefined,
+              amount,
+              currency,
+              paymentMethod: paymentMethod || undefined,
+              paymentDate,
+              submittedAt: submittedAtIso,
+              screenshotBuffer: validatedImage.buffer,
+              screenshotFilename: validatedImage.filename,
+              screenshotMimeType: validatedImage.mimeType,
+            });
+
+            if (tgResult.ok) {
+              telegramSent = true;
+              telegramStatus = 'sent';
+              telegramMessageId = tgResult.messageId || '';
+              await fsCommit(
+                [
+                  {
+                    collection: 'membershipSubscriptions',
+                    docId: subId,
+                    fields: {
+                      telegramNotificationStatus: 'sent',
+                      telegramNotificationSentAt: new Date().toISOString(),
+                      telegramMessageId,
+                      telegramChatType: tgResult.chatType || '',
+                      telegramNotificationError: '',
+                      screenshotAttached: true,
+                    },
+                    updateMaskPaths: [
+                      'telegramNotificationStatus',
+                      'telegramNotificationSentAt',
+                      'telegramMessageId',
+                      'telegramChatType',
+                      'telegramNotificationError',
+                      'screenshotAttached',
+                    ],
+                    serverTimestampFields: ['updatedAt'],
+                    mustExist: true,
+                  },
+                ],
+                caller.idToken
+              ).catch(() => {});
+            } else {
+              telegramErrorMsg = tgResult.error || 'Unable to deliver payment screenshot to Telegram.';
+              console.warn('[payments/submit] Telegram screenshot delivery failed', {
+                subscriptionId: subId,
+                planId,
+                httpStatus: tgResult.httpStatus ?? null,
+                retryable: Boolean(tgResult.retryable),
+                reason: telegramErrorMsg.slice(0, 220),
+              });
+              await fsCommit(
+                [
+                  {
+                    collection: 'membershipSubscriptions',
+                    docId: subId,
+                    fields: {
+                      telegramNotificationStatus: 'failed',
+                      telegramNotificationError: telegramErrorMsg.slice(0, 390),
+                      screenshotAttached: false,
+                    },
+                    updateMaskPaths: [
+                      'telegramNotificationStatus',
+                      'telegramNotificationError',
+                      'screenshotAttached',
+                    ],
+                    serverTimestampFields: ['updatedAt'],
+                    mustExist: true,
+                  },
+                ],
+                caller.idToken
+              ).catch(() => {});
+            }
+          } finally {
+            inFlightTelegramIds.delete(subId);
+          }
+        }
+
+        // Phase 1: Forward payment details + screenshot in memory to external Google Apps Script CFO verifier (no auto-approval).
+        // Failures/timeouts never revert or lose the committed Firestore payment record.
+        let cfoNotificationStatus: 'sent' | 'failed' | 'skipped' = 'skipped';
+        let cfoErrorMsg = '';
+        try {
+          const cfoResult = await sendPaymentToCfo({
+            subscriptionId: subId,
+            studentName: fullName,
+            studentEmail: email,
+            planId,
+            planName,
+            expectedAmount: amount,
+            currency,
+            paymentDate,
+            submittedAt: submittedAtIso,
+            screenshotBuffer: validatedImage.buffer,
+            screenshotFilename: validatedImage.filename,
+            screenshotMimeType: validatedImage.mimeType,
+            screenshotSha256: validatedImage.sha256,
+          });
+          cfoNotificationStatus = cfoResult.status;
+          if (!cfoResult.ok && !cfoResult.skipped) {
+            cfoErrorMsg = cfoResult.error || 'Unable to send payment to CFO verification.';
+            console.warn('[payments/submit] CFO Apps Script handoff failed', {
+              subscriptionId: subId,
+              planId,
+              httpStatus: cfoResult.httpStatus ?? null,
+              retryable: Boolean(cfoResult.retryable),
+              reason: cfoErrorMsg.slice(0, 220),
+            });
+          }
+        } catch (cfoErr) {
+          cfoNotificationStatus = 'failed';
+          cfoErrorMsg =
+            cfoErr instanceof Error ? cfoErr.message.slice(0, 220) : 'Unexpected CFO handoff error.';
+          console.warn('[payments/submit] CFO Apps Script handoff threw', {
+            subscriptionId: subId,
+            planId,
+            reason: cfoErrorMsg,
+          });
+        }
+
+        res.status(201).json({
+          subscriptionId: subId,
+          membershipStatus: keepApprovedForUpgrade ? 'approved' : 'pending',
+          planId,
+          planName,
+          cfoNotificationStatus,
+          ...(cfoErrorMsg && membership.isAdmin ? { cfoError: cfoErrorMsg } : {}),
+          telegramNotificationStatus: telegramStatus,
+          telegramNotificationSent: telegramSent,
+          ...(telegramMessageId ? { telegramMessageId } : {}),
+          telegramError: telegramSent
+            ? undefined
+            : membership.isAdmin
+              ? telegramErrorMsg
+              : 'Your payment request has been saved as Pending Verification, but the screenshot could not be delivered to the verification team yet. Screenshots are processed in memory only—please retry sending the screenshot without submitting a duplicate request.',
+        });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        const message = err instanceof Error ? err.message : 'Unable to submit payment.';
+        console.error('[payments/submit] Request failed', { status, message: message.slice(0, 240) });
+        res.status(status).json({ error: message });
+      } finally {
+        if (lockedUid) {
+          inFlightSubmitUids.delete(lockedUid);
+        }
+      }
+    }
+  );
+
+  // Retry failed Telegram screenshot delivery for an existing pending payment request (never creates duplicates, never sends to Gmail)
+  const handleRetryPaymentTelegram = async (req: Request, res: Response) => {
+    const subId = String(req.params.subId || '');
+    if (!isValidFirestoreId(subId)) {
+      res.status(400).json({ error: 'Invalid payment request ID.' });
+      return;
+    }
+
+    if (!checkEmailRetryRateLimit(subId)) {
+      res.status(429).json({
+        error: 'Too many retry attempts for this payment request. Please wait a few minutes.',
+      });
+      return;
+    }
+
+    if (inFlightTelegramIds.has(subId)) {
+      res.status(409).json({ error: 'Screenshot delivery is already in progress for this submission.' });
+      return;
+    }
+
+    try {
+      const caller = (req as AuthedRequest).verifiedCaller!;
+      const membership = await resolveCallerMembership(caller);
+      const subDoc = await fsGetDoc<MembershipSubscription>(
+        'membershipSubscriptions',
+        subId,
+        caller.idToken
+      );
+
+      if (!subDoc) {
+        res.status(404).json({ error: 'Payment request not found.' });
+        return;
+      }
+      if (subDoc.userId !== caller.uid && !membership.isAdmin) {
+        res.status(403).json({ error: 'You are not authorized to retry this payment notification.' });
+        return;
+      }
+      if (subDoc.status !== 'pending_verification') {
+        res.status(400).json({ error: 'Only pending payment requests can retry screenshot delivery.' });
+        return;
+      }
+      if (subDoc.telegramNotificationStatus === 'sent' || Boolean(subDoc.telegramMessageId)) {
+        res.status(409).json({
+          error: 'The payment screenshot has already been delivered for this submission.',
+        });
+        return;
+      }
+
+      if (!req.file) {
+        res.status(400).json({
+          error: 'Please re-select your payment screenshot image so it can be sent to the verification team.',
+        });
+        return;
+      }
+
+      const check = validatePaymentScreenshotBuffer(
+        req.file.buffer,
+        req.file.originalname,
+        req.file.mimetype
+      );
+      if (!check.valid) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+
+      const screenshotSha256 = crypto
+        .createHash('sha256')
+        .update(req.file.buffer)
+        .digest('hex');
+      const screenshotPayload = {
+        buffer: req.file.buffer,
+        filename: path.basename(req.file.originalname || `receipt${check.ext}`).slice(0, 180),
+        mimeType: check.normalizedMime,
+        sizeBytes: req.file.size,
+        sha256: screenshotSha256,
+      };
+
+      inFlightTelegramIds.add(subId);
+      try {
+        const tgResult = await sendPaymentScreenshotToTelegram({
+          subscriptionId: subId,
+          studentName: subDoc.fullName || subDoc.userName || caller.name,
+          studentUid: subDoc.userId,
+          studentEmail: subDoc.userEmail || caller.email,
+          planName: subDoc.planName || 'Membership Plan',
+          durationLabel: subDoc.durationLabel || undefined,
+          amount: Number(subDoc.amount ?? 0),
+          currency: subDoc.currency || 'MMK',
+          paymentMethod: subDoc.paymentMethod || undefined,
+          paymentDate: subDoc.paymentDate || undefined,
+          submittedAt:
+            typeof subDoc.createdAt === 'string' && subDoc.createdAt
+              ? subDoc.createdAt
+              : new Date().toISOString(),
+          screenshotBuffer: screenshotPayload.buffer,
+          screenshotFilename: screenshotPayload.filename,
+          screenshotMimeType: screenshotPayload.mimeType,
+        });
+
+        if (!tgResult.ok) {
+          const errMsg = tgResult.error || 'Telegram screenshot delivery failed.';
+          console.warn('[payments/retry-telegram] Telegram delivery failed', {
+            subscriptionId: subId,
+            httpStatus: tgResult.httpStatus ?? null,
+            retryable: Boolean(tgResult.retryable),
+            reason: errMsg.slice(0, 220),
+          });
+          await fsCommit(
+            [
+              {
+                collection: 'membershipSubscriptions',
+                docId: subId,
+                fields: {
+                  telegramNotificationStatus: 'failed',
+                  telegramNotificationError: errMsg.slice(0, 390),
+                  screenshotAttached: false,
+                  screenshotSha256: screenshotPayload.sha256,
+                  screenshotFilename: screenshotPayload.filename,
+                  screenshotMimeType: screenshotPayload.mimeType,
+                  screenshotSizeBytes: screenshotPayload.sizeBytes,
+                },
+                updateMaskPaths: [
+                  'telegramNotificationStatus',
+                  'telegramNotificationError',
+                  'screenshotAttached',
+                  'screenshotSha256',
+                  'screenshotFilename',
+                  'screenshotMimeType',
+                  'screenshotSizeBytes',
+                ],
+                serverTimestampFields: ['updatedAt'],
+                mustExist: true,
+              },
+            ],
+            caller.idToken
+          ).catch(() => {});
+
+          res.status(503).json({
+            ok: false,
+            telegramNotificationStatus: 'failed',
+            telegramNotificationSent: false,
+            error: membership.isAdmin
+              ? errMsg
+              : 'Telegram delivery is temporarily unavailable. Your payment request remains saved as Pending Verification—please try again shortly.',
+          });
+          return;
+        }
+
+        const messageId = tgResult.messageId || '';
+        await fsCommit(
+          [
+            {
+              collection: 'membershipSubscriptions',
+              docId: subId,
+              fields: {
+                telegramNotificationStatus: 'sent',
+                telegramNotificationSentAt: new Date().toISOString(),
+                telegramMessageId: messageId,
+                telegramChatType: tgResult.chatType || '',
+                telegramNotificationError: '',
+                screenshotAttached: true,
+                screenshotSha256: screenshotPayload.sha256,
+                screenshotFilename: screenshotPayload.filename,
+                screenshotMimeType: screenshotPayload.mimeType,
+                screenshotSizeBytes: screenshotPayload.sizeBytes,
+              },
+              updateMaskPaths: [
+                'telegramNotificationStatus',
+                'telegramNotificationSentAt',
+                'telegramMessageId',
+                'telegramChatType',
+                'telegramNotificationError',
+                'screenshotAttached',
+                'screenshotSha256',
+                'screenshotFilename',
+                'screenshotMimeType',
+                'screenshotSizeBytes',
+              ],
+              serverTimestampFields: ['updatedAt'],
+              mustExist: true,
+            },
+          ],
+          caller.idToken
+        );
+
+        res.json({
+          ok: true,
+          telegramNotificationStatus: 'sent',
+          telegramNotificationSent: true,
+          ...(messageId ? { telegramMessageId: messageId } : {}),
+        });
+      } finally {
+        inFlightTelegramIds.delete(subId);
+      }
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      const message = err instanceof Error ? err.message : 'Unable to retry Telegram delivery.';
+      res.status(status).json({ error: message });
+    }
+  };
+
+  app.post(
+    '/api/payments/:subId/retry-telegram',
+    requireAuthMiddleware,
+    parseOptionalPaymentMultipart,
+    handleRetryPaymentTelegram
+  );
+  app.post(
+    '/api/payments/:subId/retry-email',
+    requireAuthMiddleware,
+    parseOptionalPaymentMultipart,
+    handleRetryPaymentTelegram
+  );
+
+  // Admin-only email notification settings & live test routes (NEVER accessible to students)
+  app.get(
+    '/api/admin/email-settings',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({ error: 'Only authorized administrators can view notification email settings.' });
+          return;
+        }
+
+        // Sync persisted Firestore adminSettings/notifications into server-private config cache
+        const remoteCfg = await fsGetDoc<{
+          id: string;
+          notificationEmail?: string;
+          enabled?: boolean;
+          updatedBy?: string;
+        }>('adminSettings', 'notifications', caller.idToken).catch(() => null);
+
+        if (remoteCfg && isValidEmailAddress(String(remoteCfg.notificationEmail || ''))) {
+          writeServerAdminEmailConfig({
+            notificationEmail: String(remoteCfg.notificationEmail).trim(),
+            enabled: remoteCfg.enabled !== false,
+            updatedAt: new Date().toISOString(),
+            updatedBy: remoteCfg.updatedBy,
+          });
+        }
+
+        res.json(getEmailSetupDiagnostics());
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        res.status(status).json({
+          error: err instanceof Error ? err.message : 'Unable to load admin email settings.',
+        });
+      }
+    }
+  );
+
+  const handleSaveAdminEmailSettings = async (req: Request, res: Response) => {
+    try {
+      const caller = (req as AuthedRequest).verifiedCaller!;
+      const membership = await resolveCallerMembership(caller);
+      if (!membership.isAdmin) {
+        res.status(403).json({ error: 'Only authorized administrators can update notification email settings.' });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const notificationEmail = String(body.notificationEmail || '').trim();
+      const enabled = typeof body.enabled === 'boolean' ? body.enabled : true;
+
+      if (!isValidEmailAddress(notificationEmail)) {
+        res.status(400).json({ error: 'Please enter a valid Admin Gmail or email address.' });
+        return;
+      }
+
+      const existingDoc = await fsGetDoc<{ id: string }>(
+        'adminSettings',
+        'notifications',
+        caller.idToken
+      ).catch(() => null);
+
+      await fsCommit(
+        [
+          {
+            collection: 'adminSettings',
+            docId: 'notifications',
+            fields: {
+              id: 'notifications',
+              notificationEmail,
+              enabled,
+              updatedBy: caller.uid,
+            },
+            serverTimestampFields: ['updatedAt'],
+            mustExist: Boolean(existingDoc),
+          },
+        ],
+        caller.idToken
+      );
+
+      writeServerAdminEmailConfig({
+        notificationEmail,
+        enabled,
+        updatedAt: new Date().toISOString(),
+        updatedBy: caller.uid,
+      });
+
+      res.json({
+        ok: true,
+        ...getEmailSetupDiagnostics(),
+      });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Unable to save notification email settings.',
+      });
+    }
+  };
+
+  app.put('/api/admin/email-settings', requireAuthMiddleware, handleSaveAdminEmailSettings);
+  app.post('/api/admin/email-settings', requireAuthMiddleware, handleSaveAdminEmailSettings);
+
+  app.post(
+    '/api/admin/email-settings/test',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({ error: 'Only authorized administrators can send test notification emails.' });
+          return;
+        }
+
+        const body = (req.body || {}) as Record<string, unknown>;
+        const overrideEmail = String(body.notificationEmail || '').trim();
+        const cfg = readServerAdminEmailConfig();
+        const targetEmail = overrideEmail || cfg.notificationEmail;
+
+        if (!isValidEmailAddress(targetEmail)) {
+          res.status(400).json({ error: 'Please provide a valid Admin Gmail recipient address.' });
+          return;
+        }
+
+        const baseUrl = resolveAppBaseUrl(req);
+        const result = await sendTestNotificationEmail(
+          targetEmail,
+          `${baseUrl}/admin/requests`,
+          caller.email || caller.uid
+        );
+
+        if (!result.ok) {
+          res.status(400).json(result);
+          return;
+        }
+
+        res.json(result);
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        res.status(status).json({
+          ok: false,
+          error: err instanceof Error ? err.message : 'Unable to send test notification email.',
+        });
+      }
+    }
+  );
+
+  // Unified Admin-only non-secret configuration status for all optional integrations
+  app.get(
+    '/api/admin/integrations/status',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({
+            error: 'Only authorized administrators can view integration configuration status.',
+          });
+          return;
+        }
+
+        const r2Status = getR2Status();
+        const emailDiag = getEmailSetupDiagnostics();
+        const gmailDiag = getGmailConfigDiagnostics();
+
+        res.json({
+          startupBlocked: false,
+          r2: {
+            ...r2Status,
+            status: r2Status.active
+              ? 'active'
+              : r2Status.temporarilyDisabled
+                ? 'temporarily_disabled'
+                : 'missing_credentials',
+            label: r2Status.active
+              ? 'Connected (Lessons Only)'
+              : 'Not Used for Payment Proofs',
+            requiredForPreview: false,
+            optionalEnvVars: [
+              'R2_ENABLED',
+              'R2_ACCOUNT_ID',
+              'R2_ACCESS_KEY_ID',
+              'R2_SECRET_ACCESS_KEY',
+              'R2_BUCKET_NAME',
+            ],
+            note: 'Payment screenshots are processed strictly in memory and sent directly to Admin Gmail—never stored in Cloudflare R2, Firebase Storage, or server disk.',
+          },
+          resend: {
+            ...emailDiag,
+            status: emailDiag.gmailSendConfigured
+              ? 'configured'
+              : emailDiag.gmailReconnectRequired
+                ? 'reconnect_required'
+                : 'optional_unconfigured',
+            label: emailDiag.gmailSendConfigured
+              ? 'Direct Gmail Delivery Active'
+              : emailDiag.gmailReconnectRequired
+                ? 'Gmail Reconnection Required'
+                : 'Awaiting Gmail OAuth',
+            requiredForPreview: false,
+            note: emailDiag.gmailSendConfigured
+              ? `Resend removed. Payment screenshots deliver in memory via Gmail API to ${emailDiag.adminNotificationEmail}.`
+              : emailDiag.gmailReconnectRequired
+                ? 'Resend is removed. Reconnect Gmail in the card below to grant gmail.send permission for payment screenshot delivery.'
+                : 'Resend is removed. Connect Gmail in the card below to enable direct payment screenshot email delivery.',
+          },
+          gmail: {
+            ...gmailDiag,
+            lastOAuthError: getGmailOAuthError(caller.uid),
+            label: gmailDiag.reconnectRequired
+              ? 'Reconnect Required (Missing gmail.send)'
+              : gmailDiag.readyToSend && gmailDiag.readyToRead
+                ? 'Connected (Read & Send)'
+                : gmailDiag.status === 'ready_to_authorize'
+                  ? 'Credentials Ready — Authorize OAuth'
+                  : 'Optional — Setup Pending',
+            requiredForPreview: false,
+            note: gmailDiag.reconnectRequired
+              ? `Gmail is connected${gmailDiag.connectedEmail ? ` (${gmailDiag.connectedEmail})` : ''}, but only has gmail.readonly permission. Click Reconnect Gmail to grant gmail.send so student screenshots email directly to you.`
+              : gmailDiag.readyToSend && gmailDiag.readyToRead
+                ? `Gmail read-only verification and direct screenshot sending are authorized${gmailDiag.connectedEmail ? ` for ${gmailDiag.connectedEmail}` : ''}.`
+                : gmailDiag.status === 'ready_to_authorize'
+                  ? 'GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET are set. Click Connect Gmail to authorize gmail.readonly and gmail.send.'
+                  : 'Gmail OAuth is optional until you complete Google Cloud OAuth setup and add GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET.',
+          },
+          paymentVerification: {
+            operational: true,
+            label: 'Active (In-Memory Gmail + Admin Review)',
+            mode: emailDiag.gmailSendConfigured
+              ? 'gmail-in-memory-and-admin-review'
+              : 'pending-queue-and-admin-review',
+            note: 'Payment requests are saved in Firestore for Admin approval, and screenshots are processed in memory and emailed directly via Gmail API with zero permanent disk, R2, or Firebase Storage usage.',
+          },
+        });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        res.status(status).json({
+          error: err instanceof Error ? err.message : 'Unable to load integration status.',
+        });
+      }
+    }
+  );
+
+  // Admin-only server-side Gmail API OAuth & payment verification reader (read-only; never auto-approves memberships)
+  app.get(
+    '/api/admin/gmail/status',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({ error: 'Only authorized administrators can view Gmail integration status.' });
+          return;
+        }
+        res.json({
+          ...getGmailConfigDiagnostics(),
+          lastOAuthError: getGmailOAuthError(caller.uid),
+        });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        res.status(status).json({
+          error: err instanceof Error ? err.message : 'Unable to load Gmail status.',
+        });
+      }
+    }
+  );
+
+  const getRequestHost = (req: Request): string => {
+    const forwarded =
+      typeof req.headers['x-forwarded-host'] === 'string'
+        ? req.headers['x-forwarded-host'].split(',')[0].trim()
+        : '';
+    return normalizeRequestHost(forwarded || req.get('host') || '');
+  };
+
+  const isHttpsRequest = (req: Request): boolean => {
+    const forwardedProto =
+      typeof req.headers['x-forwarded-proto'] === 'string'
+        ? req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase()
+        : '';
+    return Boolean(req.secure || forwardedProto === 'https');
+  };
+
+  const resolveGmailHandoffOrigin = (req: Request): string => {
+    const forwardedHost =
+      typeof req.headers['x-forwarded-host'] === 'string'
+        ? normalizeRequestHost(req.headers['x-forwarded-host'].split(',')[0])
+        : '';
+    if (forwardedHost) {
+      return `${isHttpsRequest(req) ? 'https' : 'http'}://${forwardedHost}`;
+    }
+
+    const rawOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (rawOrigin && /^https?:\/\/[^/\s]+$/i.test(rawOrigin)) {
+      return rawOrigin.replace(/\/+$/, '');
+    }
+
+    const envAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    const host = getRequestHost(req);
+    const proxied = Boolean(
+      req.headers['x-forwarded-proto'] || req.headers['x-forwarded-for'] || req.secure
+    );
+    if (
+      envAppUrl &&
+      envAppUrl !== 'MY_APP_URL' &&
+      /^https?:\/\//i.test(envAppUrl) &&
+      (proxied || !/^localhost(?::\d+)?$|^127\.0\.0\.1(?::\d+)?$/i.test(host))
+    ) {
+      return envAppUrl;
+    }
+
+    if (host) {
+      return `${isHttpsRequest(req) ? 'https' : 'http'}://${host}`;
+    }
+    return getAppBaseUrlFromEnv();
+  };
+
+  const handleGetGmailOAuthUrl = async (req: Request, res: Response) => {
+    try {
+      const caller = (req as AuthedRequest).verifiedCaller!;
+      const membership = await resolveCallerMembership(caller);
+      if (!membership.isAdmin) {
+        res.status(403).json({ error: 'Only authorized administrators can initiate Gmail OAuth.' });
+        return;
+      }
+
+      clearGmailOAuthError(caller.uid);
+      const baseOrigin = resolveGmailHandoffOrigin(req);
+      const { startUrl, startPath, redirectUri, expiresInSeconds } = createGmailOAuthHandoffTicket({
+        adminUid: caller.uid,
+        userAgent: req.get('user-agent') || '',
+        host: getRequestHost(req),
+        baseOrigin,
+      });
+
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.json({ url: startUrl, startPath, redirectUri, expiresInSeconds });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 400;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Unable to initialize Gmail OAuth handoff.',
+        diagnostics: getGmailConfigDiagnostics(),
+      });
+    }
+  };
+
+  app.get('/api/admin/gmail/oauth/url', requireAuthMiddleware, handleGetGmailOAuthUrl);
+  app.get('/api/gmail/oauth/url', requireAuthMiddleware, handleGetGmailOAuthUrl);
+
+  // Top-level popup entry point: sets SameSite=Lax HttpOnly CSRF state cookie in first-party top-level context
+  app.get([GMAIL_START_PATH, `${GMAIL_START_PATH}/`], (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+
+    if (req.method !== 'GET') {
+      res.status(405).end();
+      return;
+    }
+
+    const secPurpose = `${req.headers['sec-purpose'] || ''} ${req.headers['purpose'] || ''}`.toLowerCase();
+    if (secPurpose.includes('prefetch') || secPurpose.includes('preview')) {
+      res.status(204).end();
+      return;
+    }
+
+    const ticket = typeof req.query.ticket === 'string' ? req.query.ticket : '';
+    const check = consumeGmailOAuthHandoffTicket({
+      ticket,
+      userAgent: req.get('user-agent') || '',
+      host: getRequestHost(req),
+    });
+
+    if (!check.ok) {
+      res.status(400).type('html').send(renderGmailOAuthCallbackHtml(false, check.error));
+      return;
+    }
+
+    try {
+      const baseOrigin = resolveGmailHandoffOrigin(req);
+      const { url, nonce } = createGmailOAuthAuthorizationRequest(check.adminUid, baseOrigin);
+      const useSecureCookie = isHttpsRequest(req);
+
+      res.cookie(GMAIL_STATE_COOKIE_NAME, nonce, {
+        httpOnly: true,
+        secure: useSecureCookie,
+        sameSite: 'lax',
+        path: GMAIL_CALLBACK_PATH,
+        maxAge: 10 * 60 * 1000,
+      });
+
+      res.redirect(302, url);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to start Gmail OAuth.';
+      recordGmailOAuthError(check.adminUid, message);
+      res.status(400).type('html').send(renderGmailOAuthCallbackHtml(false, message));
+    }
+  });
+
+  app.get(
+    [GMAIL_CALLBACK_PATH, `${GMAIL_CALLBACK_PATH}/`],
+    async (req: Request, res: Response) => {
+      const code = typeof req.query.code === 'string' ? req.query.code : '';
+      const state = typeof req.query.state === 'string' ? req.query.state : '';
+      const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
+      const oauthErrorDesc =
+        typeof req.query.error_description === 'string' ? req.query.error_description : '';
+
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const nonce = cookies[GMAIL_STATE_COOKIE_NAME];
+
+      const useSecureCookie = isHttpsRequest(req);
+
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.clearCookie(GMAIL_STATE_COOKIE_NAME, {
+        httpOnly: true,
+        secure: useSecureCookie,
+        sameSite: 'lax',
+        path: GMAIL_CALLBACK_PATH,
+      });
+
+      if (oauthError) {
+        if (state && nonce) {
+          const canceledState = consumeGmailOAuthState(state, nonce);
+          if (canceledState) {
+            recordGmailOAuthError(canceledState.adminUid, oauthErrorDesc || oauthError);
+          }
+        }
+        res
+          .status(400)
+          .type('html')
+          .send(renderGmailOAuthCallbackHtml(false, oauthErrorDesc || oauthError));
+        return;
+      }
+
+      if (!code || !state) {
+        res
+          .status(400)
+          .type('html')
+          .send(renderGmailOAuthCallbackHtml(false, 'Missing Gmail authorization code or state.'));
+        return;
+      }
+
+      const stateRecord = consumeGmailOAuthState(state, nonce);
+      if (!stateRecord) {
+        res
+          .status(400)
+          .type('html')
+          .send(
+            renderGmailOAuthCallbackHtml(
+              false,
+              'Invalid or expired Gmail OAuth state. Please restart authorization from the Admin Dashboard.'
+            )
+          );
+        return;
+      }
+
+      try {
+        const exchanged = await exchangeGmailAuthCode(code, stateRecord);
+        const diag = getGmailConfigDiagnostics();
+        if (!diag.readScopeGranted || !diag.sendScopeGranted || !exchanged.hasRefreshToken) {
+          throw new Error(
+            'Gmail authorization did not grant both gmail.readonly and gmail.send permissions with an offline refresh token.'
+          );
+        }
+        clearGmailOAuthError(stateRecord.adminUid);
+        res.status(200).type('html').send(renderGmailOAuthCallbackHtml(true));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Gmail OAuth token exchange failed.';
+        recordGmailOAuthError(stateRecord.adminUid, message);
+        res.status(400).type('html').send(renderGmailOAuthCallbackHtml(false, message));
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/gmail/oauth/disconnect',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({ error: 'Only authorized administrators can disconnect Gmail.' });
+          return;
+        }
+        disconnectGmailOAuthSession();
+        res.json({ ok: true, diagnostics: getGmailConfigDiagnostics() });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        res.status(status).json({
+          error: err instanceof Error ? err.message : 'Unable to disconnect Gmail session.',
+        });
+      }
+    }
+  );
+
+  app.get(
+    '/api/admin/gmail/payment-messages',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({ error: 'Only authorized administrators can read Gmail payment notifications.' });
+          return;
+        }
+
+        const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+        const transactionId =
+          typeof req.query.transactionId === 'string' ? req.query.transactionId : undefined;
+        const studentEmail =
+          typeof req.query.studentEmail === 'string' ? req.query.studentEmail : undefined;
+        const maxResultsRaw = typeof req.query.maxResults === 'string' ? Number(req.query.maxResults) : 10;
+
+        const result = await listPaymentNotificationMessages({
+          query: q,
+          transactionId,
+          studentEmail,
+          maxResults: Number.isFinite(maxResultsRaw) ? maxResultsRaw : 10,
+        });
+
+        res.json({
+          ...result,
+          diagnostics: getGmailConfigDiagnostics(),
+          verificationPolicy: 'read-only-admin-approval-required',
+        });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 400;
+        res.status(status).json({
+          error: err instanceof Error ? err.message : 'Unable to read Gmail payment notifications.',
+          diagnostics: getGmailConfigDiagnostics(),
+        });
+      }
+    }
+  );
+
+  app.get(
+    '/api/admin/gmail/payment-messages/:messageId',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({ error: 'Only authorized administrators can inspect Gmail payment messages.' });
+          return;
+        }
+
+        const messageId = String(req.params.messageId || '');
+        const message = await getGmailPaymentMessageDetail(messageId);
+        res.json({ message });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 400;
+        res.status(status).json({
+          error: err instanceof Error ? err.message : 'Unable to load Gmail message.',
+        });
+      }
+    }
+  );
+
+  app.get(
+    '/api/admin/gmail/payment-messages/:messageId/attachments/:attachmentId',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({ error: 'Only authorized administrators can download Gmail payment attachments.' });
+          return;
+        }
+
+        const messageId = String(req.params.messageId || '');
+        const attachmentId = String(req.params.attachmentId || '');
+        const file = await getGmailAttachmentBinary(messageId, attachmentId);
+        const safeFilename = path.basename(file.filename).replace(/["\r\n]/g, '_');
+
+        res.setHeader('Content-Type', file.mimeType);
+        res.setHeader('Content-Disposition', `inline; filename="${safeFilename}"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.send(file.buffer);
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 400;
+        res.status(status).json({
+          error: err instanceof Error ? err.message : 'Unable to download Gmail attachment.',
+        });
+      }
+    }
+  );
+
+  // Admin-only payment approval / rejection endpoint (records admin UID, duration & modules atomically)
+  app.post(
+    '/api/admin/memberships/:subId/decision',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({ error: 'Only authorized administrators can approve or reject payments.' });
+          return;
+        }
+
+        const subId = String(req.params.subId || '');
+        if (!isValidFirestoreId(subId)) {
+          res.status(400).json({ error: 'Invalid subscription ID.' });
+          return;
+        }
+
+        const body = (req.body || {}) as Record<string, unknown>;
+        if (typeof body.approve !== 'boolean') {
+          res.status(400).json({ error: 'Boolean field "approve" is required.' });
+          return;
+        }
+        const approve = body.approve;
+        const rejectionReason =
+          !approve && typeof body.rejectionReason === 'string'
+            ? body.rejectionReason.trim().slice(0, 400)
+            : '';
+
+        const subDoc = await fsGetDoc<MembershipSubscription>(
+          'membershipSubscriptions',
+          subId,
+          caller.idToken
+        );
+        if (!subDoc) {
+          res.status(404).json({ error: 'Membership request not found.' });
+          return;
+        }
+
+        const nowDate = new Date();
+        const nowIso = nowDate.toISOString();
+        const targetUserId = subDoc.userId;
+        const targetUser =
+          targetUserId && targetUserId !== 'guest' && isValidFirestoreId(targetUserId)
+            ? await fsGetDoc<UserProfile>('users', targetUserId, caller.idToken)
+            : null;
+
+        let planFallback: MembershipPlan | null = null;
+        if (
+          approve &&
+          (typeof subDoc.durationDays !== 'number' || !Array.isArray(subDoc.allowedModules))
+        ) {
+          planFallback =
+            (await fsGetDoc<MembershipPlan>('membershipPlans', subDoc.planId, caller.idToken).catch(
+              () => null
+            )) ||
+            DEFAULT_MEMBERSHIP_PLANS.find((p) => p.id === subDoc.planId) ||
+            null;
+        }
+
+        const plan = buildMembershipDecisionWrites({
+          subId,
+          subDoc,
+          targetUser,
+          planFallback,
+          approve,
+          rejectionReason,
+          actorEmailOrId: caller.email || caller.uid,
+          actorUid: caller.uid,
+          now: nowDate,
+        });
+
+        if (plan.alreadyProcessed) {
+          res.json({
+            ok: true,
+            alreadyProcessed: true,
+            subscriptionId: subId,
+            userId: targetUserId,
+            membershipStatus: plan.membershipStatus,
+            verifiedBy: subDoc.verifiedBy || caller.email || caller.uid,
+            verifiedByUid: subDoc.verifiedByUid || caller.uid,
+            verifiedAt: subDoc.verifiedAt || nowIso,
+          });
+          return;
+        }
+
+        await fsCommit(plan.writes, caller.idToken);
+
+        res.json({
+          ok: true,
+          subscriptionId: subId,
+          userId: targetUserId,
+          membershipStatus: plan.membershipStatus,
+          verifiedBy: caller.email || caller.uid,
+          verifiedByUid: caller.uid,
+          verifiedAt: nowIso,
+        });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        const message = err instanceof Error ? err.message : 'Unable to process decision.';
+        res.status(status).json({ error: message });
+      }
+    }
+  );
+
+  // Admin-only CFO Auto Approval setting persisted in Firestore adminSettings/cfo_auto_approval.
+  // Default is OFF (false). Reuses the existing strict Admin-only adminSettings rule schema.
+  const CFO_AUTO_APPROVAL_DOC_ID = 'cfo_auto_approval';
+  const CFO_AUTO_APPROVAL_SETTING_EMAIL = 'cfo-auto-approval@settings.local';
+
+  app.get(
+    '/api/admin/cfo/auto-approval',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({
+            error: 'Only authorized administrators can view CFO Auto Approval settings.',
+          });
+          return;
+        }
+
+        const remoteDoc = await fsGetDoc<{
+          id: string;
+          enabled?: boolean;
+          updatedBy?: string;
+          updatedAt?: string;
+        }>('adminSettings', CFO_AUTO_APPROVAL_DOC_ID, caller.idToken).catch(() => null);
+
+        if (remoteDoc && typeof remoteDoc.enabled === 'boolean') {
+          setSyncedCfoAutoApprovalEnabled(remoteDoc.enabled, {
+            updatedBy: remoteDoc.updatedBy,
+            updatedAt: typeof remoteDoc.updatedAt === 'string' ? remoteDoc.updatedAt : undefined,
+          });
+        }
+
+        const effective = getEffectiveCfoAutoApprovalState();
+        res.json({
+          ok: true,
+          enabled: effective.enabled,
+          source: effective.source,
+          updatedBy: effective.updatedBy || null,
+          updatedAt: effective.updatedAt || null,
+          persistedInFirestore: Boolean(remoteDoc),
+          serverAutoWriteReady: false,
+          blocker: 'SERVER_FIRESTORE_AUTH_REQUIRED',
+        });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        res.status(status).json({
+          error:
+            err instanceof Error ? err.message : 'Unable to load CFO Auto Approval settings.',
+        });
+      }
+    }
+  );
+
+  app.put(
+    '/api/admin/cfo/auto-approval',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({
+            error: 'Only authorized administrators can update CFO Auto Approval settings.',
+          });
+          return;
+        }
+
+        const body = (req.body || {}) as Record<string, unknown>;
+        if (typeof body.enabled !== 'boolean') {
+          res.status(400).json({ error: 'Boolean field "enabled" is required.' });
+          return;
+        }
+        const enabled = body.enabled;
+
+        const existingDoc = await fsGetDoc<{ id: string }>(
+          'adminSettings',
+          CFO_AUTO_APPROVAL_DOC_ID,
+          caller.idToken
+        ).catch(() => null);
+
+        await fsCommit(
+          [
+            {
+              collection: 'adminSettings',
+              docId: CFO_AUTO_APPROVAL_DOC_ID,
+              fields: {
+                id: CFO_AUTO_APPROVAL_DOC_ID,
+                notificationEmail: CFO_AUTO_APPROVAL_SETTING_EMAIL,
+                enabled,
+                updatedBy: caller.uid,
+              },
+              serverTimestampFields: ['updatedAt'],
+              mustExist: Boolean(existingDoc),
+            },
+          ],
+          caller.idToken
+        );
+
+        const updatedAt = new Date().toISOString();
+        setSyncedCfoAutoApprovalEnabled(enabled, {
+          updatedBy: caller.uid,
+          updatedAt,
+        });
+
+        res.json({
+          ok: true,
+          enabled,
+          source: 'firestore_synced',
+          updatedBy: caller.uid,
+          updatedAt,
+          persistedInFirestore: true,
+          serverAutoWriteReady: false,
+          blocker: 'SERVER_FIRESTORE_AUTH_REQUIRED',
+        });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        res.status(status).json({
+          error:
+            err instanceof Error ? err.message : 'Unable to save CFO Auto Approval settings.',
+        });
+      }
+    }
+  );
+
+  // Phase 4: Server-to-server CFO payment verification decision endpoint.
+  // Supports both Web App and Telegram sources using HMAC-SHA256 authentication.
+  // Preserves existing Pending + manual Admin Approve/Reject workflow when Auto Approval
+  // is disabled or when unattended server-side Firestore access is unavailable.
+  app.post('/api/cfo/auto-decision', async (req: Request, res: Response) => {
+    try {
+      const secret = (process.env.CFO_SHARED_SECRET || '').trim();
+      if (!secret) {
+        res.status(503).json({
+          ok: false,
+          approved: false,
+          mode: 'manual_review',
+          error: 'CFO_SHARED_SECRET is not configured.',
+        });
+        return;
+      }
+
+      const raw = (req.body || {}) as Record<string, unknown>;
+      // Reject explicit unknown source before HMAC check
+      if (raw.source !== 'web_app' && raw.source !== 'telegram') {
+        res.status(400).json({
+          ok: false,
+          approved: false,
+          mode: 'manual_review',
+          error: 'Field "source" must be "web_app" or "telegram".',
+        });
+        return;
+      }
+
+      const payload: CfoAutoDecisionPayload = {
+        source: raw.source,
+        subscriptionId: cleanDecisionField(raw.subscriptionId, 128) || undefined,
+        telegramChatId: cleanDecisionField(raw.telegramChatId, 64) || undefined,
+        studentEmail: cleanDecisionField(raw.studentEmail, 200) || undefined,
+        studentName: cleanDecisionField(raw.studentName, 120) || undefined,
+        planId: cleanDecisionField(raw.planId, 128) || undefined,
+        planName: cleanDecisionField(raw.planName, 100),
+        expectedAmount: Number(raw.expectedAmount),
+        paidAmount: Number(raw.paidAmount),
+        currency: cleanDecisionField(raw.currency, 16),
+        expectedCurrency: cleanDecisionField(raw.expectedCurrency || 'MMK', 16),
+        paymentMethod: cleanDecisionField(raw.paymentMethod, 64) || undefined,
+        expectedPaymentMethod: cleanDecisionField(raw.expectedPaymentMethod, 64) || undefined,
+        paymentDate: cleanDecisionField(raw.paymentDate, 40),
+        transactionId: cleanDecisionField(raw.transactionId, 120),
+        receiverName: cleanDecisionField(raw.receiverName, 120) || undefined,
+        receiverPhone: cleanDecisionField(raw.receiverPhone, 64) || undefined,
+        screenshotSha256: cleanDecisionField(raw.screenshotSha256, 64) || undefined,
+        cfoVerified: raw.cfoVerified === true,
+        suspicious: raw.suspicious === true,
+        duplicateDetected: raw.duplicateDetected === true,
+        timestamp: Number(raw.timestamp),
+        nonce: cleanDecisionField(raw.nonce, 128),
+        signature: cleanDecisionField(raw.signature, 64),
+      };
+
+      const sigCheck = verifyCfoDecisionSignature(payload, secret);
+      if (!sigCheck.ok) {
+        res.status(sigCheck.httpStatus || 401).json({
+          ok: false,
+          approved: false,
+          mode: 'manual_review',
+          error: sigCheck.error || 'Unauthorized CFO decision request.',
+        });
+        return;
+      }
+
+      // Per Starter Tier Firebase restrictions (no IAM/billing for Admin SDK Firestore writes),
+      // unattended server-side Firestore commits are unavailable; never fake an approval.
+      const decisionResult = await processCfoAutoDecision(payload, {
+        plans: DEFAULT_MEMBERSHIP_PLANS,
+        isServerWriteAvailable: false,
+      });
+
+      const { httpStatus, ...responseBody } = decisionResult;
+      res.status(httpStatus).json(responseBody);
+    } catch (err) {
+      console.warn('[cfo/auto-decision] Error', {
+        message: err instanceof Error ? err.message.slice(0, 180) : 'Unexpected error',
+      });
+      res.status(500).json({
+        ok: false,
+        approved: false,
+        mode: 'manual_review',
+        error: 'Unable to process CFO auto-decision request.',
+      });
+    }
+  });
+
+  // Admin-only, idempotent migration endpoint to backfill membershipExpiresAtTs
+  // from legacy ISO string membershipExpiresAt without overwriting valid Timestamp data.
+  // Defaults to dryRun: true so accidental calls never mutate Firestore.
+  app.post(
+    '/api/admin/memberships/migrate-expiry-timestamps',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({ error: 'Administrator privileges required.' });
+          return;
+        }
+
+        const body = (req.body || {}) as Record<string, unknown>;
+        const dryRun = body.dryRun !== false;
+        const rawUsers = await fsListAllRawDocs('users', caller.idToken);
+        const nowMs = Date.now();
+
+        let wouldMigrate = 0;
+        let wouldMigrateExpired = 0;
+        let skippedAlreadyMigrated = 0;
+        let skippedLifetime = 0;
+        let skippedNoExpiry = 0;
+        const invalidUids: string[] = [];
+        const pendingWrites: CommitWriteInput[] = [];
+
+        for (const userDoc of rawUsers) {
+          const plan = planExpiryTimestampMigration(userDoc.fields, nowMs);
+          if (plan.action === 'migrate') {
+            wouldMigrate += 1;
+            if (plan.alreadyExpired) wouldMigrateExpired += 1;
+            pendingWrites.push({
+              collection: 'users',
+              docId: userDoc.id,
+              fields: {
+                membershipExpiresAtTs: plan.date,
+              },
+              updateMaskPaths: ['membershipExpiresAtTs'],
+              serverTimestampFields: ['updatedAt'],
+              mustExist: true,
+            });
+          } else if (plan.reason === 'already_migrated') {
+            skippedAlreadyMigrated += 1;
+          } else if (plan.reason === 'lifetime') {
+            skippedLifetime += 1;
+          } else if (plan.reason === 'no_expiry_string') {
+            skippedNoExpiry += 1;
+          } else if (plan.reason === 'invalid_expiry_string') {
+            invalidUids.push(userDoc.id);
+          }
+        }
+
+        let migrated = 0;
+        const errors: Array<{ batchStart: number; message: string }> = [];
+
+        if (!dryRun && pendingWrites.length > 0) {
+          const BATCH_SIZE = 20;
+          for (let i = 0; i < pendingWrites.length; i += BATCH_SIZE) {
+            const batch = pendingWrites.slice(i, i + BATCH_SIZE);
+            try {
+              await fsCommit(batch, caller.idToken);
+              migrated += batch.length;
+            } catch (err) {
+              errors.push({
+                batchStart: i,
+                message: err instanceof Error ? err.message.slice(0, 180) : 'Commit failed',
+              });
+            }
+          }
+        }
+
+        res.json({
+          ok: errors.length === 0,
+          dryRun,
+          totalUsers: rawUsers.length,
+          wouldMigrate,
+          wouldMigrateExpired,
+          migrated,
+          skippedAlreadyMigrated,
+          skippedLifetime,
+          skippedNoExpiry,
+          skippedInvalid: invalidUids.length,
+          invalidUids: invalidUids.slice(0, 25),
+          errors,
+        });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        const message = err instanceof Error ? err.message : 'Unable to migrate expiry timestamps.';
+        res.status(status).json({ error: message });
+      }
+    }
+  );
+
+  // Admin-only seed payload endpoint so paid lesson content stays out of client JS bundles
+  app.get('/api/admin/seed-lessons', requireAuthMiddleware, async (req: Request, res: Response) => {
+    try {
+      const caller = (req as AuthedRequest).verifiedCaller!;
+      const membership = await resolveCallerMembership(caller);
+      if (!membership.isAdmin) {
+        res.status(403).json({ error: 'Administrator privileges required.' });
+        return;
+      }
+      res.json({ lessons: PROTECTED_DEFAULT_LESSONS });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      const message = err instanceof Error ? err.message : 'Unable to load seed lessons.';
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Protected paid lessons list (strict server Firestore membership + module verification)
+  app.get('/api/lessons', requireAuthMiddleware, async (req: Request, res: Response) => {
+    try {
+      const caller = (req as AuthedRequest).verifiedCaller!;
+      const membership = await resolveCallerMembership(caller);
+      if (!membership.hasLessonAccess) {
+        res.status(403).json({
+          error: membership.isExpired
+            ? 'Your membership plan has expired. Please renew to continue.'
+            : membership.membershipStatus === 'pending'
+              ? 'Your payment is waiting for admin approval.'
+              : membership.membershipStatus === 'rejected'
+                ? 'Your payment was not approved. Please review and resubmit.'
+                : 'Active Membership Required.',
+          membershipStatus: membership.membershipStatus,
+          isExpired: membership.isExpired,
+        });
+        return;
+      }
+
+      let remoteLessons: Lesson[] = [];
+      try {
+        remoteLessons = await fsListDocs<Lesson>('lessons', caller.idToken);
+      } catch {
+        remoteLessons = [];
+      }
+
+      const merged = mergeLessonsById(PROTECTED_DEFAULT_LESSONS, remoteLessons).filter(
+        (l) =>
+          (membership.isAdmin || membership.isTeacher || l.isPublished) &&
+          (membership.canAccessModule(l.module) || l.isFreePreview)
+      );
+      res.json({
+        lessons: merged.map((lesson) => signLessonForApprovedCaller(lesson, caller.uid)),
+      });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      const message = err instanceof Error ? err.message : 'Unable to load lessons.';
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Protected single lesson endpoint (never trusts browser-sent status)
+  app.get('/api/lessons/:lessonId', requireAuthMiddleware, async (req: Request, res: Response) => {
+    try {
+      const caller = (req as AuthedRequest).verifiedCaller!;
+      const lessonId = String(req.params.lessonId || '');
+      if (!isValidFirestoreId(lessonId)) {
+        res.status(400).json({ error: 'Invalid lesson ID.' });
+        return;
+      }
+
+      const membership = await resolveCallerMembership(caller);
+
+      let lesson: Lesson | null = null;
+      if (membership.hasLessonAccess) {
+        try {
+          lesson = await fsGetDoc<Lesson>('lessons', lessonId, caller.idToken);
+        } catch {
+          lesson = null;
+        }
+        if (!lesson) {
+          lesson = PROTECTED_DEFAULT_LESSONS.find((l) => l.id === lessonId) || null;
+        }
+        if (!lesson || (!lesson.isPublished && !membership.isAdmin && !membership.isTeacher)) {
+          res.status(404).json({ error: 'Lesson not found.' });
+          return;
+        }
+        if (!membership.canAccessModule(lesson.module) && !lesson.isFreePreview) {
+          res.status(403).json({
+            error: `Your current plan (${membership.activePlanName || 'Starter'}) does not include ${lesson.module} lessons. Upgrade your membership plan to unlock this module.`,
+            membershipStatus: membership.membershipStatus,
+            moduleRestricted: true,
+          });
+          return;
+        }
+        res.json({ lesson: signLessonForApprovedCaller(lesson, caller.uid) });
+        return;
+      }
+
+      // Check explicitly flagged free previews only
+      const defaultCandidate = PROTECTED_DEFAULT_LESSONS.find((l) => l.id === lessonId);
+      if (defaultCandidate?.isFreePreview && defaultCandidate.isPublished) {
+        res.json({ lesson: signLessonForApprovedCaller(defaultCandidate, caller.uid) });
+        return;
+      }
+
+      res.status(403).json({
+        error: membership.isExpired
+          ? 'Your membership plan has expired. Please renew a membership plan to continue learning.'
+          : membership.membershipStatus === 'pending'
+            ? 'Your payment is waiting for admin approval.'
+            : membership.membershipStatus === 'rejected'
+              ? 'Your payment was rejected. Please contact support or resubmit.'
+              : 'Active Membership Required.',
+        membershipStatus: membership.membershipStatus,
+        isExpired: membership.isExpired,
+      });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      const message = err instanceof Error ? err.message : 'Unable to load lesson.';
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Protected worksheet / PDF guide download endpoint
+  app.get(
+    '/api/lessons/:lessonId/worksheet',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const lessonId = String(req.params.lessonId || '');
+        if (!isValidFirestoreId(lessonId)) {
+          res.status(400).json({ error: 'Invalid lesson ID.' });
+          return;
+        }
+
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.hasLessonAccess) {
+          res.status(403).json({
+            error: membership.isExpired
+              ? 'Your membership plan has expired. Please renew to download worksheets.'
+              : membership.membershipStatus === 'pending'
+                ? 'Your payment is waiting for admin approval.'
+                : 'Active Membership Required.',
+            membershipStatus: membership.membershipStatus,
+          });
+          return;
+        }
+
+        let lesson: Lesson | null = null;
+        try {
+          lesson = await fsGetDoc<Lesson>('lessons', lessonId, caller.idToken);
+        } catch {
+          lesson = null;
+        }
+        if (!lesson) {
+          lesson = PROTECTED_DEFAULT_LESSONS.find((l) => l.id === lessonId) || null;
+        }
+        if (!lesson) {
+          res.status(404).json({ error: 'Lesson not found.' });
+          return;
+        }
+        if (!membership.canAccessModule(lesson.module) && !lesson.isFreePreview) {
+          res.status(403).json({
+            error: `Your current plan does not include ${lesson.module} study materials.`,
+          });
+          return;
+        }
+
+        const textContent = buildWorksheetText(lesson);
+        const safeFilename = `${lessonId.replace(/[^a-zA-Z0-9_-]/g, '_')}_study_guide.txt`;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.send(textContent);
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        const message = err instanceof Error ? err.message : 'Unable to download worksheet.';
+        res.status(status).json({ error: message });
+      }
+    }
+  );
+
+  // Short-lived HMAC-signed private media endpoint (lesson video, audio, PDF worksheets)
+  app.get('/api/media/access', async (req: Request, res: Response) => {
+    const token = typeof req.query.token === 'string' ? req.query.token : '';
+    const payload = verifySignedMediaToken(token);
+    if (!payload) {
+      res.status(403).json({ error: 'Missing, invalid, or expired signed media URL.' });
+      return;
+    }
+
+    if (payload.provider === 'imagekit') {
+      if (!isImageKitConfigured()) {
+        res.status(503).json({
+          error: 'ImageKit media storage is not configured on this server.',
+        });
+        return;
+      }
+      try {
+        const signedUrl = getSignedImageKitUrl(payload.key, 900);
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.redirect(302, signedUrl);
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to generate signed media URL.',
+        });
+      }
+      return;
+    }
+
+    if (payload.provider === 'r2') {
+      if (!isR2Configured()) {
+        res.status(503).json({
+          error: 'Cloudflare R2 storage is temporarily disabled or not configured on this server.',
+        });
+        return;
+      }
+      const presigned = getR2SignedDownloadUrl(payload.key, 900);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.redirect(302, presigned);
+      return;
+    }
+
+    const safeFile = resolvePrivateRelPath(payload.key);
+    if (!safeFile || !fs.existsSync(safeFile)) {
+      res.status(404).json({ error: 'Protected media asset not found.' });
+      return;
+    }
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.sendFile(safeFile);
+  });
+
+  // Protected private lesson media direct route (requires approved Bearer token)
+  app.get(
+    '/api/private/lessons/:filename',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.hasLessonAccess) {
+          res.status(403).json({ error: 'Lifetime Membership approval required.' });
+          return;
+        }
+        const safeFile = resolveSafePath(PRIVATE_LESSONS_DIR, String(req.params.filename || ''));
+        if (!safeFile || !fs.existsSync(safeFile)) {
+          res.status(404).json({ error: 'Lesson media file not found.' });
+          return;
+        }
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.sendFile(safeFile);
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        res.status(status).json({ error: err instanceof Error ? err.message : 'Access denied.' });
+      }
+    }
+  );
+
+  // Protected private payment screenshot endpoint (Admin or owning student only)
+  app.get(
+    '/api/private/payment-proofs/:filename',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        const filename = String(req.params.filename || '');
+        const ownerPrefix = `${caller.uid.slice(0, 12)}-`;
+        const isProofOwner =
+          filename.startsWith(ownerPrefix) || filename.startsWith(`r2-${ownerPrefix}`);
+
+        if (!membership.isAdmin && !isProofOwner) {
+          res.status(403).json({ error: 'Only administrators can inspect student payment screenshots.' });
+          return;
+        }
+
+        if (filename.startsWith('r2-')) {
+          if (!isR2Configured()) {
+            res.status(503).json({
+              error: 'Cloudflare R2 storage is temporarily disabled or not configured.',
+            });
+            return;
+          }
+          const r2Name = decodeURIComponent(filename.slice(3));
+          const signedUrl = getR2SignedDownloadUrl(`payment-proofs/${path.basename(r2Name)}`, 300);
+          res.setHeader('Cache-Control', 'private, no-store');
+          res.redirect(302, signedUrl);
+          return;
+        }
+
+        const safeFile = resolveSafePath(PRIVATE_PROOFS_DIR, filename);
+        if (!safeFile || !fs.existsSync(safeFile)) {
+          res.status(404).json({ error: 'Payment proof image not found.' });
+          return;
+        }
+
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.sendFile(safeFile);
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        res.status(status).json({ error: err instanceof Error ? err.message : 'Access denied.' });
+      }
+    }
+  );
+
+  // Protected writing attachment endpoint (Teachers/Admins or approved owner)
+  app.get(
+    '/api/private/writing-attachments/:filename',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.hasLessonAccess) {
+          res.status(403).json({ error: 'Membership or instructor authorization required.' });
+          return;
+        }
+        const filename = String(req.params.filename || '');
+        const ownerPrefix = `${caller.uid.slice(0, 12)}-`;
+        if (!membership.isTeacher && !membership.isAdmin && !filename.startsWith(ownerPrefix)) {
+          res.status(403).json({ error: 'You may only access your own writing attachments.' });
+          return;
+        }
+
+        if (filename.startsWith('r2-')) {
+          if (!isR2Configured()) {
+            res.status(503).json({
+              error: 'Cloudflare R2 storage is temporarily disabled or not configured.',
+            });
+            return;
+          }
+          const r2Name = decodeURIComponent(filename.slice(3));
+          const signedUrl = getR2SignedDownloadUrl(
+            `writing-attachments/${path.basename(r2Name)}`,
+            300
+          );
+          res.setHeader('Cache-Control', 'private, no-store');
+          res.redirect(302, signedUrl);
+          return;
+        }
+
+        const safeFile = resolveSafePath(PRIVATE_WRITING_DIR, filename);
+        if (!safeFile || !fs.existsSync(safeFile)) {
+          res.status(404).json({ error: 'Attachment not found.' });
+          return;
+        }
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.sendFile(safeFile);
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        res.status(status).json({ error: err instanceof Error ? err.message : 'Access denied.' });
+      }
+    }
+  );
+
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const status = err instanceof HttpError ? err.status : 400;
+    const message = err instanceof Error ? err.message : 'Request failed';
+    res.status(status).json({ error: message });
+  });
+
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (!IS_VERCEL) {
+    if (isProd) {
+      const distDir = path.resolve(ROOT_DIR, 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    } else {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    }
+  }
+
+  return app;
+  })();
+  return cachedAppPromise;
+}
+
+if (!IS_VERCEL) {
+  createServerApp()
+    .then((app) => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`EClub4U server running on http://localhost:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start server:', err);
+      process.exit(1);
+    });
+}

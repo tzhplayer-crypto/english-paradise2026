@@ -1,0 +1,6 @@
+{
+  "name": "English Hub",
+  "description": "Online English learning platform with five interactive skill modules, student writing assignments, membership management, and a complete visual website builder.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

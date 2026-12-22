@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>EClub4U — Online English Learning Platform</title>
+    <meta
+      name="description"
+      content="Master Listening, Reading, Speaking, Writing, and Grammar with structured CEFR levels, teacher-reviewed writing assignments, and a full visual website editor."
+    />
+    <meta property="og:title" content="EClub4U — Online English Learning Platform" />
+    <meta
+      property="og:description"
+      content="Master Listening, Reading, Speaking, Writing, and Grammar with structured CEFR levels, teacher-reviewed writing assignments, and a full visual website editor."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var prefKey = 'eclub4u_theme_preference';
+          var cacheKey = 'eclub4u_site_theme_cache';
+          var rawPref = window.localStorage.getItem(prefKey);
+          var rawCache = window.localStorage.getItem(cacheKey);
+          var cached = rawCache ? JSON.parse(rawCache) : null;
+          var allowSwitch = !cached || cached.allowUserThemeSwitch !== false;
+          var defaultMode =
+            cached && (cached.defaultTheme === 'light' || cached.defaultTheme === 'dark' || cached.defaultTheme === 'system')
+              ? cached.defaultTheme
+              : 'light';
+          var mode =
+            allowSwitch && (rawPref === 'light' || rawPref === 'dark' || rawPref === 'system')
+              ? rawPref
+              : defaultMode;
+          var prefersDark =
+            window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var resolved = mode === 'system' ? (prefersDark ? 'dark' : 'light') : mode;
+          var root = document.documentElement;
+          if (resolved === 'dark') {
+            root.classList.add('dark');
+          } else {
+            root.classList.remove('dark');
+          }
+          root.dataset.theme = resolved;
+          root.style.colorScheme = resolved;
+          var palette = cached && cached[resolved];
+          if (palette && typeof palette === 'object') {
+            var map = {
+              pageBg: '--theme-page-bg',
+              cardBg: '--theme-card-bg',
+              navBg: '--theme-nav-bg',
+              textPrimary: '--theme-text-primary',
+              textSecondary: '--theme-text-secondary',
+              borderColor: '--theme-border',
+              accentColor: '--theme-accent',
+              buttonBg: '--theme-button-bg',
+              buttonText: '--theme-button-text',
+              inputBg: '--theme-input-bg',
+              hoverBg: '--theme-hover-bg',
+            };
+            var hexRe = /^#[0-9a-fA-F]{3,8}$/;
+            for (var k in map) {
+              if (typeof palette[k] === 'string' && hexRe.test(palette[k])) {
+                root.style.setProperty(map[k], palette[k]);
+              }
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-[var(--theme-page-bg)] text-[var(--theme-text-primary)] antialiased selection:bg-[#0F2342] dark:selection:bg-amber-500 selection:text-white transition-colors duration-150">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

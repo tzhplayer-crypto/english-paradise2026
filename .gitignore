@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+build/
+dist/
+dist-worker/
+.next/
+.vercel/
+.wrangler/
+coverage/
+
+# Environment variables (never commit real secrets)
+.env
+.env.*
+.env.local
+!.env.example
+
+# Private runtime OAuth tokens & admin config
+uploads/private/gmail-oauth-tokens.json
+uploads/private/admin-email-config.json
+
+# OS & logs
+.DS_Store
+*.log
+
+# Cloudflare Worker secrets
+.dev.vars
+.dev.vars.*
+
+# Local secrets and generated files
+.env
+.env.*
+!.env.example
+dist-worker/
+
+# Local backup
+step7-backup-20261221-234627/

@@ -1,0 +1,75 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "english-paradise-api",
+"main": "worker/index.ts",
+"assets": {
+  "directory": "./dist",
+  "binding": "ASSETS",
+  "not_found_handling": "single-page-application",
+  "run_worker_first": [
+    "/api/*",
+    "/uploads/*"
+  ]
+},
+  "compatibility_date": "2026-04-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  // Non-secret runtime configuration only.
+  // Store ALL private keys, tokens, and shared secrets using `wrangler secret put <NAME>`.
+  "vars": {
+    "FIREBASE_PROJECT_ID": "gen-lang-client-0307998828",
+    "FIREBASE_FIRESTORE_DATABASE_ID": "ai-studio-47e56bec-009f-4b38-90d4-91910b935708",
+    "FIREBASE_STORAGE_BUCKET": "gen-lang-client-0307998828.firebasestorage.app",
+    "ADMIN_EMAIL": "tzhplayer6@gmail.com",
+    "ADMIN_NOTIFICATION_EMAIL": "tzhplayer6@gmail.com",
+    "APP_URL": "https://english-paradise.tzhplayer6.workers.dev",
+    "ALLOWED_ORIGINS": "https://english-paradise.tzhplayer6.workers.dev,http://localhost:3000,http://localhost:5173",
+    "CFO_AUTO_APPROVAL_ENABLED": "true",
+    "CFO_EXPECTED_RECEIVER_NAME": "Thein Zaw Hein",
+    "CFO_EXPECTED_RECEIVER_PHONE": "09688453575",
+    "GEMINI_OCR_AUTO_APPROVAL_ENABLED": "true",
+    "R2_ENABLED": "false"
+  },
+  // Atomic SQLite-backed Durable Object for persistent nonce replay protection,
+  // duplicate transaction prevention, synced CFO Auto Approval flag, rate limits,
+  // in-flight locks, admin email config, and Gmail OAuth tokens/CSRF state.
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CFO_STATE",
+        "class_name": "CfoStateDurableObject"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["CfoStateDurableObject"]
+    }
+  ]
+  // Optional future R2 bucket binding for public/avatar assets and private lesson/writing media.
+  // NOT required for zero-cost deployment: payment screenshots remain strictly in-memory
+  // and deliver directly to Telegram + CFO review.
+  // To activate R2 later:
+  //   1. Create bucket: `npx wrangler r2 bucket create english-paradise-media`
+  //   2. Uncomment the `r2_buckets` block below
+  //   3. Set `"R2_ENABLED": "true"` above and redeploy
+  // ,
+  // "r2_buckets": [
+  //   {
+  //     "binding": "MEDIA_BUCKET",
+  //     "bucket_name": "english-paradise-media"
+  //   }
+  // ]
+  // Optional cutover route binding (uncomment ONLY when approved and custom domain zone is attached):
+  // ,
+  // "routes": [
+  //   {
+  //     "pattern": "your-domain.com/api/*",
+  //     "zone_name": "your-domain.com"
+  //   }
+  // ]
+}
+

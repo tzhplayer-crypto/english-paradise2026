@@ -1,0 +1,165 @@
+import type {
+  DurableObjectNamespace,
+  R2Bucket,
+} from '@cloudflare/workers-types';
+
+/**
+ * Strongly typed Cloudflare Worker bindings and environment variables.
+ * Non-secret values live in `wrangler.jsonc` `vars`.
+ * Sensitive credentials MUST be provisioned via `wrangler secret put <NAME>`.
+ */
+export interface WorkerEnv {
+  // Bindings
+  CFO_STATE: DurableObjectNamespace;
+  MEDIA_BUCKET?: R2Bucket;
+
+  // Non-secret Firebase & App vars
+  FIREBASE_PROJECT_ID?: string;
+  FIREBASE_FIRESTORE_DATABASE_ID?: string;
+  FIREBASE_STORAGE_BUCKET?: string;
+  ADMIN_EMAIL?: string;
+  ADMIN_NOTIFICATION_EMAIL?: string;
+  APP_URL?: string;
+  API_PUBLIC_BASE_URL?: string;
+  ALLOWED_ORIGINS?: string;
+
+  // Secret: Optional Firebase Service Account JSON (for unattended Firestore REST writes once Blaze/IAM is enabled)
+  FIREBASE_SERVICE_ACCOUNT_JSON?: string;
+
+  // Secret: HMAC signing key for short-lived private media URLs
+  MEDIA_SIGNING_SECRET?: string;
+
+  // Telegram Bot API (Secrets)
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_GROUP_ID?: string;
+  TELEGRAM_CHAT_ID?: string;
+
+  // CFO Google Apps Script & Auto Approval
+    // Android KPay Notification Listener authentication
+  PAYMENT_LISTENER_SECRET?: string;
+  CFO_APPS_SCRIPT_URL?: string;
+  CFO_SHARED_SECRET?: string;
+  CFO_AUTO_APPROVAL_ENABLED?: string;
+  CFO_EXPECTED_RECEIVER_NAME?: string;
+  CFO_EXPECTED_RECEIVER_PHONE?: string;
+
+  // Gmail OAuth 2.0 (Secrets)
+  GMAIL_CLIENT_ID?: string;
+  GMAIL_CLIENT_SECRET?: string;
+  GMAIL_REDIRECT_URI?: string;
+  GMAIL_REFRESH_TOKEN?: string;
+
+  // ImageKit (Secrets)
+  IMAGEKIT_URL_ENDPOINT?: string;
+  IMAGEKIT_PUBLIC_KEY?: string;
+  IMAGEKIT_PRIVATE_KEY?: string;
+  // Gemini OCR (Secret)
+  GEMINI_API_KEY?: string;
+  GEMINI_OCR_AUTO_APPROVAL_ENABLED?: string;
+  // Optional external S3-compatible R2 credentials (used for presigned redirect URLs when set)
+  R2_ENABLED?: string;
+  R2_ACCOUNT_ID?: string;
+  R2_ACCESS_KEY_ID?: string;
+  R2_SECRET_ACCESS_KEY?: string;
+  R2_BUCKET_NAME?: string;
+}
+
+export class HttpError extends Error {
+  status: number;
+  code?: string;
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.status = status;
+    if (code) this.code = code;
+  }
+}
+
+export interface VerifiedFirebaseCaller {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  signInProvider: string;
+  name: string;
+  idToken: string;
+}
+
+export interface StoredAdminEmailConfig {
+  notificationEmail: string;
+  enabled: boolean;
+  updatedAt: string;
+  updatedBy?: string;
+}
+
+export interface ServerGmailTokenStore {
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt: number;
+  scope?: string;
+  connectedEmail?: string;
+  connectedByUid?: string;
+  connectedAt?: string;
+}
+
+export interface PendingGmailOAuthState {
+  nonceHash: string;
+  codeVerifier: string;
+  adminUid: string;
+  redirectUri: string;
+  expiresAt: number;
+}
+
+export interface PendingGmailOAuthHandoffTicket {
+  adminUid: string;
+  uaHash: string;
+  hostHash: string;
+  expiresAt: number;
+}
+
+export interface TrackedGmailOAuthError {
+  error: string;
+  at: string;
+  expiresAt: number;
+}
+
+export interface SyncedCfoAutoApprovalRecord {
+  enabled: boolean;
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
+export function getWorkerAdminEmail(env: WorkerEnv): string {
+  return (env.ADMIN_EMAIL || 'tzhplayer6@gmail.com').trim().toLowerCase();
+}
+
+export function getWorkerFirebaseConfig(env: WorkerEnv): {
+  projectId: string;
+  firestoreDatabaseId: string;
+  storageBucket?: string;
+} {
+  const projectId = (env.FIREBASE_PROJECT_ID || 'gen-lang-client-0307998828').trim();
+  const firestoreDatabaseId = (
+    env.FIREBASE_FIRESTORE_DATABASE_ID ||
+    'ai-studio-47e56bec-009f-4b38-90d4-91910b935708'
+  ).trim();
+  const storageBucket = (env.FIREBASE_STORAGE_BUCKET || '').trim() || undefined;
+  return { projectId, firestoreDatabaseId, storageBucket };
+}
+
+export function isValidFirestoreId(raw: string): boolean {
+  return /^[a-zA-Z0-9_-]{1,128}$/.test(raw);
+}
+
+/**
+ * Formats a Worker-owned media/API path into an absolute URL when a public
+ * API origin is available, preserving already-absolute URLs unchanged.
+ */
+export function formatBackendMediaUrl(path: string, publicOrigin?: string): string {
+  const trimmed = (path || '').trim();
+  if (!trimmed || /^https?:\/\//i.test(trimmed)) return trimmed;
+  const normalizedPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const cleanOrigin = (publicOrigin || '').trim().replace(/\/+$/, '');
+  if (!cleanOrigin || !/^https?:\/\//i.test(cleanOrigin)) {
+    return normalizedPath;
+  }
+  return `${cleanOrigin}${normalizedPath}`;
+}

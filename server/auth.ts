@@ -1,0 +1,119 @@
+import fs from 'fs';
+import path from 'path';
+import type { Request } from 'express';
+import { getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+
+export const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'tzhplayer6@gmail.com').toLowerCase();
+
+interface FirebaseConfigFile {
+  projectId: string;
+  firestoreDatabaseId?: string;
+  storageBucket?: string;
+}
+
+let cachedConfig: FirebaseConfigFile | null = null;
+
+export function getFirebaseConfig(): FirebaseConfigFile {
+  if (cachedConfig) return cachedConfig;
+  let fileConfig: Partial<FirebaseConfigFile> = {};
+  try {
+    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(configPath)) {
+      fileConfig = JSON.parse(fs.readFileSync(configPath, 'utf8')) as FirebaseConfigFile;
+    }
+  } catch {
+    // Fall back cleanly to environment variables on serverless deployments
+  }
+  const projectId = (
+    process.env.FIREBASE_PROJECT_ID ||
+    process.env.VITE_FIREBASE_PROJECT_ID ||
+    fileConfig.projectId ||
+    ''
+  ).trim();
+  const firestoreDatabaseId = (
+    process.env.FIREBASE_FIRESTORE_DATABASE_ID ||
+    process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID ||
+    fileConfig.firestoreDatabaseId ||
+    ''
+  ).trim();
+  const storageBucket = (
+    process.env.FIREBASE_STORAGE_BUCKET ||
+    process.env.VITE_FIREBASE_STORAGE_BUCKET ||
+    fileConfig.storageBucket ||
+    ''
+  ).trim();
+
+  cachedConfig = {
+    projectId,
+    firestoreDatabaseId: firestoreDatabaseId || undefined,
+    storageBucket: storageBucket || undefined,
+  };
+  return cachedConfig;
+}
+
+export function ensureFirebaseAuthAdmin() {
+  const config = getFirebaseConfig();
+  if (getApps().length === 0) {
+    initializeApp({ projectId: config.projectId });
+  }
+  return getAuth();
+}
+
+export class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export interface VerifiedFirebaseCaller {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  signInProvider: string;
+  name: string;
+  idToken: string;
+}
+
+export function extractBearerToken(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (!header || typeof header !== 'string') return null;
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : null;
+}
+
+export async function verifyBearerRequest(req: Request): Promise<VerifiedFirebaseCaller> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    throw new HttpError(401, 'Authentication required. Please log in to continue.');
+  }
+
+  try {
+    const auth = ensureFirebaseAuthAdmin();
+    const decoded = await auth.verifyIdToken(token);
+    const firebaseClaim =
+      decoded.firebase && typeof decoded.firebase === 'object'
+        ? (decoded.firebase as { sign_in_provider?: unknown })
+        : undefined;
+    const signInProvider =
+      typeof firebaseClaim?.sign_in_provider === 'string' ? firebaseClaim.sign_in_provider : '';
+
+    return {
+      uid: decoded.uid,
+      email: typeof decoded.email === 'string' ? decoded.email : '',
+      emailVerified: decoded.email_verified === true,
+      signInProvider,
+      name:
+        typeof decoded.name === 'string' && decoded.name.trim()
+          ? decoded.name
+          : typeof decoded.email === 'string'
+            ? decoded.email.split('@')[0]
+            : 'Student',
+      idToken: token,
+    };
+  } catch {
+    throw new HttpError(401, 'Invalid or expired authentication token. Please sign in again.');
+  }
+}

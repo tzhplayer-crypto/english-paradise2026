@@ -1,0 +1,476 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Registered student, teacher, or admin user account profile",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "enum": ["student", "teacher", "admin"] },
+        "membershipStatus": { "type": "string", "enum": ["inactive", "pending", "approved", "rejected"] },
+        "membershipTier": { "type": "string", "enum": ["free", "lifetime", "plus", "pro"] },
+        "lifetimeAccess": { "type": "boolean" },
+        "lifetimeActivatedAt": { "type": "string", "maxLength": 64 },
+        "membershipExpiresAt": { "type": "string", "maxLength": 64 },
+        "membershipExpiresAtTs": { "type": "string", "format": "date-time", "description": "Authoritative Firestore Timestamp (or null for lifetime/free) used by firestore.rules to enforce membership expiry against request.time" },
+        "activePlanId": { "type": "string", "maxLength": 128 },
+        "activePlanName": { "type": "string", "maxLength": 100 },
+        "allowedModules": { "type": "array" },
+        "pendingSubscriptionId": { "type": "string", "maxLength": 128 },
+        "approvedByAdminId": { "type": "string", "maxLength": 128 },
+        "currentLevel": { "type": "string", "maxLength": 80 },
+        "bio": { "type": "string", "maxLength": 300 },
+        "learningGoal": { "type": "string", "maxLength": 160 },
+        "preferredModule": { "type": "string", "enum": ["listening", "reading", "speaking", "writing", "grammar"] },
+        "levelTestScore": { "type": "number" },
+        "enrolledCourseIds": { "type": "array" },
+        "themePreference": { "type": "string", "enum": ["light", "dark", "system"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "role", "membershipStatus", "membershipTier", "createdAt", "updatedAt"]
+    },
+    "RoleGrant": {
+      "title": "RoleGrant",
+      "description": "Explicit admin or teacher role grant document keyed by UID",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "LearningLevel": {
+      "title": "LearningLevel",
+      "description": "CEFR and custom proficiency levels managed by administrators",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "cefrCode": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "order": { "type": "number" },
+        "description": { "type": "string", "maxLength": 500 },
+        "isPublished": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "cefrCode", "order", "description", "isPublished", "createdAt", "updatedAt"]
+    },
+    "Course": {
+      "title": "Course",
+      "description": "Structured English course offered on the platform",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["listening", "reading", "speaking", "writing", "grammar", "comprehensive"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "levelId": { "type": "string", "maxLength": 128 },
+        "levelName": { "type": "string", "maxLength": 80 },
+        "instructorName": { "type": "string", "maxLength": 120 },
+        "durationLabel": { "type": "string", "maxLength": 60 },
+        "lessonCount": { "type": "number" },
+        "thumbnailUrl": { "type": "string", "maxLength": 500 },
+        "description": { "type": "string", "maxLength": 1500 },
+        "objectives": { "type": "array" },
+        "isFeatured": { "type": "boolean" },
+        "isPublished": { "type": "boolean" },
+        "membershipRequired": { "type": "string", "enum": ["free", "lifetime", "plus", "pro"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "levelId", "levelName", "description", "isFeatured", "isPublished", "membershipRequired", "createdAt", "updatedAt"]
+    },
+    "Lesson": {
+      "title": "Lesson",
+      "description": "Protected interactive lesson across Listening, Reading, Speaking, Writing, and Grammar modules",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "courseId": { "type": "string", "maxLength": 128 },
+        "module": { "type": "string", "enum": ["listening", "reading", "speaking", "writing", "grammar"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "levelId": { "type": "string", "maxLength": 128 },
+        "levelName": { "type": "string", "maxLength": 80 },
+        "order": { "type": "number" },
+        "summary": { "type": "string", "maxLength": 600 },
+        "durationMinutes": { "type": "number" },
+        "thumbnailUrl": { "type": "string", "maxLength": 500 },
+        "audioUrl": { "type": "string", "maxLength": 500 },
+        "videoUrl": { "type": "string", "maxLength": 500 },
+        "downloadableDocs": { "type": "array" },
+        "contentBlocks": { "type": "object" },
+        "exercises": { "type": "array" },
+        "isPopular": { "type": "boolean" },
+        "isFreePreview": { "type": "boolean" },
+        "isPublished": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "module", "title", "levelId", "levelName", "order", "summary", "durationMinutes", "contentBlocks", "exercises", "isPublished", "createdAt", "updatedAt"]
+    },
+    "LessonPreview": {
+      "title": "LessonPreview",
+      "description": "Public metadata-only lesson summary for navigation lists without paid content or media URLs",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "courseId": { "type": "string", "maxLength": 128 },
+        "module": { "type": "string", "enum": ["listening", "reading", "speaking", "writing", "grammar"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "levelId": { "type": "string", "maxLength": 128 },
+        "levelName": { "type": "string", "maxLength": 80 },
+        "order": { "type": "number" },
+        "summary": { "type": "string", "maxLength": 600 },
+        "durationMinutes": { "type": "number" },
+        "thumbnailUrl": { "type": "string", "maxLength": 500 },
+        "isPopular": { "type": "boolean" },
+        "isFreePreview": { "type": "boolean" },
+        "isPublished": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "module", "title", "levelId", "levelName", "order", "summary", "durationMinutes", "isPublished", "updatedAt"]
+    },
+    "WritingSubmission": {
+      "title": "WritingSubmission",
+      "description": "Student writing assignment submission with teacher rubric and feedback",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lessonId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lessonTitle": { "type": "string", "maxLength": 200 },
+        "studentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "studentEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "writingType": { "type": "string", "maxLength": 80 },
+        "promptTitle": { "type": "string", "maxLength": 240 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 20000 },
+        "wordCount": { "type": "number" },
+        "attachmentUrl": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["draft", "submitted", "reviewed", "needs_revision"] },
+        "teacherFeedback": { "type": "string", "maxLength": 5000 },
+        "overallScore": { "type": "number" },
+        "rubricScores": { "type": "object" },
+        "reviewedBy": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "lessonId", "lessonTitle", "studentId", "studentName", "studentEmail", "writingType", "promptTitle", "content", "wordCount", "status", "createdAt", "updatedAt"]
+    },
+    "StudentProgress": {
+      "title": "StudentProgress",
+      "description": "Lesson completion, exercise scores, and level test results per user",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lessonId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lessonTitle": { "type": "string", "maxLength": 200 },
+        "module": { "type": "string", "enum": ["listening", "reading", "speaking", "writing", "grammar", "level_test"] },
+        "completed": { "type": "boolean" },
+        "score": { "type": "number" },
+        "totalQuestions": { "type": "number" },
+        "durationMinutes": { "type": "number" },
+        "completedAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "lessonId", "module", "completed", "score", "totalQuestions", "updatedAt"]
+    },
+    "SitePage": {
+      "title": "SitePage",
+      "description": "Visual Website Builder page definition containing ordered sections and styled elements",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 400 },
+        "isPublished": { "type": "boolean" },
+        "isSystemPage": { "type": "boolean" },
+        "sections": { "type": "array" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "slug", "title", "isPublished", "isSystemPage", "sections", "updatedAt"]
+    },
+    "MediaItem": {
+      "title": "MediaItem",
+      "description": "Uploaded or curated media asset metadata for the Media Library and Visual Editor",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "url": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "category": { "type": "string", "enum": ["image", "audio", "video", "document"] },
+        "mimeType": { "type": "string", "maxLength": 120 },
+        "sizeBytes": { "type": "number" },
+        "altText": { "type": "string", "maxLength": 240 },
+        "isPublished": { "type": "boolean" },
+        "uploadedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "url", "category", "isPublished", "uploadedBy", "createdAt"]
+    },
+    "MembershipPlan": {
+      "title": "MembershipPlan",
+      "description": "Configurable membership plan (up to 3 tiers) and visual card design",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "tagline": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 600 },
+        "priceAmount": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 16 },
+        "billingType": { "type": "string", "enum": ["one_time", "recurring"] },
+        "billingLabel": { "type": "string", "maxLength": 100 },
+        "priceSubtitle": { "type": "string", "maxLength": 140 },
+        "summaryHeader": { "type": "string", "maxLength": 100 },
+        "durationDays": { "type": "number" },
+        "durationLabel": { "type": "string", "maxLength": 100 },
+        "allowedModules": { "type": "array" },
+        "tierKey": { "type": "string", "enum": ["free", "lifetime", "plus", "pro"] },
+        "buttonText": { "type": "string", "maxLength": 80 },
+        "cardStyles": { "type": "object" },
+        "monthlyPrice": { "type": "number" },
+        "annualPrice": { "type": "number" },
+        "features": { "type": "array" },
+        "highlighted": { "type": "boolean" },
+        "order": { "type": "number" },
+        "isPublished": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "features", "highlighted", "order", "isPublished", "updatedAt"]
+    },
+    "MembershipSubscription": {
+      "title": "MembershipSubscription",
+      "description": "Membership purchase verification request and immutable plan snapshot record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "planId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "planName": { "type": "string", "maxLength": 100 },
+        "billingType": { "type": "string", "enum": ["one_time", "recurring"] },
+        "billingCycle": { "type": "string", "enum": ["one_time", "monthly", "annual"] },
+        "durationDays": { "type": "number" },
+        "durationLabel": { "type": "string", "maxLength": 100 },
+        "allowedModules": { "type": "array" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 16 },
+        "paymentVerified": { "type": "boolean" },
+        "paymentReference": { "type": "string", "maxLength": 200 },
+        "transactionId": { "type": "string", "maxLength": 200 },
+        "paymentDate": { "type": "string", "maxLength": 40 },
+        "screenshotUrl": { "type": "string", "maxLength": 500 },
+        "screenshotFilename": { "type": "string", "maxLength": 200 },
+        "screenshotMimeType": { "type": "string", "maxLength": 80 },
+        "screenshotSizeBytes": { "type": "number" },
+        "screenshotAttached": { "type": "boolean" },
+        "screenshotSha256": { "type": "string", "maxLength": 64 },
+        "screenshotStorageMode": { "type": "string", "enum": ["telegram-group", "email-attachment", "cloudflare-r2", "server-private", "none"] },
+        "telegramNotificationStatus": { "type": "string", "enum": ["pending", "sent", "failed"] },
+        "telegramNotificationSentAt": { "type": "string", "maxLength": 64 },
+        "telegramMessageId": { "type": "string", "maxLength": 64 },
+        "telegramNotificationError": { "type": "string", "maxLength": 400 },
+        "telegramChatType": { "type": "string", "maxLength": 40 },
+        "emailNotificationStatus": { "type": "string", "enum": ["pending", "sent", "failed"] },
+        "emailNotificationSentAt": { "type": "string", "maxLength": 64 },
+        "emailNotificationId": { "type": "string", "maxLength": 160 },
+        "emailNotificationError": { "type": "string", "maxLength": 400 },
+        "emailNotificationRecipient": { "type": "string", "maxLength": 200 },
+        "paymentMethod": { "type": "string", "maxLength": 120 },
+        "verifiedBy": { "type": "string", "maxLength": 200 },
+        "verifiedByUid": { "type": "string", "maxLength": 128 },
+        "verifiedAt": { "type": "string", "maxLength": 64 },
+        "rejectionReason": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["pending_verification", "verified", "rejected", "active", "cancelled"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "userEmail", "planId", "planName", "billingType", "amount", "currency", "paymentVerified", "status", "createdAt", "updatedAt"]
+    },
+    "AdminEmailSettings": {
+      "title": "AdminEmailSettings",
+      "description": "Admin-only payment notification email settings",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "notificationEmail": { "type": "string", "format": "email", "minLength": 3, "maxLength": 200 },
+        "enabled": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "notificationEmail", "enabled", "updatedAt"]
+    },
+    "ContactMessage": {
+      "title": "ContactMessage",
+      "description": "Public contact form inquiry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "status": { "type": "string", "enum": ["unread", "read", "replied"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "email", "subject", "message", "status", "createdAt"]
+    },
+    "SiteSettings": {
+      "title": "SiteSettings",
+      "description": "Global branding, footer, payment instruction configuration, and contact details controlled by admin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "brandName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "footerSummary": { "type": "string", "maxLength": 400 },
+        "contactEmail": { "type": "string", "maxLength": 200 },
+        "contactPhone": { "type": "string", "maxLength": 60 },
+        "contactAddress": { "type": "string", "maxLength": 240 },
+        "navItems": { "type": "array" },
+        "paymentConfig": { "type": "object" },
+        "themeConfig": { "type": "object" },
+        "isPublic": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "brandName", "isPublic", "updatedAt"]
+    },
+    "SavedMaterial": {
+      "title": "SavedMaterial",
+      "description": "Private student-bookmarked lessons, saved vocabulary terms, and grammar notes",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "category": { "type": "string", "enum": ["lesson", "vocabulary", "grammar"] },
+        "lessonId": { "type": "string", "maxLength": 128 },
+        "module": { "type": "string", "enum": ["listening", "reading", "speaking", "writing", "grammar"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "subtitle": { "type": "string", "maxLength": 160 },
+        "content": { "type": "string", "maxLength": 4000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "category", "title", "content", "createdAt", "updatedAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "Targeted or broadcast student notifications for lessons, materials, membership expiry reminders, and admin announcements",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["lesson", "material", "expiry", "announcement"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "targetType": { "type": "string", "enum": ["all", "user"] },
+        "targetUserId": { "type": "string", "maxLength": 128 },
+        "actionRoute": { "type": "string", "maxLength": 160 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "type", "title", "message", "targetType", "createdAt"]
+    },
+    "NotificationReadState": {
+      "title": "NotificationReadState",
+      "description": "Per-student read/unread state for notifications",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "notificationId": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "isRead": { "type": "boolean" },
+        "readAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "notificationId", "isRead", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles isolated by owner UID and admin access"
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/RoleGrant" },
+      "description": "Admin role grants"
+    },
+    "/teachers/{userId}": {
+      "schema": { "$ref": "#/entities/RoleGrant" },
+      "description": "Teacher reviewer role grants"
+    },
+    "/levels/{levelId}": {
+      "schema": { "$ref": "#/entities/LearningLevel" },
+      "description": "Learning proficiency levels"
+    },
+    "/courses/{courseId}": {
+      "schema": { "$ref": "#/entities/Course" },
+      "description": "Platform English courses"
+    },
+    "/lessons/{lessonId}": {
+      "schema": { "$ref": "#/entities/Lesson" },
+      "description": "Protected paid learning lessons, media links, content blocks, and quizzes"
+    },
+    "/lessonCatalog/{lessonId}": {
+      "schema": { "$ref": "#/entities/LessonPreview" },
+      "description": "Public metadata-only lesson directory without paid content or media URLs"
+    },
+    "/writingSubmissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/WritingSubmission" },
+      "description": "Student writing assignment submissions and teacher feedback"
+    },
+    "/studentProgress/{progressId}": {
+      "schema": { "$ref": "#/entities/StudentProgress" },
+      "description": "Per-user lesson and level test progress"
+    },
+    "/savedMaterials/{savedId}": {
+      "schema": { "$ref": "#/entities/SavedMaterial" },
+      "description": "Per-student private saved lessons, vocabulary, and grammar notes"
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "Student notifications for lessons, materials, expiry reminders, and announcements"
+    },
+    "/notificationReads/{readId}": {
+      "schema": { "$ref": "#/entities/NotificationReadState" },
+      "description": "Per-student notification read and unread status records"
+    },
+    "/sitePages/{pageId}": {
+      "schema": { "$ref": "#/entities/SitePage" },
+      "description": "Visual Website Builder page layouts and elements"
+    },
+    "/mediaItems/{mediaId}": {
+      "schema": { "$ref": "#/entities/MediaItem" },
+      "description": "Media library uploaded images, audio, video, and PDF documents"
+    },
+    "/membershipPlans/{planId}": {
+      "schema": { "$ref": "#/entities/MembershipPlan" },
+      "description": "Membership plans and pricing"
+    },
+    "/membershipSubscriptions/{subId}": {
+      "schema": { "$ref": "#/entities/MembershipSubscription" },
+      "description": "User membership payment verification requests"
+    },
+    "/contactMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/ContactMessage" },
+      "description": "Contact Us form inquiries"
+    },
+    "/siteSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/SiteSettings" },
+      "description": "Global site configuration"
+    },
+    "/adminSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/AdminEmailSettings" },
+      "description": "Private administrator-only notification settings"
+    }
+  }
+}

@@ -1,0 +1,121 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --brand-navy: #0f2342;
+    --brand-navy-mid: #17335e;
+    --brand-accent: #c27803;
+    --brand-cobalt: #1d4ed8;
+    --surface-canvas: #fafbfd;
+    --surface-card: #ffffff;
+    --surface-muted: #f1f5f9;
+    --border-hairline: #e2e8f0;
+
+    --theme-page-bg: #FAFBFD;
+    --theme-card-bg: #FFFFFF;
+    --theme-nav-bg: #FFFFFF;
+    --theme-text-primary: #0F2342;
+    --theme-text-secondary: #475569;
+    --theme-border: #E2E8F0;
+    --theme-accent: #C27803;
+    --theme-button-bg: #0F2342;
+    --theme-button-text: #FFFFFF;
+    --theme-input-bg: #FFFFFF;
+    --theme-hover-bg: #F1F5F9;
+    color-scheme: light;
+  }
+
+  html.dark {
+    --surface-canvas: #0b1120;
+    --surface-card: #131c31;
+    --surface-muted: #1e293b;
+    --border-hairline: #26334d;
+
+    --theme-page-bg: #0B1120;
+    --theme-card-bg: #131C31;
+    --theme-nav-bg: #0F172A;
+    --theme-text-primary: #F1F5F9;
+    --theme-text-secondary: #94A3B8;
+    --theme-border: #26334D;
+    --theme-accent: #F59E0B;
+    --theme-button-bg: #1D4ED8;
+    --theme-button-text: #FFFFFF;
+    --theme-input-bg: #1A253D;
+    --theme-hover-bg: #1E293B;
+    color-scheme: dark;
+  }
+
+  html,
+  body {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: var(--theme-page-bg);
+    color: var(--theme-text-primary);
+    overflow-x: clip;
+    overflow-wrap: break-word;
+  }
+
+  html.dark input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):not([type="file"]),
+  html.dark select,
+  html.dark textarea {
+    color-scheme: dark;
+  }
+
+  html.dark option {
+    background-color: var(--theme-input-bg);
+    color: var(--theme-text-primary);
+  }
+
+  img,
+  video,
+  canvas,
+  svg {
+    max-width: 100%;
+  }
+
+  h1, h2, .font-display {
+    font-family: 'Fraunces', Georgia, serif;
+    text-wrap: balance;
+  }
+
+  .font-sans-ui {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  }
+
+  .font-mono-tabular {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Smooth focus visibility */
+:focus-visible {
+  outline: 2px solid #1d4ed8;
+  outline-offset: 2px;
+}
+
+html.dark :focus-visible {
+  outline-color: #60a5fa;
+}
+
+/* Subtle custom scrollbars for visual editor panels */
+.editor-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.editor-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.editor-scroll::-webkit-scrollbar-thumb {
+  background: rgba(15, 35, 66, 0.16);
+  border-radius: 3px;
+}
+.editor-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(15, 35, 66, 0.3);
+}
+html.dark .editor-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+}
+html.dark .editor-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}

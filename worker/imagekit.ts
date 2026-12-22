@@ -1,0 +1,194 @@
+import type { WorkerEnv } from './types.ts';
+import {
+  bytesToBase64,
+  hmacSha1Hex,
+  safeBasename,
+} from './paymentValidation.ts';
+
+export interface ImageKitConfig {
+  urlEndpoint: string;
+  publicKey: string;
+  privateKey: string;
+}
+
+export interface ImageKitStatus {
+  configured: boolean;
+  urlEndpointConfigured: boolean;
+  publicKeyConfigured: boolean;
+  privateKeyConfigured: boolean;
+}
+
+export interface ImageKitUploadResult {
+  fileId: string;
+  name: string;
+  filePath: string;
+  url: string;
+  size: number;
+  isPrivateFile: boolean;
+}
+
+function getRawImageKitConfig(env: WorkerEnv) {
+  const urlEndpoint = (env.IMAGEKIT_URL_ENDPOINT || '').trim().replace(/\/+$/, '');
+  const publicKey = (env.IMAGEKIT_PUBLIC_KEY || '').trim();
+  const privateKey = (env.IMAGEKIT_PRIVATE_KEY || '').trim();
+  return { urlEndpoint, publicKey, privateKey };
+}
+
+export function getImageKitConfig(env: WorkerEnv): ImageKitConfig | null {
+  const cfg = getRawImageKitConfig(env);
+  if (!cfg.urlEndpoint || !cfg.publicKey || !cfg.privateKey) return null;
+  try {
+    const parsed = new URL(cfg.urlEndpoint);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  } catch {
+    return null;
+  }
+  return cfg;
+}
+
+export function isImageKitConfigured(env: WorkerEnv): boolean {
+  return getImageKitConfig(env) !== null;
+}
+
+export function hasPartialImageKitConfig(env: WorkerEnv): boolean {
+  const cfg = getRawImageKitConfig(env);
+  const count =
+    (cfg.urlEndpoint ? 1 : 0) + (cfg.publicKey ? 1 : 0) + (cfg.privateKey ? 1 : 0);
+  return count > 0 && count < 3;
+}
+
+export function getImageKitStatus(env: WorkerEnv): ImageKitStatus {
+  const cfg = getRawImageKitConfig(env);
+  return {
+    configured: getImageKitConfig(env) !== null,
+    urlEndpointConfigured: Boolean(cfg.urlEndpoint),
+    publicKeyConfigured: Boolean(cfg.publicKey),
+    privateKeyConfigured: Boolean(cfg.privateKey),
+  };
+}
+
+export async function getImageKitUploadAuthParams(
+  env: WorkerEnv,
+  expireSeconds = 600
+): Promise<{
+  token: string;
+  expire: number;
+  signature: string;
+  publicKey: string;
+  urlEndpoint: string;
+}> {
+  const cfg = getImageKitConfig(env);
+  if (!cfg) {
+    throw new Error('ImageKit is not configured on this server.');
+  }
+  const token = crypto.randomUUID();
+  const expire = Math.floor(Date.now() / 1000) + Math.max(60, Math.min(3500, expireSeconds));
+  const signature = await hmacSha1Hex(cfg.privateKey, `${token}${expire}`);
+  return {
+    token,
+    expire,
+    signature,
+    publicKey: cfg.publicKey,
+    urlEndpoint: cfg.urlEndpoint,
+  };
+}
+
+export async function uploadBufferToImageKit(
+  env: WorkerEnv,
+  params: {
+    bytes: Uint8Array;
+    fileName: string;
+    mimeType: string;
+    folder: string;
+    isPrivateFile: boolean;
+    tags?: string[];
+  }
+): Promise<ImageKitUploadResult> {
+  const cfg = getImageKitConfig(env);
+  if (!cfg) {
+    throw new Error('ImageKit is not configured on this server.');
+  }
+
+  const safeName = safeBasename(params.fileName).replace(/[^a-zA-Z0-9._-]/g, '_') || 'upload.bin';
+  const normalizedFolder = `/${params.folder.replace(/^\/+|\/+$/g, '')}`;
+
+  const form = new FormData();
+  const copy = new Uint8Array(params.bytes);
+  form.append('file', new Blob([copy], { type: params.mimeType || 'application/octet-stream' }), safeName);
+  form.append('fileName', safeName);
+  form.append('folder', normalizedFolder);
+  form.append('useUniqueFileName', 'true');
+  form.append('isPrivateFile', params.isPrivateFile ? 'true' : 'false');
+  if (params.tags && params.tags.length > 0) {
+    form.append('tags', params.tags.join(','));
+  }
+
+  const authHeader = `Basic ${bytesToBase64(new TextEncoder().encode(`${cfg.privateKey}:`))}`;
+  const resp = await fetch('https://upload.imagekit.io/api/v1/files/upload', {
+    method: 'POST',
+    headers: {
+      Authorization: authHeader,
+    },
+    body: form,
+    signal: AbortSignal.timeout(25_000),
+  });
+
+  const data = (await resp.json().catch(() => ({}))) as {
+    fileId?: string;
+    name?: string;
+    filePath?: string;
+    url?: string;
+    size?: number;
+    isPrivateFile?: boolean;
+    message?: string;
+  };
+
+  if (!resp.ok || !data.url || !data.filePath) {
+    throw new Error(data.message || `ImageKit upload failed (${resp.status}).`);
+  }
+
+  return {
+    fileId: data.fileId || '',
+    name: data.name || safeName,
+    filePath: data.filePath,
+    url: data.url,
+    size: Number(data.size ?? params.bytes.byteLength),
+    isPrivateFile: Boolean(data.isPrivateFile ?? params.isPrivateFile),
+  };
+}
+
+/**
+ * Generates a short-lived signed ImageKit private URL matching ImageKit's official
+ * URL signing spec: HMAC-SHA1(privateKey, relativePathWithLeadingSlash + expireTimestamp).
+ */
+export async function getSignedImageKitUrl(
+  env: WorkerEnv,
+  rawFilePath: string,
+  expiresInSeconds = 900
+): Promise<string> {
+  const cfg = getImageKitConfig(env);
+  if (!cfg) {
+    throw new Error('ImageKit is not configured on this server.');
+  }
+
+  const endpoint = cfg.urlEndpoint.replace(/\/+$/, '');
+  const endpointPath = new URL(endpoint).pathname.replace(/^\/+|\/+$/g, '');
+  let cleanPath = rawFilePath.trim();
+  if (/^https?:\/\//i.test(cleanPath)) {
+    const parsed = new URL(cleanPath);
+    cleanPath = parsed.pathname;
+  }
+  cleanPath = `/${cleanPath.replace(/^\/+/, '')}`;
+  if (endpointPath && cleanPath.startsWith(`/${endpointPath}/`)) {
+    cleanPath = cleanPath.slice(endpointPath.length + 1);
+  }
+
+  const expire = Math.floor(Date.now() / 1000) + Math.max(60, Math.min(3600, Math.floor(expiresInSeconds)));
+  const encodedPath = cleanPath
+    .split('/')
+    .map((seg, idx) => (idx === 0 ? seg : encodeURIComponent(seg)))
+    .join('/');
+  const relativeForSigning = `${encodedPath.replace(/^\/+/, '')}${expire}`;
+  const signature = await hmacSha1Hex(cfg.privateKey, relativeForSigning);
+  return `${endpoint}${encodedPath}?ik-t=${expire}&ik-s=${signature}`;
+}
