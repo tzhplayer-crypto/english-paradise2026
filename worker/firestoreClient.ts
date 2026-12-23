@@ -33,6 +33,7 @@ export type FirestoreValue =
 interface FirestoreDocument {
   name: string;
   fields?: Record<string, FirestoreValue>;
+  updateTime?: string;
 }
 
 const FIRESTORE_FETCH_TIMEOUT_MS = 15_000;
@@ -262,6 +263,43 @@ export async function fsGetRawDoc(
   return doc.fields || {};
 }
 
+export async function fsGetRawDocWithMeta(
+  env: WorkerEnv,
+  collectionName: string,
+  docId: string,
+  bearerToken: string
+): Promise<{ fields: Record<string, FirestoreValue>; updateTime?: string } | null> {
+  const { base } = getFirestoreBaseUrl(env);
+
+  const res = await fetch(
+    `${base}/${collectionName}/${encodeURIComponent(docId)}`,
+    {
+      headers: { Authorization: `Bearer ${bearerToken}` },
+      signal: AbortSignal.timeout(FIRESTORE_FETCH_TIMEOUT_MS),
+    }
+  );
+
+  if (res.status === 404) return null;
+  if (res.status === 401 || res.status === 403) {
+    throw new HttpError(403, 'Access denied by Firestore security rules.');
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    const meta = parseFirestoreErrorMeta(errText);
+    throw new FirestoreError(
+      res.status,
+      `Firestore read failed: ${errText.slice(0, 200)}`,
+      meta
+    );
+  }
+
+  const doc = (await res.json()) as FirestoreDocument;
+  return {
+    fields: doc.fields || {},
+    ...(typeof doc.updateTime === 'string' && doc.updateTime ? { updateTime: doc.updateTime } : {}),
+  };
+}
+
 export async function fsListDocs<T>(
   env: WorkerEnv,
   collectionName: string,
@@ -450,7 +488,9 @@ export async function fsCommit(
         );
       }
 
-      if (typeof w.mustExist === 'boolean') {
+      if (typeof w.currentUpdateTime === 'string' && w.currentUpdateTime) {
+        writeObj.currentDocument = { updateTime: w.currentUpdateTime };
+      } else if (typeof w.mustExist === 'boolean') {
         writeObj.currentDocument = { exists: w.mustExist };
       }
 
@@ -521,6 +561,20 @@ export async function fsCommit(
               t.split('/')[0] + ':' + t.split(':')[1]
           )
           .join(', ')}): ${compactDetail}`,
+        meta
+      );
+    }
+
+    if (
+      res.status === 409 ||
+      res.status === 412 ||
+      meta.googleStatus === 'FAILED_PRECONDITION' ||
+      meta.googleStatus === 'ABORTED' ||
+      (res.status === 400 && compactDetail.includes('FAILED_PRECONDITION'))
+    ) {
+      throw new FirestoreError(
+        409,
+        'The record was modified concurrently. Please refresh and try again.',
         meta
       );
     }

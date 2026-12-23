@@ -13,9 +13,15 @@ export interface ImageKitConfig {
 
 export interface ImageKitStatus {
   configured: boolean;
+  partialConfig: boolean;
   urlEndpointConfigured: boolean;
   publicKeyConfigured: boolean;
   privateKeyConfigured: boolean;
+  folders: {
+    paymentQr: '/eclub4u/payment-qr';
+    lessonAudio: '/eclub4u/lesson-audio';
+    paymentProofs: '/eclub4u/payment-proofs';
+  };
 }
 
 export interface ImageKitUploadResult {
@@ -61,9 +67,15 @@ export function getImageKitStatus(env: WorkerEnv): ImageKitStatus {
   const cfg = getRawImageKitConfig(env);
   return {
     configured: getImageKitConfig(env) !== null,
+    partialConfig: hasPartialImageKitConfig(env),
     urlEndpointConfigured: Boolean(cfg.urlEndpoint),
     publicKeyConfigured: Boolean(cfg.publicKey),
     privateKeyConfigured: Boolean(cfg.privateKey),
+    folders: {
+      paymentQr: '/eclub4u/payment-qr',
+      lessonAudio: '/eclub4u/lesson-audio',
+      paymentProofs: '/eclub4u/payment-proofs',
+    },
   };
 }
 
@@ -147,19 +159,27 @@ export async function uploadBufferToImageKit(
     throw new Error(data.message || `ImageKit upload failed (${resp.status}).`);
   }
 
+  const confirmedPrivate = Boolean(data.isPrivateFile ?? params.isPrivateFile);
+  if (params.isPrivateFile && !confirmedPrivate) {
+    if (data.fileId) {
+      await deleteImageKitFile(env, data.fileId).catch(() => {});
+    }
+    throw new Error('ImageKit did not mark the uploaded file as private.');
+  }
+
   return {
     fileId: data.fileId || '',
     name: data.name || safeName,
     filePath: data.filePath,
     url: data.url,
     size: Number(data.size ?? params.bytes.byteLength),
-    isPrivateFile: Boolean(data.isPrivateFile ?? params.isPrivateFile),
+    isPrivateFile: confirmedPrivate,
   };
 }
 
 /**
  * Generates a short-lived signed ImageKit private URL matching ImageKit's official
- * URL signing spec: HMAC-SHA1(privateKey, relativePathWithLeadingSlash + expireTimestamp).
+ * URL signing spec (@imagekit/nodejs): HMAC-SHA1(privateKey, relativePathWithoutLeadingSlash + expireTimestamp).
  */
 export async function getSignedImageKitUrl(
   env: WorkerEnv,
@@ -184,11 +204,64 @@ export async function getSignedImageKitUrl(
   }
 
   const expire = Math.floor(Date.now() / 1000) + Math.max(60, Math.min(3600, Math.floor(expiresInSeconds)));
-  const encodedPath = cleanPath
-    .split('/')
-    .map((seg, idx) => (idx === 0 ? seg : encodeURIComponent(seg)))
-    .join('/');
+  const encodedPath = encodeURI(cleanPath);
   const relativeForSigning = `${encodedPath.replace(/^\/+/, '')}${expire}`;
   const signature = await hmacSha1Hex(cfg.privateKey, relativeForSigning);
   return `${endpoint}${encodedPath}?ik-t=${expire}&ik-s=${signature}`;
 }
+
+/**
+ * Removes sensitive ImageKit credentials, endpoints, query strings, and control
+ * characters before logging or returning an error message to clients.
+ */
+export function sanitizeImageKitError(env: WorkerEnv, rawError: unknown): string {
+  const raw = rawError instanceof Error ? rawError.message : String(rawError || '');
+  let cleaned = raw
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[redacted-url]');
+  const cfg = getRawImageKitConfig(env);
+  for (const secret of [cfg.privateKey, cfg.publicKey, cfg.urlEndpoint]) {
+    if (secret && secret.length >= 4) {
+      cleaned = cleaned.split(secret).join('[redacted]');
+    }
+  }
+  cleaned = cleaned
+    .replace(/\b(private_|public_)[A-Za-z0-9+/=_-]{6,}/g, '[redacted-key]')
+    .slice(0, 220)
+    .trim();
+  return cleaned || 'Storage provider request failed.';
+}
+
+/**
+ * Deletes an ImageKit file by fileId via the ImageKit REST API. Treats 404 as already removed.
+ */
+export async function deleteImageKitFile(env: WorkerEnv, fileId: string): Promise<void> {
+  const trimmed = String(fileId || '').trim();
+  if (!trimmed || !/^[a-zA-Z0-9_-]{6,160}$/.test(trimmed)) {
+    return;
+  }
+  const cfg = getImageKitConfig(env);
+  if (!cfg) {
+    throw new Error('ImageKit is not configured on this server.');
+  }
+  const authHeader = `Basic ${bytesToBase64(new TextEncoder().encode(`${cfg.privateKey}:`))}`;
+  const resp = await fetch(`https://api.imagekit.io/v1/files/${encodeURIComponent(trimmed)}`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: authHeader,
+    },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (resp.status === 404) {
+    return;
+  }
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(
+      `ImageKit file delete failed (${resp.status}): ${sanitizeImageKitError(env, errText)}`
+    );
+  }
+}
+

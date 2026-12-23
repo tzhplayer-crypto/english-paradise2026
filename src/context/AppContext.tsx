@@ -66,6 +66,7 @@ import type {
   NavItemConfig,
   NotificationReadState,
   NotificationType,
+  AdminScreenshotUploadResult,
   PageSection,
   PaymentEmailRetryResult,
   PaymentSubmissionResult,
@@ -232,6 +233,10 @@ interface AppContextValue {
     subscriptionId: string,
     screenshotFile: File
   ) => Promise<PaymentEmailRetryResult>;
+  uploadAdminPaymentScreenshot: (
+    subscriptionId: string,
+    screenshotFile: File
+  ) => Promise<AdminScreenshotUploadResult>;
   verifyLifetimePurchase: (
     purchaseId: string,
     userId: string,
@@ -239,6 +244,13 @@ interface AppContextValue {
     userEmail?: string,
     rejectionReason?: string
   ) => Promise<{ activatedAccount: boolean }>;
+  revokeMembership: (
+    purchaseId: string,
+    reason?: string,
+    options?: { confirmReRevoke?: boolean }
+  ) => Promise<void>;
+  archiveMembershipRequest: (purchaseId: string) => Promise<void>;
+  restoreMembershipRequest: (purchaseId: string) => Promise<void>;
   updateUserRoleAndTier: (
     uid: string,
     role: UserRole,
@@ -1167,10 +1179,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const [statusRes, teacherDoc, userDoc] = await Promise.all([
           fetch(resolveApiUrl('/api/membership/status'), {
             headers: { Authorization: `Bearer ${token}` },
-          }).catch(() => null),
+          }).catch((err) => {
+            console.warn('Membership status request failed:', err);
+            return null;
+          }),
           getDoc(doc(db, 'teachers', user.uid)).catch(() => null),
           getDoc(doc(db, 'users', user.uid)).catch(() => null),
         ]);
+
+        if (statusRes && !statusRes.ok) {
+          console.warn(
+            `Membership status request returned HTTP ${statusRes.status} from ${resolveApiUrl('/api/membership/status')}`
+          );
+        }
 
         const statusPayload =
           statusRes && statusRes.ok
@@ -2487,15 +2508,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
 
       const newSubId = String(data.subscriptionId);
+      const ocrApproved = Boolean(data.paymentOcrApproved);
       const nextStatus: MembershipStatus =
-        (data.membershipStatus as MembershipStatus) || 'pending';
+        (data.membershipStatus as MembershipStatus) || (ocrApproved ? 'approved' : 'pending');
+      const resolvedStorageMode =
+        data.screenshotStorageMode === 'imagekit' ? 'imagekit' : 'telegram-group';
 
       setUserProfile((prev) =>
         prev
           ? {
               ...prev,
               membershipStatus: nextStatus || prev.membershipStatus || 'pending',
-              pendingSubscriptionId: newSubId,
+              pendingSubscriptionId: ocrApproved ? undefined : newSubId,
             }
           : prev
       );
@@ -2516,17 +2540,27 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           allowedModules: payload.plan.allowedModules,
           amount,
           currency,
-          paymentVerified: false,
+          paymentVerified: ocrApproved,
           ...(cleanTx ? { paymentReference: cleanTx, transactionId: cleanTx } : {}),
           paymentDate: payload.paymentDate.trim().slice(0, 40),
           paymentMethod: payload.paymentMethod?.trim().slice(0, 120),
-          screenshotStorageMode: 'telegram-group',
+          screenshotStorageMode: resolvedStorageMode,
+          ...(resolvedStorageMode === 'imagekit'
+            ? { screenshotUrl: `/api/private/payment-proofs/ik-${encodeURIComponent(newSubId)}` }
+            : {}),
           screenshotFilename: payload.screenshotFile?.name,
-          screenshotAttached: Boolean(data.telegramNotificationSent),
+          screenshotAttached:
+            resolvedStorageMode === 'imagekit' || Boolean(data.telegramNotificationSent),
           telegramNotificationStatus: data.telegramNotificationStatus === 'sent' ? 'sent' : 'failed',
           telegramMessageId: typeof data.telegramMessageId === 'string' ? data.telegramMessageId : undefined,
           telegramNotificationError: typeof data.telegramError === 'string' ? data.telegramError : undefined,
-          status: 'pending_verification',
+          ...(typeof data.paymentOcrStatus === 'string' && data.paymentOcrStatus !== 'disabled'
+            ? {
+                paymentOcrStatus: data.paymentOcrStatus as MembershipSubscription['paymentOcrStatus'],
+                paymentOcrProvider: 'gemini' as const,
+              }
+            : {}),
+          status: ocrApproved ? 'verified' : 'pending_verification',
           createdAt: new Date().toISOString(),
         };
         return [optimistic, ...prev];
@@ -2619,6 +2653,78 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [firebaseUser, refreshUserAndAdminData]
   );
 
+  const uploadAdminPaymentScreenshot = useCallback(
+    async (
+      subscriptionId: string,
+      screenshotFile: File
+    ): Promise<AdminScreenshotUploadResult> => {
+      if (!firebaseUser) {
+        setAuthModalOpen(true);
+        throw new Error('Please sign in as an administrator to upload a payment screenshot.');
+      }
+      const token = await firebaseUser.getIdToken();
+      const fd = new FormData();
+      fd.append('screenshot', screenshotFile);
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 35_000);
+      let res: Response;
+      try {
+        res = await fetch(
+          resolveApiUrl(
+            `/api/admin/memberships/${encodeURIComponent(sanitizeId(subscriptionId))}/screenshot`
+          ),
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+            body: fd,
+            signal: controller.signal,
+          }
+        );
+      } catch (fetchErr) {
+        if (fetchErr instanceof DOMException && fetchErr.name === 'AbortError') {
+          throw new Error(
+            'Screenshot upload timed out waiting for the server. Please try again.'
+          );
+        }
+        throw fetchErr;
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok || !data?.screenshotUrl) {
+        throw new Error(
+          data?.error || `Unable to upload payment screenshot (HTTP ${res.status}).`
+        );
+      }
+
+      await refreshUserAndAdminData().catch(() => {});
+
+      return {
+        ok: true,
+        subscriptionId: String(data.subscriptionId || subscriptionId),
+        storageProvider:
+          data.storageProvider === 'cloudflare-r2' ? 'cloudflare-r2' : 'imagekit',
+        screenshotUrl: String(data.screenshotUrl),
+        screenshotFilename: String(data.screenshotFilename || screenshotFile.name),
+        screenshotMimeType: String(data.screenshotMimeType || screenshotFile.type),
+        screenshotSizeBytes: Number(data.screenshotSizeBytes || screenshotFile.size),
+        screenshotSha256: String(data.screenshotSha256 || ''),
+        screenshotStorageMode:
+          data.screenshotStorageMode === 'cloudflare-r2' ? 'cloudflare-r2' : 'imagekit',
+        ...(typeof data.screenshotStorageFileId === 'string' && data.screenshotStorageFileId
+          ? { screenshotStorageFileId: data.screenshotStorageFileId }
+          : {}),
+        ...(typeof data.screenshotStorageFilePath === 'string' && data.screenshotStorageFilePath
+          ? { screenshotStorageFilePath: data.screenshotStorageFilePath }
+          : {}),
+      };
+    },
+    [firebaseUser, refreshUserAndAdminData]
+  );
+
   const requestLifetimeMembership = useCallback(
     async (plan: MembershipPlan, paymentReference?: string) => {
       if (!firebaseUser || !userProfile) {
@@ -2663,6 +2769,86 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       await refreshUserAndAdminData();
       return { activatedAccount: approve && Boolean(data?.userId && data.userId !== 'guest') };
+    },
+    [firebaseUser, isAdmin, refreshUserAndAdminData]
+  );
+
+  const revokeMembership = useCallback(
+    async (
+      purchaseId: string,
+      reason?: string,
+      options?: { confirmReRevoke?: boolean }
+    ): Promise<void> => {
+      if (!isAdmin || !firebaseUser) return;
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch(
+        resolveApiUrl(`/api/admin/memberships/${encodeURIComponent(sanitizeId(purchaseId))}/revoke`),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            confirmRevoke: true,
+            reason: (reason || '').trim(),
+            confirmReRevoke: options?.confirmReRevoke === true,
+          }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || 'Unable to revoke membership.');
+      }
+      await refreshUserAndAdminData();
+    },
+    [firebaseUser, isAdmin, refreshUserAndAdminData]
+  );
+
+  const archiveMembershipRequest = useCallback(
+    async (purchaseId: string): Promise<void> => {
+      if (!isAdmin || !firebaseUser) return;
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch(
+        resolveApiUrl(`/api/admin/memberships/${encodeURIComponent(sanitizeId(purchaseId))}/archive`),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ confirmArchive: true }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || 'Unable to archive membership request.');
+      }
+      await refreshUserAndAdminData();
+    },
+    [firebaseUser, isAdmin, refreshUserAndAdminData]
+  );
+
+  const restoreMembershipRequest = useCallback(
+    async (purchaseId: string): Promise<void> => {
+      if (!isAdmin || !firebaseUser) return;
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch(
+        resolveApiUrl(`/api/admin/memberships/${encodeURIComponent(sanitizeId(purchaseId))}/restore`),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({}),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || 'Unable to restore membership request.');
+      }
+      await refreshUserAndAdminData();
     },
     [firebaseUser, isAdmin, refreshUserAndAdminData]
   );
@@ -2943,7 +3129,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     requestLifetimeMembership,
     submitLifetimePayment,
     retryPaymentNotificationEmail,
+    uploadAdminPaymentScreenshot,
     verifyLifetimePurchase,
+    revokeMembership,
+    archiveMembershipRequest,
+    restoreMembershipRequest,
     updateUserRoleAndTier,
     sendContactMessage,
     updateContactMessageStatus,

@@ -11,9 +11,13 @@ import {
   type VerifiedFirebaseCaller,
 } from './server/auth.ts';
 import {
+  FirestoreError,
+  fromFirestoreDoc,
   fsCommit,
+  fsDeleteDoc,
   fsGetDoc,
   fsGetRawDoc,
+  fsGetRawDocWithMeta,
   fsListAllRawDocs,
   fsListDocs,
   fsQueryDocsByField,
@@ -26,19 +30,35 @@ import {
   resolveEffectiveExpiryMs,
 } from './src/utils/membershipExpiry.ts';
 import {
+  deletePrivateR2Object,
   getR2SignedDownloadUrl,
   getR2Status,
   isR2Configured,
   putPrivateR2Object,
+  sanitizeR2Error,
 } from './server/r2.ts';
 import {
+  deleteImageKitFile,
+  downloadPrivateImageKitFile,
   getImageKitStatus,
   getImageKitUploadAuthParams,
   getSignedImageKitUrl,
   hasPartialImageKitConfig,
   isImageKitConfigured,
+  sanitizeImageKitError,
   uploadBufferToImageKit,
 } from './server/imagekit.ts';
+import {
+  hasServiceAccountSecret,
+  inspectServiceAccountConfig,
+  mintServiceAccountFirestoreToken,
+} from './server/firebaseServiceAccount.ts';
+import {
+  getGeminiOcrConfigStatus,
+  isGeminiOcrAutoApprovalEnabled,
+  verifyPaymentScreenshotWithGemini,
+} from './server/paymentOcr.ts';
+import { diagnoseDecisionRuleFailures } from './server/decisionRuleDiagnostics.ts';
 import {
   GMAIL_CALLBACK_PATH,
   GMAIL_START_PATH,
@@ -79,7 +99,10 @@ import {
 } from './server/telegram.ts';
 import { getCfoStatus, sendPaymentToCfo } from './server/cfo.ts';
 import {
+  buildMembershipArchiveWrites,
   buildMembershipDecisionWrites,
+  buildMembershipRestoreWrites,
+  buildMembershipRevokeWrites,
   computePlanEntitlement,
 } from './server/membershipDecision.ts';
 import {
@@ -284,6 +307,48 @@ const paymentIpRateMap = new Map<string, { count: number; resetAt: number }>();
 const retryEmailRateMap = new Map<string, { count: number; resetAt: number }>();
 const inFlightSubmitUids = new Set<string>();
 const inFlightTelegramIds = new Set<string>();
+const inFlightAdminScreenshotIds = new Set<string>();
+
+function safeDecodeSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeStrictSegment(raw: string): string | null {
+  const base = path.basename(String(raw || '').replace(/\\/g, '/'));
+  if (!base || base === '.' || base === '..' || base.includes('..') || /[\0\r\n/\\]/.test(base)) {
+    return null;
+  }
+  if (!/^[a-zA-Z0-9._-]+$/.test(base)) {
+    return null;
+  }
+  return base;
+}
+
+function extractR2PaymentProofKey(sub: Partial<MembershipSubscription>): string {
+  const storedPath = String(sub.screenshotStorageFilePath || '').trim();
+  if (
+    sub.screenshotStorageMode === 'cloudflare-r2' &&
+    storedPath.startsWith('payment-proofs/') &&
+    !storedPath.includes('..')
+  ) {
+    const seg = sanitizeStrictSegment(storedPath.slice('payment-proofs/'.length));
+    if (seg) return `payment-proofs/${seg}`;
+  }
+  const url = String(sub.screenshotUrl || '').trim();
+  const marker = '/api/private/payment-proofs/r2-';
+  const idx = url.indexOf(marker);
+  if (idx >= 0) {
+    const encoded = url.slice(idx + marker.length).split('?')[0];
+    const decoded = safeDecodeSegment(encoded);
+    const seg = decoded ? sanitizeStrictSegment(decoded) : null;
+    if (seg) return `payment-proofs/${seg}`;
+  }
+  return '';
+}
 
 function checkPaymentSubmitRateLimit(key: string): { allowed: true } | { allowed: false; message: string } {
   const now = Date.now();
@@ -563,6 +628,8 @@ export async function createServerApp(): Promise<express.Express> {
       gmailClientSecretConfigured: gmailDiagnostics.clientSecretConfigured,
       gmailCredentialsConfigured: gmailDiagnostics.credentialsConfigured,
       gmailStatus: gmailDiagnostics.status,
+      firebaseServiceAccount: inspectServiceAccountConfig(),
+      geminiOcr: getGeminiOcrConfigStatus(),
     });
   });
 
@@ -739,14 +806,12 @@ export async function createServerApp(): Promise<express.Express> {
               });
               return;
             } catch (ikErr) {
+              const safeErr = sanitizeImageKitError(ikErr);
               console.error('[upload] ImageKit payment-qr upload failed', {
-                message: ikErr instanceof Error ? ikErr.message.slice(0, 240) : 'Unknown error',
+                reason: safeErr,
               });
               res.status(502).json({
-                error:
-                  ikErr instanceof Error
-                    ? `ImageKit payment QR upload failed: ${ikErr.message}`
-                    : 'ImageKit payment QR upload failed.',
+                error: `ImageKit payment QR upload failed: ${safeErr}`,
               });
               return;
             }
@@ -827,14 +892,12 @@ export async function createServerApp(): Promise<express.Express> {
               });
               return;
             } catch (ikErr) {
+              const safeErr = sanitizeImageKitError(ikErr);
               console.error('[upload] ImageKit lesson-audio upload failed', {
-                message: ikErr instanceof Error ? ikErr.message.slice(0, 240) : 'Unknown error',
+                reason: safeErr,
               });
               res.status(502).json({
-                error:
-                  ikErr instanceof Error
-                    ? `ImageKit lesson audio upload failed: ${ikErr.message}`
-                    : 'ImageKit lesson audio upload failed.',
+                error: `ImageKit lesson audio upload failed: ${safeErr}`,
               });
               return;
             }
@@ -1026,13 +1089,26 @@ export async function createServerApp(): Promise<express.Express> {
           sha256: screenshotSha256,
         };
 
+        // Mint least-privilege server Firestore token when FIREBASE_SERVICE_ACCOUNT_JSON is configured
+        // (required for unattended auto-approval writes; non-approval submission falls back to caller.idToken)
+        let serviceAccountToken: string | null = null;
+        try {
+          serviceAccountToken = await mintServiceAccountFirestoreToken();
+        } catch {
+          console.warn('[payments/submit] service account token mint failed', {
+            stage: 'service_account_token',
+          });
+          serviceAccountToken = null;
+        }
+        const paymentFirestoreToken = serviceAccountToken || caller.idToken;
+
         // Prevent duplicate submissions (by pending status, duplicate screenshot hash, or duplicate transaction ID)
         const normalizedTx = transactionId.toLowerCase();
         const existingSubs = await fsQueryDocsByField<MembershipSubscription>(
           'membershipSubscriptions',
           'userId',
           caller.uid,
-          caller.idToken,
+          paymentFirestoreToken,
           50
         ).catch(() => []);
 
@@ -1082,7 +1158,7 @@ export async function createServerApp(): Promise<express.Express> {
           resolvedPlan = await fsGetDoc<MembershipPlan>(
             'membershipPlans',
             requestedPlanId,
-            caller.idToken
+            paymentFirestoreToken
           );
         } catch {
           resolvedPlan = null;
@@ -1123,9 +1199,38 @@ export async function createServerApp(): Promise<express.Express> {
           return;
         }
 
-        // Screenshots are NEVER stored on server disk, Firebase Storage, R2, or sent to Gmail — delivered directly to Telegram Group from memory
+        // Store payment screenshot in private ImageKit folder when configured (never public; cleanup if Firestore commit fails)
         const subId = `sub_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
         const submittedAtIso = new Date().toISOString();
+        let uploadedIkFileId = '';
+        let uploadedIkFilePath = '';
+        let imagekitUploadStatus: 'stored' | 'failed' | 'unconfigured' = isImageKitConfigured()
+          ? 'failed'
+          : 'unconfigured';
+        let imagekitUploadError = '';
+
+        if (isImageKitConfigured()) {
+          const uniqueIkName = `pay_${subId}_${crypto.randomBytes(4).toString('hex')}${validatedImage.ext}`;
+          try {
+            const ikResult = await uploadBufferToImageKit({
+              buffer: validatedImage.buffer,
+              fileName: uniqueIkName,
+              mimeType: validatedImage.mimeType,
+              folder: '/eclub4u/payment-proofs',
+              isPrivateFile: true,
+              tags: ['payment-proof', 'student-submit'],
+            });
+            uploadedIkFileId = ikResult.fileId;
+            uploadedIkFilePath = ikResult.filePath;
+            imagekitUploadStatus = 'stored';
+          } catch (ikErr) {
+            imagekitUploadError = sanitizeImageKitError(ikErr);
+            console.warn('[payments/submit] ImageKit private upload failed', {
+              subscriptionId: subId,
+              reason: imagekitUploadError,
+            });
+          }
+        }
 
         const subFields: Record<string, unknown> = {
           id: subId,
@@ -1145,9 +1250,22 @@ export async function createServerApp(): Promise<express.Express> {
           paymentVerified: false,
           ...(transactionId ? { paymentReference: transactionId, transactionId } : {}),
           paymentDate,
-          screenshotAttached: false,
+          screenshotAttached: imagekitUploadStatus === 'stored',
           screenshotSha256: validatedImage.sha256,
-          screenshotStorageMode: 'telegram-group',
+          screenshotStorageMode: imagekitUploadStatus === 'stored' ? 'imagekit' : 'telegram-group',
+          ...(imagekitUploadStatus === 'stored'
+            ? {
+                screenshotUrl: `/api/private/payment-proofs/ik-${encodeURIComponent(subId)}`,
+                screenshotStorageFileId: uploadedIkFileId,
+                screenshotStorageFilePath: uploadedIkFilePath,
+                imagekitStorageStatus: 'stored',
+              }
+            : imagekitUploadStatus === 'failed'
+              ? {
+                  imagekitStorageStatus: 'failed',
+                  imagekitStorageError: imagekitUploadError.slice(0, 390),
+                }
+              : {}),
           screenshotFilename: validatedImage.filename,
           screenshotMimeType: validatedImage.mimeType,
           screenshotSizeBytes: validatedImage.sizeBytes,
@@ -1214,8 +1332,16 @@ export async function createServerApp(): Promise<express.Express> {
         }
 
         try {
-          await fsCommit(writes, caller.idToken);
+          await fsCommit(writes, paymentFirestoreToken);
         } catch (commitErr) {
+          if (uploadedIkFileId && isImageKitConfigured()) {
+            await deleteImageKitFile(uploadedIkFileId).catch((cleanupErr) => {
+              console.warn('[payments/submit] Orphan ImageKit cleanup failed', {
+                subscriptionId: subId,
+                reason: sanitizeImageKitError(cleanupErr),
+              });
+            });
+          }
           if (commitErr instanceof HttpError && commitErr.status === 403) {
             const failedChecks: string[] = [];
             const validIdRe = /^[a-zA-Z0-9_\-]{1,128}$/;
@@ -1333,7 +1459,7 @@ export async function createServerApp(): Promise<express.Express> {
               'updatedAt',
             ]);
             const rawUserFields = membership.profile
-              ? await fsGetRawDoc('users', caller.uid, caller.idToken).catch(() => null)
+              ? await fsGetRawDoc('users', caller.uid, paymentFirestoreToken).catch(() => null)
               : null;
             if (membership.profile && rawUserFields) {
               const rawKeys = Object.keys(rawUserFields);
@@ -1442,6 +1568,266 @@ export async function createServerApp(): Promise<express.Express> {
           throw commitErr;
         }
 
+        // Gemini OCR Auto Approval (Preview Express parity with Production worker/index.ts; KPay Notification excluded)
+        let ocrAutoApproved = false;
+        let paymentOcrStatus: 'disabled' | 'completed' | 'failed' | 'manual_review' = 'disabled';
+        let paymentOcrReason = '';
+
+        if (isGeminiOcrAutoApprovalEnabled()) {
+          try {
+            let ocrImageBytes: Buffer | null = null;
+            let ocrMimeType = validatedImage.mimeType;
+
+            if (imagekitUploadStatus === 'stored' && uploadedIkFilePath) {
+              try {
+                const retrieved = await downloadPrivateImageKitFile(uploadedIkFilePath, {
+                  maxBytes: MAX_PAYMENT_SCREENSHOT_BYTES,
+                  timeoutMs: 15_000,
+                });
+                ocrImageBytes = retrieved.bytes;
+                if (
+                  retrieved.contentType === 'image/jpeg' ||
+                  retrieved.contentType === 'image/png' ||
+                  retrieved.contentType === 'image/webp'
+                ) {
+                  ocrMimeType = retrieved.contentType;
+                }
+              } catch (retrieveErr) {
+                const safeRetrieveErr = sanitizeImageKitError(retrieveErr);
+                console.warn('[payments/submit] Private ImageKit retrieval for OCR failed', {
+                  subscriptionId: subId,
+                  reason: safeRetrieveErr,
+                });
+                paymentOcrStatus = 'failed';
+                paymentOcrReason = `Private screenshot retrieval failed: ${safeRetrieveErr}. Manual review required.`;
+                await fsCommit(
+                  [
+                    {
+                      collection: 'membershipSubscriptions',
+                      docId: subId,
+                      fields: {
+                        paymentOcrStatus: 'failed',
+                        paymentOcrProvider: 'gemini',
+                        paymentOcrError: paymentOcrReason.slice(0, 390),
+                        paymentOcrProcessedAt: new Date().toISOString(),
+                      },
+                      updateMaskPaths: [
+                        'paymentOcrStatus',
+                        'paymentOcrProvider',
+                        'paymentOcrError',
+                        'paymentOcrProcessedAt',
+                      ],
+                      serverTimestampFields: ['updatedAt'],
+                      mustExist: true,
+                    },
+                  ],
+                  paymentFirestoreToken
+                ).catch(() => {});
+              }
+            } else if (imagekitUploadStatus === 'failed') {
+              paymentOcrStatus = 'failed';
+              paymentOcrReason =
+                'Private ImageKit screenshot upload failed. Manual review required.';
+              await fsCommit(
+                [
+                  {
+                    collection: 'membershipSubscriptions',
+                    docId: subId,
+                    fields: {
+                      paymentOcrStatus: 'failed',
+                      paymentOcrProvider: 'gemini',
+                      paymentOcrError: paymentOcrReason.slice(0, 390),
+                      paymentOcrProcessedAt: new Date().toISOString(),
+                    },
+                    updateMaskPaths: [
+                      'paymentOcrStatus',
+                      'paymentOcrProvider',
+                      'paymentOcrError',
+                      'paymentOcrProcessedAt',
+                    ],
+                    serverTimestampFields: ['updatedAt'],
+                    mustExist: true,
+                  },
+                ],
+                paymentFirestoreToken
+              ).catch(() => {});
+            } else {
+              ocrImageBytes = validatedImage.buffer;
+            }
+
+            if (ocrImageBytes) {
+              const ocrResult = await verifyPaymentScreenshotWithGemini({
+                imageBytes: ocrImageBytes,
+                mimeType: ocrMimeType,
+                expectedAmount: amount,
+                expectedCurrency: currency,
+              });
+
+              let persistedResult = ocrResult;
+
+              if (ocrResult.approved && ocrResult.status === 'completed') {
+                if (!serviceAccountToken) {
+                  persistedResult = {
+                    ...ocrResult,
+                    status: 'manual_review',
+                    approved: false,
+                    reason:
+                      'OCR matched, but FIREBASE_SERVICE_ACCOUNT_JSON is not configured for server-side approval. Manual review required.',
+                  };
+                } else {
+                  try {
+                    const targetUser = await fsGetDoc<UserProfile>(
+                      'users',
+                      caller.uid,
+                      serviceAccountToken
+                    ).catch(() => null);
+
+                    if (!targetUser) {
+                      throw new Error('User profile unavailable for automatic approval.');
+                    }
+
+                    const decision = buildMembershipDecisionWrites({
+                      subId,
+                      subDoc: {
+                        ...subFields,
+                        status: 'pending_verification',
+                        paymentVerified: false,
+                      } as unknown as MembershipSubscription,
+                      targetUser,
+                      planFallback: authoritativePlan,
+                      approve: true,
+                      actorEmailOrId: 'Gemini OCR Auto Approval',
+                      actorUid: 'gemini-ocr-auto',
+                      now: new Date(),
+                    });
+
+                    const approvalWrites = decision.writes.map((write) => ({ ...write }));
+                    const subscriptionWrite = approvalWrites.find(
+                      (write) =>
+                        write.collection === 'membershipSubscriptions' && write.docId === subId
+                    );
+                    const userWrite = approvalWrites.find(
+                      (write) => write.collection === 'users' && write.docId === caller.uid
+                    );
+
+                    if (decision.alreadyProcessed || !subscriptionWrite || !userWrite) {
+                      throw new Error('Automatic approval writes could not be prepared.');
+                    }
+
+                    const ocrFields: Record<string, unknown> = {
+                      paymentOcrStatus: 'completed',
+                      paymentOcrProvider: ocrResult.provider,
+                      paymentOcrModel: ocrResult.model,
+                      paymentOcrResult: { ...ocrResult },
+                      paymentOcrProcessedAt: ocrResult.processedAt,
+                      paymentOcrError: '',
+                    };
+
+                    Object.assign(subscriptionWrite.fields, ocrFields);
+                    subscriptionWrite.updateMaskPaths = [
+                      ...(subscriptionWrite.updateMaskPaths || []),
+                      ...Object.keys(ocrFields),
+                    ];
+
+                    userWrite.fields.pendingSubscriptionId = '';
+                    userWrite.updateMaskPaths = Array.from(
+                      new Set([...(userWrite.updateMaskPaths || []), 'pendingSubscriptionId'])
+                    );
+
+                    await fsCommit(approvalWrites, serviceAccountToken);
+
+                    ocrAutoApproved = true;
+                    paymentOcrStatus = 'completed';
+                    paymentOcrReason = ocrResult.reason;
+                  } catch (approvalErr) {
+                    console.warn(
+                      '[payments/submit] Gemini auto-approval failed; manual review required',
+                      approvalErr instanceof Error ? approvalErr.message.slice(0, 200) : 'Unknown'
+                    );
+                    persistedResult = {
+                      ...ocrResult,
+                      status: 'manual_review',
+                      approved: false,
+                      reason:
+                        'OCR matched, but automatic membership activation could not be completed. Manual review required.',
+                    };
+                  }
+                }
+              }
+
+              if (!ocrAutoApproved) {
+                paymentOcrStatus = persistedResult.status;
+                paymentOcrReason = persistedResult.reason;
+                await fsCommit(
+                  [
+                    {
+                      collection: 'membershipSubscriptions',
+                      docId: subId,
+                      fields: {
+                        paymentOcrStatus: persistedResult.status,
+                        paymentOcrProvider: persistedResult.provider,
+                        paymentOcrModel: persistedResult.model,
+                        paymentOcrResult: { ...persistedResult },
+                        paymentOcrProcessedAt: persistedResult.processedAt,
+                        paymentOcrError:
+                          persistedResult.status === 'failed'
+                            ? persistedResult.reason.slice(0, 400)
+                            : '',
+                      },
+                      updateMaskPaths: [
+                        'paymentOcrStatus',
+                        'paymentOcrProvider',
+                        'paymentOcrModel',
+                        'paymentOcrResult',
+                        'paymentOcrProcessedAt',
+                        'paymentOcrError',
+                      ],
+                      serverTimestampFields: ['updatedAt'],
+                      mustExist: true,
+                    },
+                  ],
+                  paymentFirestoreToken
+                ).catch((persistErr) => {
+                  console.warn(
+                    '[payments/submit] Unable to persist Gemini OCR result',
+                    persistErr instanceof Error ? persistErr.message.slice(0, 200) : 'Unknown'
+                  );
+                });
+              }
+            }
+          } catch (ocrErr) {
+            console.warn(
+              '[payments/submit] Gemini OCR failed unexpectedly',
+              ocrErr instanceof Error ? ocrErr.message.slice(0, 200) : 'Unknown'
+            );
+            paymentOcrStatus = 'failed';
+            paymentOcrReason = 'Unexpected Gemini OCR error. Manual review required.';
+            await fsCommit(
+              [
+                {
+                  collection: 'membershipSubscriptions',
+                  docId: subId,
+                  fields: {
+                    paymentOcrStatus: 'failed',
+                    paymentOcrProvider: 'gemini',
+                    paymentOcrError: paymentOcrReason,
+                    paymentOcrProcessedAt: new Date().toISOString(),
+                  },
+                  updateMaskPaths: [
+                    'paymentOcrStatus',
+                    'paymentOcrProvider',
+                    'paymentOcrError',
+                    'paymentOcrProcessedAt',
+                  ],
+                  serverTimestampFields: ['updatedAt'],
+                  mustExist: true,
+                },
+              ],
+              paymentFirestoreToken
+            ).catch(() => {});
+          }
+        }
+
         // Deliver screenshot directly from memory to the configured Telegram Group (never Gmail, never disk/R2/Storage)
         let telegramSent = false;
         let telegramStatus: 'sent' | 'failed' = 'failed';
@@ -1497,7 +1883,7 @@ export async function createServerApp(): Promise<express.Express> {
                     mustExist: true,
                   },
                 ],
-                caller.idToken
+                paymentFirestoreToken
               ).catch(() => {});
             } else {
               telegramErrorMsg = tgResult.error || 'Unable to deliver payment screenshot to Telegram.';
@@ -1516,7 +1902,7 @@ export async function createServerApp(): Promise<express.Express> {
                     fields: {
                       telegramNotificationStatus: 'failed',
                       telegramNotificationError: telegramErrorMsg.slice(0, 390),
-                      screenshotAttached: false,
+                      screenshotAttached: imagekitUploadStatus === 'stored',
                     },
                     updateMaskPaths: [
                       'telegramNotificationStatus',
@@ -1527,7 +1913,7 @@ export async function createServerApp(): Promise<express.Express> {
                     mustExist: true,
                   },
                 ],
-                caller.idToken
+                paymentFirestoreToken
               ).catch(() => {});
             }
           } finally {
@@ -1579,7 +1965,12 @@ export async function createServerApp(): Promise<express.Express> {
 
         res.status(201).json({
           subscriptionId: subId,
-          membershipStatus: keepApprovedForUpgrade ? 'approved' : 'pending',
+          membershipStatus: keepApprovedForUpgrade || ocrAutoApproved ? 'approved' : 'pending',
+          paymentOcrStatus,
+          paymentOcrApproved: ocrAutoApproved,
+          ...(paymentOcrReason && membership.isAdmin ? { paymentOcrReason } : {}),
+          screenshotStorageMode: imagekitUploadStatus === 'stored' ? 'imagekit' : 'telegram-group',
+          ...(imagekitUploadStatus !== 'unconfigured' ? { imagekitStorageStatus: imagekitUploadStatus } : {}),
           planId,
           planName,
           cfoNotificationStatus,
@@ -2415,6 +2806,269 @@ export async function createServerApp(): Promise<express.Express> {
     }
   );
 
+  // Admin-only payment screenshot upload / replacement endpoint (stores privately in ImageKit or R2; never modifies approval/status fields)
+  app.post(
+    '/api/admin/memberships/:subId/screenshot',
+    requireAuthMiddleware,
+    parseOptionalPaymentMultipart,
+    async (req: Request, res: Response) => {
+      let lockedSubId = '';
+      let newlyUploadedProvider: 'imagekit' | 'cloudflare-r2' | null = null;
+      let newlyUploadedFileId = '';
+      let newlyUploadedR2Key = '';
+      let committedToFirestore = false;
+
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({
+            error: 'Only authorized administrators can upload or replace payment screenshots.',
+          });
+          return;
+        }
+
+        const subId = String(req.params.subId || '').trim();
+        if (!isValidFirestoreId(subId)) {
+          res.status(400).json({ error: 'Invalid subscription ID.' });
+          return;
+        }
+
+        if (inFlightAdminScreenshotIds.has(subId)) {
+          res.status(409).json({
+            error: 'Another screenshot upload for this subscription is already in progress. Please wait and try again.',
+          });
+          return;
+        }
+        inFlightAdminScreenshotIds.add(subId);
+        lockedSubId = subId;
+
+        const rawMeta = await fsGetRawDocWithMeta(
+          'membershipSubscriptions',
+          subId,
+          caller.idToken
+        );
+        if (!rawMeta) {
+          res.status(404).json({ error: 'Membership subscription not found.' });
+          return;
+        }
+        const subDoc = fromFirestoreDoc<MembershipSubscription>({
+          name: `membershipSubscriptions/${subId}`,
+          fields: rawMeta.fields,
+        });
+        const oldStorageMode = subDoc.screenshotStorageMode || 'none';
+        const oldFileId = String(subDoc.screenshotStorageFileId || '').trim();
+        const oldR2Key = extractR2PaymentProofKey(subDoc);
+
+        if (!req.file) {
+          res.status(400).json({
+            error: 'Please select a payment screenshot image (JPG, JPEG, PNG, or WebP, max 5 MB).',
+          });
+          return;
+        }
+
+        const check = validatePaymentScreenshotBuffer(
+          req.file.buffer,
+          req.file.originalname,
+          req.file.mimetype
+        );
+        if (!check.valid) {
+          res.status(400).json({ error: check.error });
+          return;
+        }
+
+        const safeOriginalName =
+          path.basename(req.file.originalname || `receipt${check.ext}`).slice(0, 180) ||
+          `receipt${check.ext}`;
+        const screenshotSha256 = crypto
+          .createHash('sha256')
+          .update(req.file.buffer)
+          .digest('hex');
+        const ownerSegment = (subDoc.userId || 'user').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12);
+        const uniqueName = `${ownerSegment}-${subId}-${Date.now()}-${crypto.randomUUID()}${check.ext}`;
+
+        let storageProvider: 'imagekit' | 'cloudflare-r2';
+        let screenshotUrl: string;
+        let screenshotStorageFileId = '';
+        let screenshotStorageFilePath = '';
+
+        if (hasPartialImageKitConfig()) {
+          res.status(500).json({
+            error:
+              'ImageKit configuration is incomplete. Set IMAGEKIT_URL_ENDPOINT, IMAGEKIT_PUBLIC_KEY, and IMAGEKIT_PRIVATE_KEY on the server.',
+          });
+          return;
+        }
+
+        if (isImageKitConfigured()) {
+          try {
+            const ikResult = await uploadBufferToImageKit({
+              buffer: req.file.buffer,
+              fileName: uniqueName,
+              mimeType: check.normalizedMime,
+              folder: '/eclub4u/payment-proofs',
+              isPrivateFile: true,
+              tags: ['payment-proof', 'admin-upload'],
+            });
+            storageProvider = 'imagekit';
+            screenshotStorageFileId = ikResult.fileId;
+            screenshotStorageFilePath = ikResult.filePath;
+            screenshotUrl = `/api/private/payment-proofs/ik-${encodeURIComponent(subId)}`;
+            newlyUploadedProvider = 'imagekit';
+            newlyUploadedFileId = ikResult.fileId;
+          } catch (ikErr) {
+            const safeErr = sanitizeImageKitError(ikErr);
+            console.error('[admin/screenshot] ImageKit upload failed', {
+              subscriptionId: subId,
+              reason: safeErr,
+            });
+            res.status(502).json({
+              error: `ImageKit private payment screenshot upload failed: ${safeErr}`,
+            });
+            return;
+          }
+        } else if (isR2Configured()) {
+          const objectKey = `payment-proofs/${uniqueName}`;
+          try {
+            await putPrivateR2Object(objectKey, req.file.buffer, check.normalizedMime);
+            storageProvider = 'cloudflare-r2';
+            screenshotStorageFilePath = objectKey;
+            screenshotUrl = `/api/private/payment-proofs/r2sub-${encodeURIComponent(subId)}`;
+            newlyUploadedProvider = 'cloudflare-r2';
+            newlyUploadedR2Key = objectKey;
+          } catch (r2Err) {
+            const safeErr = sanitizeR2Error(r2Err);
+            console.error('[admin/screenshot] R2 upload failed', {
+              subscriptionId: subId,
+              reason: safeErr,
+            });
+            res.status(502).json({
+              error: `Cloudflare R2 payment screenshot upload failed: ${safeErr}`,
+            });
+            return;
+          }
+        } else {
+          res.status(503).json({
+            error:
+              'No durable private storage provider is configured. Configure ImageKit (IMAGEKIT_URL_ENDPOINT, IMAGEKIT_PUBLIC_KEY, IMAGEKIT_PRIVATE_KEY) or Cloudflare R2 (R2_ENABLED=true with R2 credentials) before uploading payment screenshots. Ephemeral local disk is not used for payment proofs.',
+          });
+          return;
+        }
+
+        const fields: Record<string, unknown> = {
+          screenshotUrl,
+          screenshotFilename: safeOriginalName,
+          screenshotMimeType: check.normalizedMime,
+          screenshotSizeBytes: req.file.size,
+          screenshotAttached: true,
+          screenshotSha256,
+          screenshotStorageMode: storageProvider,
+          screenshotStorageFileId,
+          screenshotStorageFilePath,
+        };
+        const updateMaskPaths = [
+          'screenshotUrl',
+          'screenshotFilename',
+          'screenshotMimeType',
+          'screenshotSizeBytes',
+          'screenshotAttached',
+          'screenshotSha256',
+          'screenshotStorageMode',
+          'screenshotStorageFileId',
+          'screenshotStorageFilePath',
+        ];
+        if (storageProvider === 'imagekit') {
+          fields.imagekitStorageStatus = 'stored';
+          // Include imagekitStorageError in updateMask while omitting from fields to delete any stale error.
+          updateMaskPaths.push('imagekitStorageStatus', 'imagekitStorageError');
+        } else {
+          // Delete stale ImageKit metadata fields when switching storage provider to Cloudflare R2.
+          updateMaskPaths.push('imagekitStorageStatus', 'imagekitStorageError');
+        }
+
+        await fsCommit(
+          [
+            {
+              collection: 'membershipSubscriptions',
+              docId: subId,
+              fields,
+              updateMaskPaths,
+              serverTimestampFields: ['updatedAt'],
+              ...(rawMeta.updateTime
+                ? { currentUpdateTime: rawMeta.updateTime }
+                : { mustExist: true }),
+            },
+          ],
+          caller.idToken
+        );
+        committedToFirestore = true;
+
+        // Best-effort cleanup of the previous private file ONLY after Firestore commit succeeds.
+        if (oldStorageMode === 'imagekit' && oldFileId && oldFileId !== screenshotStorageFileId) {
+          if (isImageKitConfigured()) {
+            await deleteImageKitFile(oldFileId).catch((cleanupErr) => {
+              console.warn('[admin/screenshot] Previous ImageKit file cleanup failed', {
+                subscriptionId: subId,
+                reason: sanitizeImageKitError(cleanupErr),
+              });
+            });
+          }
+        } else if (oldR2Key && oldR2Key !== screenshotStorageFilePath) {
+          if (isR2Configured()) {
+            await deletePrivateR2Object(oldR2Key).catch((cleanupErr) => {
+              console.warn('[admin/screenshot] Previous R2 file cleanup failed', {
+                subscriptionId: subId,
+                reason: sanitizeR2Error(cleanupErr),
+              });
+            });
+          }
+        }
+
+        res.json({
+          ok: true,
+          subscriptionId: subId,
+          storageProvider,
+          screenshotUrl,
+          screenshotFilename: safeOriginalName,
+          screenshotMimeType: check.normalizedMime,
+          screenshotSizeBytes: req.file.size,
+          screenshotSha256,
+          screenshotStorageMode: storageProvider,
+          ...(screenshotStorageFileId ? { screenshotStorageFileId } : {}),
+          ...(screenshotStorageFilePath ? { screenshotStorageFilePath } : {}),
+        });
+      } catch (err) {
+        if (!committedToFirestore) {
+          if (newlyUploadedProvider === 'imagekit' && newlyUploadedFileId && isImageKitConfigured()) {
+            await deleteImageKitFile(newlyUploadedFileId).catch((cleanupErr) => {
+              console.warn('[admin/screenshot] Orphan ImageKit cleanup failed', {
+                subscriptionId: lockedSubId,
+                reason: sanitizeImageKitError(cleanupErr),
+              });
+            });
+          } else if (newlyUploadedProvider === 'cloudflare-r2' && newlyUploadedR2Key && isR2Configured()) {
+            await deletePrivateR2Object(newlyUploadedR2Key).catch((cleanupErr) => {
+              console.warn('[admin/screenshot] Orphan R2 cleanup failed', {
+                subscriptionId: lockedSubId,
+                reason: sanitizeR2Error(cleanupErr),
+              });
+            });
+          }
+        }
+        const status = err instanceof HttpError ? err.status : 500;
+        const message =
+          err instanceof HttpError
+            ? err.message
+            : 'Unable to upload payment screenshot.';
+        res.status(status).json({ error: message });
+      } finally {
+        if (lockedSubId) {
+          inFlightAdminScreenshotIds.delete(lockedSubId);
+        }
+      }
+    }
+  );
+
   // Admin-only payment approval / rejection endpoint (records admin UID, duration & modules atomically)
   app.post(
     '/api/admin/memberships/:subId/decision',
@@ -2445,23 +3099,40 @@ export async function createServerApp(): Promise<express.Express> {
             ? body.rejectionReason.trim().slice(0, 400)
             : '';
 
-        const subDoc = await fsGetDoc<MembershipSubscription>(
+        const subDocMeta = await fsGetRawDocWithMeta(
           'membershipSubscriptions',
           subId,
           caller.idToken
         );
-        if (!subDoc) {
+        if (!subDocMeta) {
           res.status(404).json({ error: 'Membership request not found.' });
+          return;
+        }
+        const subDoc = fromFirestoreDoc<MembershipSubscription>({
+          name: `membershipSubscriptions/${subId}`,
+          fields: subDocMeta.fields,
+        });
+
+        if (subDoc.archived === true) {
+          res.status(409).json({
+            error: 'Archived requests cannot be approved or rejected. Restore the request first.',
+          });
           return;
         }
 
         const nowDate = new Date();
         const nowIso = nowDate.toISOString();
         const targetUserId = subDoc.userId;
-        const targetUser =
+        const userDocMeta =
           targetUserId && targetUserId !== 'guest' && isValidFirestoreId(targetUserId)
-            ? await fsGetDoc<UserProfile>('users', targetUserId, caller.idToken)
+            ? await fsGetRawDocWithMeta('users', targetUserId, caller.idToken)
             : null;
+        const targetUser = userDocMeta
+          ? fromFirestoreDoc<UserProfile>({
+              name: `users/${targetUserId}`,
+              fields: userDocMeta.fields,
+            })
+          : null;
 
         let planFallback: MembershipPlan | null = null;
         if (
@@ -2502,7 +3173,112 @@ export async function createServerApp(): Promise<express.Express> {
           return;
         }
 
-        await fsCommit(plan.writes, caller.idToken);
+        // Optimistic concurrency guard: prevent simultaneous Admin clicks from racing
+        // or double-extending a finite subscription.
+        const subWrite = plan.writes.find(
+          (w) => w.collection === 'membershipSubscriptions' && w.docId === subId
+        );
+        if (subWrite && subDocMeta.updateTime) {
+          subWrite.currentUpdateTime = subDocMeta.updateTime;
+        }
+
+        // Validate strict security invariants before choosing a service account token
+        // (mirrors firestore.rules admin & role guardrails even if deployed rules are stale
+        // and missing newer ImageKit/OCR fields).
+        const preflightChecks = diagnoseDecisionRuleFailures({
+          caller,
+          subId,
+          targetUserId,
+          rawSubFields: subDocMeta.fields,
+          rawUserFields: userDocMeta ? userDocMeta.fields : null,
+          writes: plan.writes,
+        });
+        const hardSecurityBlocks = preflightChecks.filter(
+          (c) => c.startsWith('auth.') || c === 'user.roleNotStudentOrTeacher'
+        );
+        if (hardSecurityBlocks.length > 0) {
+          res.status(403).json({
+            error: `Permission denied by security check: ${hardSecurityBlocks.join(', ')}`,
+            failedChecks: {
+              membershipSubscriptions: preflightChecks.filter((c) => c.startsWith('sub.')),
+              users: preflightChecks.filter((c) => c.startsWith('user.')),
+              auth: preflightChecks.filter((c) => c.startsWith('auth.')),
+            },
+          });
+          return;
+        }
+
+        // Commit verified Admin decisions with the Preview service account token when available
+        // (matching POST /api/payments/submit), because deployed rules may lag behind local
+        // ImageKit/OCR fields in firestore.rules. Fall back to caller.idToken if unconfigured.
+        let serviceAccountToken: string | null = null;
+        try {
+          serviceAccountToken = await mintServiceAccountFirestoreToken();
+        } catch (tokenErr) {
+          console.warn('[admin/memberships/decision] Service account token mint failed', {
+            subscriptionId: subId,
+            message: tokenErr instanceof Error ? tokenErr.message.slice(0, 180) : 'Unknown',
+          });
+          serviceAccountToken = null;
+        }
+        const decisionFirestoreToken = serviceAccountToken || caller.idToken;
+        const authMode: 'service_account' | 'caller_id_token' = serviceAccountToken
+          ? 'service_account'
+          : 'caller_id_token';
+
+        try {
+          await fsCommit(plan.writes, decisionFirestoreToken);
+        } catch (commitErr) {
+          if (commitErr instanceof HttpError && commitErr.status === 403) {
+            const failedChecks = {
+              membershipSubscriptions: preflightChecks.filter((c) => c.startsWith('sub.')),
+              users: preflightChecks.filter((c) => c.startsWith('user.')),
+              auth: preflightChecks.filter((c) => c.startsWith('auth.')),
+            };
+            const summaryParts: string[] = [];
+            if (failedChecks.membershipSubscriptions.length > 0) {
+              summaryParts.push(
+                `membershipSubscriptions=[${failedChecks.membershipSubscriptions.join(', ')}]`
+              );
+            }
+            if (failedChecks.users.length > 0) {
+              summaryParts.push(`users=[${failedChecks.users.join(', ')}]`);
+            }
+            if (failedChecks.auth.length > 0) {
+              summaryParts.push(`auth=[${failedChecks.auth.join(', ')}]`);
+            }
+            const diagnosticSuffix =
+              summaryParts.length > 0
+                ? ` Diagnostics (authMode=${authMode}): ${summaryParts.join('; ')}`
+                : ` Diagnostics (authMode=${authMode}): no local rule mismatches detected.`;
+            const firestoreMeta =
+              commitErr instanceof FirestoreError
+                ? {
+                    httpStatus: commitErr.httpStatus,
+                    ...(commitErr.googleStatus ? { googleStatus: commitErr.googleStatus } : {}),
+                    ...(commitErr.googleReason ? { googleReason: commitErr.googleReason } : {}),
+                    ...(commitErr.googleMessage ? { googleMessage: commitErr.googleMessage } : {}),
+                  }
+                : undefined;
+
+            console.warn('[admin/memberships/decision] 403 rule check diagnostics', {
+              source: 'manual_admin_decision',
+              authMode,
+              subscriptionId: subId,
+              approve,
+              failedChecks,
+              ...(firestoreMeta ? { firestoreError: firestoreMeta } : {}),
+            });
+            res.status(403).json({
+              error: `${commitErr.message}${diagnosticSuffix}`,
+              authMode,
+              failedChecks,
+              ...(firestoreMeta ? { firestoreError: firestoreMeta } : {}),
+            });
+            return;
+          }
+          throw commitErr;
+        }
 
         res.json({
           ok: true,
@@ -2512,6 +3288,7 @@ export async function createServerApp(): Promise<express.Express> {
           verifiedBy: caller.email || caller.uid,
           verifiedByUid: caller.uid,
           verifiedAt: nowIso,
+          authMode,
         });
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 500;
@@ -2521,10 +3298,819 @@ export async function createServerApp(): Promise<express.Express> {
     }
   );
 
+  // Helper to commit verified Admin membership mutations with the Preview service account token
+  // when configured (matching POST /api/admin/memberships/:subId/decision) and caller.idToken fallback.
+  async function commitAdminMembershipMutation(options: {
+    subId: string;
+    logTag: string;
+    caller: NonNullable<AuthedRequest['verifiedCaller']>;
+    targetUserId: string;
+    rawSubFields: Parameters<typeof diagnoseDecisionRuleFailures>[0]['rawSubFields'];
+    rawUserFields: Parameters<typeof diagnoseDecisionRuleFailures>[0]['rawUserFields'];
+    writes: Parameters<typeof fsCommit>[0];
+  }): Promise<{ ok: true; authMode: 'service_account' | 'caller_id_token' } | { ok: false; status: number; body: Record<string, unknown> }> {
+    const preflightChecks = diagnoseDecisionRuleFailures({
+      caller: options.caller,
+      subId: options.subId,
+      targetUserId: options.targetUserId,
+      rawSubFields: options.rawSubFields,
+      rawUserFields: options.rawUserFields,
+      writes: options.writes,
+    });
+    const hardSecurityBlocks = preflightChecks.filter(
+      (c) => c.startsWith('auth.') || c === 'user.roleNotStudentOrTeacher'
+    );
+    if (hardSecurityBlocks.length > 0) {
+      return {
+        ok: false,
+        status: 403,
+        body: {
+          error: `Permission denied by security check: ${hardSecurityBlocks.join(', ')}`,
+          failedChecks: {
+            membershipSubscriptions: preflightChecks.filter((c) => c.startsWith('sub.')),
+            users: preflightChecks.filter((c) => c.startsWith('user.')),
+            auth: preflightChecks.filter((c) => c.startsWith('auth.')),
+          },
+        },
+      };
+    }
+
+    let serviceAccountToken: string | null = null;
+    try {
+      serviceAccountToken = await mintServiceAccountFirestoreToken();
+    } catch (tokenErr) {
+      console.warn(`[${options.logTag}] Service account token mint failed`, {
+        subscriptionId: options.subId,
+        message: tokenErr instanceof Error ? tokenErr.message.slice(0, 180) : 'Unknown',
+      });
+      serviceAccountToken = null;
+    }
+    const firestoreToken = serviceAccountToken || options.caller.idToken;
+    const authMode: 'service_account' | 'caller_id_token' = serviceAccountToken
+      ? 'service_account'
+      : 'caller_id_token';
+
+    try {
+      await fsCommit(options.writes, firestoreToken);
+      return { ok: true, authMode };
+    } catch (commitErr) {
+      if (commitErr instanceof HttpError && commitErr.status === 403) {
+        const firestoreMeta =
+          commitErr instanceof FirestoreError
+            ? {
+                httpStatus: commitErr.httpStatus,
+                ...(commitErr.googleStatus ? { googleStatus: commitErr.googleStatus } : {}),
+                ...(commitErr.googleReason ? { googleReason: commitErr.googleReason } : {}),
+                ...(commitErr.googleMessage ? { googleMessage: commitErr.googleMessage } : {}),
+              }
+            : undefined;
+        return {
+          ok: false,
+          status: 403,
+          body: {
+            error: `${commitErr.message} (authMode=${authMode})`,
+            authMode,
+            ...(firestoreMeta ? { firestoreError: firestoreMeta } : {}),
+          },
+        };
+      }
+      throw commitErr;
+    }
+  }
+
+  // Admin-only membership revocation endpoint (separate from Approve/Reject).
+  // Preserves payment records and historical approval evidence while removing active paid access.
+  app.post(
+    '/api/admin/memberships/:subId/revoke',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({ error: 'Only authorized administrators can revoke memberships.' });
+          return;
+        }
+
+        const subId = String(req.params.subId || '');
+        if (!isValidFirestoreId(subId)) {
+          res.status(400).json({ error: 'Invalid subscription ID.' });
+          return;
+        }
+
+        const body = (req.body || {}) as Record<string, unknown>;
+        if (body.confirmRevoke !== true) {
+          res.status(400).json({ error: 'Explicit confirmation ("confirmRevoke": true) is required to revoke membership.' });
+          return;
+        }
+
+        const reason =
+          typeof body.reason === 'string' ? body.reason.trim().slice(0, 400) : '';
+        const confirmReRevoke = body.confirmReRevoke === true;
+
+        const subDocMeta = await fsGetRawDocWithMeta(
+          'membershipSubscriptions',
+          subId,
+          caller.idToken
+        );
+        if (!subDocMeta) {
+          res.status(404).json({ error: 'Membership request not found.' });
+          return;
+        }
+        const subDoc = fromFirestoreDoc<MembershipSubscription>({
+          name: `membershipSubscriptions/${subId}`,
+          fields: subDocMeta.fields,
+        });
+
+        const targetUserId = subDoc.userId;
+        const userDocMeta =
+          targetUserId && targetUserId !== 'guest' && isValidFirestoreId(targetUserId)
+            ? await fsGetRawDocWithMeta('users', targetUserId, caller.idToken)
+            : null;
+        const targetUser = userDocMeta
+          ? fromFirestoreDoc<UserProfile>({
+              name: `users/${targetUserId}`,
+              fields: userDocMeta.fields,
+            })
+          : null;
+
+        const plan = buildMembershipRevokeWrites({
+          subId,
+          subDoc,
+          targetUser,
+          reason,
+          confirmReRevoke,
+          actorEmailOrId: caller.email || caller.uid,
+          actorUid: caller.uid,
+          now: new Date(),
+        });
+
+        if (!plan.ok) {
+          res.status(plan.errorStatus || 409).json({
+            error: plan.errorMessage || 'Membership cannot be revoked.',
+            ...(plan.alreadyRevoked ? { alreadyRevoked: true } : {}),
+          });
+          return;
+        }
+
+        const subWrite = plan.writes.find(
+          (w) => w.collection === 'membershipSubscriptions' && w.docId === subId
+        );
+        if (subWrite && subDocMeta.updateTime) {
+          subWrite.currentUpdateTime = subDocMeta.updateTime;
+        }
+
+        const commitResult = await commitAdminMembershipMutation({
+          subId,
+          logTag: 'admin/memberships/revoke',
+          caller,
+          targetUserId,
+          rawSubFields: subDocMeta.fields,
+          rawUserFields: userDocMeta ? userDocMeta.fields : null,
+          writes: plan.writes,
+        });
+
+        if (!commitResult.ok) {
+          res.status(commitResult.status).json(commitResult.body);
+          return;
+        }
+
+        res.json({
+          ok: true,
+          subscriptionId: subId,
+          userId: targetUserId,
+          revocationStatus: 'revoked',
+          revokedAt: plan.revokedAt,
+          revokedBy: caller.email || caller.uid,
+          revokedByUid: caller.uid,
+          revocationReason: reason,
+          previousStatus: plan.previousStatus,
+          alreadyRevoked: Boolean(plan.alreadyRevoked),
+          authMode: commitResult.authMode,
+        });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        const message = err instanceof Error ? err.message : 'Unable to revoke membership.';
+        res.status(status).json({ error: message });
+      }
+    }
+  );
+
+  // Admin-only soft-delete / archive endpoint for completed membership requests.
+  // Never permanently deletes records and never modifies active user memberships.
+  app.post(
+    '/api/admin/memberships/:subId/archive',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({ error: 'Only authorized administrators can archive membership requests.' });
+          return;
+        }
+
+        const subId = String(req.params.subId || '');
+        if (!isValidFirestoreId(subId)) {
+          res.status(400).json({ error: 'Invalid subscription ID.' });
+          return;
+        }
+
+        const body = (req.body || {}) as Record<string, unknown>;
+        if (body.confirmArchive !== true) {
+          res.status(400).json({ error: 'Explicit confirmation ("confirmArchive": true) is required to archive a request.' });
+          return;
+        }
+
+        const subDocMeta = await fsGetRawDocWithMeta(
+          'membershipSubscriptions',
+          subId,
+          caller.idToken
+        );
+        if (!subDocMeta) {
+          res.status(404).json({ error: 'Membership request not found.' });
+          return;
+        }
+        const subDoc = fromFirestoreDoc<MembershipSubscription>({
+          name: `membershipSubscriptions/${subId}`,
+          fields: subDocMeta.fields,
+        });
+
+        const plan = buildMembershipArchiveWrites({
+          subId,
+          subDoc,
+          actorEmailOrId: caller.email || caller.uid,
+          actorUid: caller.uid,
+          now: new Date(),
+        });
+
+        if (!plan.ok) {
+          res.status(plan.errorStatus || 409).json({
+            error: plan.errorMessage || 'Membership request cannot be archived.',
+          });
+          return;
+        }
+
+        if (plan.alreadyArchived) {
+          res.json({
+            ok: true,
+            alreadyArchived: true,
+            subscriptionId: subId,
+            archived: true,
+            archivedAt: plan.archivedAt,
+            archivedBy: subDoc.archivedBy || caller.email || caller.uid,
+            archivedByUid: subDoc.archivedByUid || caller.uid,
+          });
+          return;
+        }
+
+        const subWrite = plan.writes.find(
+          (w) => w.collection === 'membershipSubscriptions' && w.docId === subId
+        );
+        if (subWrite && subDocMeta.updateTime) {
+          subWrite.currentUpdateTime = subDocMeta.updateTime;
+        }
+
+        const commitResult = await commitAdminMembershipMutation({
+          subId,
+          logTag: 'admin/memberships/archive',
+          caller,
+          targetUserId: subDoc.userId,
+          rawSubFields: subDocMeta.fields,
+          rawUserFields: null,
+          writes: plan.writes,
+        });
+
+        if (!commitResult.ok) {
+          res.status(commitResult.status).json(commitResult.body);
+          return;
+        }
+
+        res.json({
+          ok: true,
+          subscriptionId: subId,
+          archived: true,
+          archivedAt: plan.archivedAt,
+          archivedBy: caller.email || caller.uid,
+          archivedByUid: caller.uid,
+          authMode: commitResult.authMode,
+        });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        const message = err instanceof Error ? err.message : 'Unable to archive membership request.';
+        res.status(status).json({ error: message });
+      }
+    }
+  );
+
+  // Admin-only restore endpoint for archived membership requests.
+  // Never modifies active user memberships.
+  app.post(
+    '/api/admin/memberships/:subId/restore',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({ error: 'Only authorized administrators can restore membership requests.' });
+          return;
+        }
+
+        const subId = String(req.params.subId || '');
+        if (!isValidFirestoreId(subId)) {
+          res.status(400).json({ error: 'Invalid subscription ID.' });
+          return;
+        }
+
+        const subDocMeta = await fsGetRawDocWithMeta(
+          'membershipSubscriptions',
+          subId,
+          caller.idToken
+        );
+        if (!subDocMeta) {
+          res.status(404).json({ error: 'Membership request not found.' });
+          return;
+        }
+        const subDoc = fromFirestoreDoc<MembershipSubscription>({
+          name: `membershipSubscriptions/${subId}`,
+          fields: subDocMeta.fields,
+        });
+
+        const plan = buildMembershipRestoreWrites({
+          subId,
+          subDoc,
+          actorEmailOrId: caller.email || caller.uid,
+          actorUid: caller.uid,
+          now: new Date(),
+        });
+
+        if (plan.alreadyRestored) {
+          res.json({
+            ok: true,
+            alreadyRestored: true,
+            subscriptionId: subId,
+            archived: false,
+            restoredAt: plan.restoredAt,
+          });
+          return;
+        }
+
+        const subWrite = plan.writes.find(
+          (w) => w.collection === 'membershipSubscriptions' && w.docId === subId
+        );
+        if (subWrite && subDocMeta.updateTime) {
+          subWrite.currentUpdateTime = subDocMeta.updateTime;
+        }
+
+        const commitResult = await commitAdminMembershipMutation({
+          subId,
+          logTag: 'admin/memberships/restore',
+          caller,
+          targetUserId: subDoc.userId,
+          rawSubFields: subDocMeta.fields,
+          rawUserFields: null,
+          writes: plan.writes,
+        });
+
+        if (!commitResult.ok) {
+          res.status(commitResult.status).json(commitResult.body);
+          return;
+        }
+
+        res.json({
+          ok: true,
+          subscriptionId: subId,
+          archived: false,
+          restoredAt: plan.restoredAt,
+          restoredBy: caller.email || caller.uid,
+          restoredByUid: caller.uid,
+          authMode: commitResult.authMode,
+        });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        const message = err instanceof Error ? err.message : 'Unable to restore membership request.';
+        res.status(status).json({ error: message });
+      }
+    }
+  );
+
   // Admin-only CFO Auto Approval setting persisted in Firestore adminSettings/cfo_auto_approval.
   // Default is OFF (false). Reuses the existing strict Admin-only adminSettings rule schema.
   const CFO_AUTO_APPROVAL_DOC_ID = 'cfo_auto_approval';
   const CFO_AUTO_APPROVAL_SETTING_EMAIL = 'cfo-auto-approval@settings.local';
+
+  interface FirestoreDiagnosticSummary {
+    ok: boolean;
+    checkedAt: string;
+    documentCount?: number;
+    readDocumentCount?: number;
+    cleanupOk?: boolean;
+    stage?: string;
+    code?: string;
+    httpStatus?: number;
+    googleStatus?: string;
+    googleReason?: string;
+    googleMessage?: string;
+  }
+
+  let lastFirestoreReadDiagnostic: FirestoreDiagnosticSummary | null = null;
+  let lastFirestoreWriteDiagnostic: FirestoreDiagnosticSummary | null = null;
+
+  const extractFirestoreFailureDetails = (err: unknown): {
+    code: string;
+    httpStatus?: number;
+    googleStatus?: string;
+    googleReason?: string;
+    googleMessage?: string;
+  } => {
+    if (err instanceof FirestoreError) {
+      return {
+        code: err.googleStatus || err.googleReason || `HTTP_${err.httpStatus}`,
+        httpStatus: err.httpStatus,
+        ...(err.googleStatus ? { googleStatus: err.googleStatus } : {}),
+        ...(err.googleReason ? { googleReason: err.googleReason } : {}),
+        ...(err.googleMessage ? { googleMessage: err.googleMessage } : {}),
+      };
+    }
+    if (err instanceof HttpError) {
+      return {
+        code: `HTTP_${err.status}`,
+        httpStatus: err.status,
+        googleMessage: err.message.slice(0, 260),
+      };
+    }
+    const rawMsg = err instanceof Error ? err.message : 'Unexpected Firestore error.';
+    return {
+      code: 'FIRESTORE_ERROR',
+      googleMessage: rawMsg.slice(0, 260),
+    };
+  };
+
+  const resolveAutoApprovalReadiness = (): {
+    serverAutoWriteReady: boolean;
+    blocker: string | null;
+  } => {
+    if (
+      lastFirestoreWriteDiagnostic?.ok === true &&
+      lastFirestoreWriteDiagnostic?.cleanupOk === true
+    ) {
+      return {
+        serverAutoWriteReady: true,
+        blocker: null,
+      };
+    }
+    if (!hasServiceAccountSecret()) {
+      return {
+        serverAutoWriteReady: false,
+        blocker: 'SERVER_FIRESTORE_AUTH_REQUIRED',
+      };
+    }
+    if (lastFirestoreWriteDiagnostic && !lastFirestoreWriteDiagnostic.ok) {
+      return {
+        serverAutoWriteReady: false,
+        blocker: lastFirestoreWriteDiagnostic.code || 'FIRESTORE_WRITE_DIAGNOSTIC_FAILED',
+      };
+    }
+    return {
+      serverAutoWriteReady: false,
+      blocker: 'WRITE_DIAGNOSTIC_NOT_RUN',
+    };
+  };
+
+  app.get(
+    '/api/admin/cfo/firestore-diagnostic',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({
+            ok: false,
+            error: 'Only authorized administrators can run Firestore diagnostics.',
+          });
+          return;
+        }
+
+        const checkedAt = new Date().toISOString();
+        const serviceAccount = inspectServiceAccountConfig();
+        let accessToken: string | null = null;
+        try {
+          accessToken = await mintServiceAccountFirestoreToken();
+        } catch (err) {
+          const details = extractFirestoreFailureDetails(err);
+          lastFirestoreReadDiagnostic = {
+            ok: false,
+            checkedAt,
+            stage: 'token_mint',
+            ...details,
+          };
+          res.status(502).json({
+            ok: false,
+            tokenObtained: false,
+            firestoreRead: false,
+            stage: 'token_mint',
+            ...details,
+            checkedAt,
+            serviceAccount,
+          });
+          return;
+        }
+
+        if (!accessToken) {
+          const code = serviceAccount.configured
+            ? 'TOKEN_EXCHANGE_FAILED'
+            : 'SERVICE_ACCOUNT_NOT_CONFIGURED';
+          const googleMessage = serviceAccount.configured
+            ? 'Failed to mint Google OAuth2 access token from FIREBASE_SERVICE_ACCOUNT_JSON.'
+            : 'FIREBASE_SERVICE_ACCOUNT_JSON is not configured in Preview secrets.';
+          lastFirestoreReadDiagnostic = {
+            ok: false,
+            checkedAt,
+            stage: 'token_mint',
+            code,
+            googleMessage,
+          };
+          res.status(502).json({
+            ok: false,
+            tokenObtained: false,
+            firestoreRead: false,
+            stage: 'token_mint',
+            code,
+            googleMessage,
+            checkedAt,
+            serviceAccount,
+          });
+          return;
+        }
+
+        try {
+          const docs = await fsListDocs<MembershipPlan>('membershipPlans', accessToken, 100);
+          lastFirestoreReadDiagnostic = {
+            ok: true,
+            checkedAt,
+            documentCount: docs.length,
+          };
+          res.json({
+            ok: true,
+            tokenObtained: true,
+            firestoreRead: true,
+            documentCount: docs.length,
+            checkedAt,
+            serviceAccount,
+          });
+        } catch (err) {
+          const details = extractFirestoreFailureDetails(err);
+          lastFirestoreReadDiagnostic = {
+            ok: false,
+            checkedAt,
+            stage: 'firestore_read',
+            ...details,
+          };
+          res.status(502).json({
+            ok: false,
+            tokenObtained: true,
+            firestoreRead: false,
+            stage: 'firestore_read',
+            ...details,
+            checkedAt,
+            serviceAccount,
+          });
+        }
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        res.status(status).json({
+          ok: false,
+          error:
+            err instanceof Error ? err.message : 'Unable to run Firestore read diagnostic.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/cfo/firestore-write-diagnostic',
+    requireAuthMiddleware,
+    async (req: Request, res: Response) => {
+      try {
+        const caller = (req as AuthedRequest).verifiedCaller!;
+        const membership = await resolveCallerMembership(caller);
+        if (!membership.isAdmin) {
+          res.status(403).json({
+            ok: false,
+            error: 'Only authorized administrators can run Firestore write diagnostics.',
+          });
+          return;
+        }
+
+        const checkedAt = new Date().toISOString();
+        const serviceAccount = inspectServiceAccountConfig();
+        let accessToken: string | null = null;
+        try {
+          accessToken = await mintServiceAccountFirestoreToken();
+        } catch (err) {
+          const details = extractFirestoreFailureDetails(err);
+          lastFirestoreWriteDiagnostic = {
+            ok: false,
+            cleanupOk: false,
+            checkedAt,
+            stage: 'token_mint',
+            ...details,
+          };
+          res.status(502).json({
+            ok: false,
+            tokenObtained: false,
+            firestoreRead: false,
+            firestoreWrite: false,
+            cleanupOk: false,
+            stage: 'token_mint',
+            ...details,
+            checkedAt,
+            serviceAccount,
+          });
+          return;
+        }
+
+        if (!accessToken) {
+          const code = serviceAccount.configured
+            ? 'TOKEN_EXCHANGE_FAILED'
+            : 'SERVICE_ACCOUNT_NOT_CONFIGURED';
+          const googleMessage = serviceAccount.configured
+            ? 'Failed to mint Google OAuth2 access token from FIREBASE_SERVICE_ACCOUNT_JSON.'
+            : 'FIREBASE_SERVICE_ACCOUNT_JSON is not configured in Preview secrets.';
+          lastFirestoreWriteDiagnostic = {
+            ok: false,
+            cleanupOk: false,
+            checkedAt,
+            stage: 'token_mint',
+            code,
+            googleMessage,
+          };
+          res.status(502).json({
+            ok: false,
+            tokenObtained: false,
+            firestoreRead: false,
+            firestoreWrite: false,
+            cleanupOk: false,
+            stage: 'token_mint',
+            code,
+            googleMessage,
+            checkedAt,
+            serviceAccount,
+          });
+          return;
+        }
+
+        let readDocumentCount = 0;
+        try {
+          const docs = await fsListDocs<MembershipPlan>('membershipPlans', accessToken, 1);
+          readDocumentCount = docs.length;
+        } catch (err) {
+          const details = extractFirestoreFailureDetails(err);
+          lastFirestoreReadDiagnostic = {
+            ok: false,
+            checkedAt,
+            stage: 'firestore_read',
+            ...details,
+          };
+          lastFirestoreWriteDiagnostic = {
+            ok: false,
+            cleanupOk: false,
+            checkedAt,
+            stage: 'firestore_read',
+            ...details,
+          };
+          res.status(502).json({
+            ok: false,
+            tokenObtained: true,
+            firestoreRead: false,
+            firestoreWrite: false,
+            cleanupOk: false,
+            stage: 'firestore_read',
+            ...details,
+            checkedAt,
+            serviceAccount,
+          });
+          return;
+        }
+
+        const diagDocId = `diag_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        let writeOk = false;
+        let cleanupOk = false;
+        let writeFailure: ReturnType<typeof extractFirestoreFailureDetails> | null = null;
+        let cleanupFailure: ReturnType<typeof extractFirestoreFailureDetails> | null = null;
+
+        try {
+          await fsCommit(
+            [
+              {
+                collection: '_diagnostics',
+                docId: diagDocId,
+                fields: {
+                  kind: 'write_diagnostic',
+                  ok: true,
+                  source: 'preview_express',
+                },
+                serverTimestampFields: ['createdAt'],
+                mustExist: false,
+              },
+            ],
+            accessToken
+          );
+          writeOk = true;
+        } catch (err) {
+          writeFailure = extractFirestoreFailureDetails(err);
+        } finally {
+          if (writeOk) {
+            try {
+              await fsDeleteDoc('_diagnostics', diagDocId, accessToken);
+              cleanupOk = true;
+            } catch (err) {
+              cleanupFailure = extractFirestoreFailureDetails(err);
+            }
+          }
+        }
+
+        if (!writeOk && writeFailure) {
+          lastFirestoreWriteDiagnostic = {
+            ok: false,
+            readDocumentCount,
+            cleanupOk: false,
+            checkedAt,
+            stage: 'firestore_write',
+            ...writeFailure,
+          };
+          res.status(502).json({
+            ok: false,
+            tokenObtained: true,
+            firestoreRead: true,
+            firestoreWrite: false,
+            cleanupOk: false,
+            readDocumentCount,
+            stage: 'firestore_write',
+            ...writeFailure,
+            checkedAt,
+            serviceAccount,
+          });
+          return;
+        }
+
+        if (!cleanupOk && cleanupFailure) {
+          lastFirestoreWriteDiagnostic = {
+            ok: false,
+            readDocumentCount,
+            cleanupOk: false,
+            checkedAt,
+            stage: 'firestore_cleanup',
+            ...cleanupFailure,
+          };
+          res.status(502).json({
+            ok: false,
+            tokenObtained: true,
+            firestoreRead: true,
+            firestoreWrite: true,
+            cleanupOk: false,
+            readDocumentCount,
+            stage: 'firestore_cleanup',
+            ...cleanupFailure,
+            checkedAt,
+            serviceAccount,
+          });
+          return;
+        }
+
+        lastFirestoreReadDiagnostic = {
+          ok: true,
+          checkedAt,
+          documentCount: lastFirestoreReadDiagnostic?.documentCount ?? readDocumentCount,
+        };
+        lastFirestoreWriteDiagnostic = {
+          ok: true,
+          readDocumentCount,
+          cleanupOk: true,
+          checkedAt,
+        };
+        res.json({
+          ok: true,
+          tokenObtained: true,
+          firestoreRead: true,
+          firestoreWrite: true,
+          cleanupOk: true,
+          readDocumentCount,
+          checkedAt,
+          serviceAccount,
+        });
+      } catch (err) {
+        const status = err instanceof HttpError ? err.status : 500;
+        res.status(status).json({
+          ok: false,
+          error:
+            err instanceof Error ? err.message : 'Unable to run Firestore write diagnostic.',
+        });
+      }
+    }
+  );
 
   app.get(
     '/api/admin/cfo/auto-approval',
@@ -2555,6 +4141,7 @@ export async function createServerApp(): Promise<express.Express> {
         }
 
         const effective = getEffectiveCfoAutoApprovalState();
+        const readiness = resolveAutoApprovalReadiness();
         res.json({
           ok: true,
           enabled: effective.enabled,
@@ -2562,8 +4149,10 @@ export async function createServerApp(): Promise<express.Express> {
           updatedBy: effective.updatedBy || null,
           updatedAt: effective.updatedAt || null,
           persistedInFirestore: Boolean(remoteDoc),
-          serverAutoWriteReady: false,
-          blocker: 'SERVER_FIRESTORE_AUTH_REQUIRED',
+          serverAutoWriteReady: readiness.serverAutoWriteReady,
+          blocker: readiness.blocker,
+          firestoreReadDiagnostic: lastFirestoreReadDiagnostic,
+          firestoreWriteDiagnostic: lastFirestoreWriteDiagnostic,
         });
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 500;
@@ -2626,6 +4215,7 @@ export async function createServerApp(): Promise<express.Express> {
           updatedAt,
         });
 
+        const readiness = resolveAutoApprovalReadiness();
         res.json({
           ok: true,
           enabled,
@@ -2633,8 +4223,10 @@ export async function createServerApp(): Promise<express.Express> {
           updatedBy: caller.uid,
           updatedAt,
           persistedInFirestore: true,
-          serverAutoWriteReady: false,
-          blocker: 'SERVER_FIRESTORE_AUTH_REQUIRED',
+          serverAutoWriteReady: readiness.serverAutoWriteReady,
+          blocker: readiness.blocker,
+          firestoreReadDiagnostic: lastFirestoreReadDiagnostic,
+          firestoreWriteDiagnostic: lastFirestoreWriteDiagnostic,
         });
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 500;
@@ -3091,7 +4683,7 @@ export async function createServerApp(): Promise<express.Express> {
     }
   );
 
-  // Protected private payment screenshot endpoint (Admin or owning student only)
+  // Protected private payment screenshot endpoint (Admin or owning student with exact current record match)
   app.get(
     '/api/private/payment-proofs/:filename',
     requireAuthMiddleware,
@@ -3100,30 +4692,214 @@ export async function createServerApp(): Promise<express.Express> {
         const caller = (req as AuthedRequest).verifiedCaller!;
         const membership = await resolveCallerMembership(caller);
         const filename = String(req.params.filename || '');
-        const ownerPrefix = `${caller.uid.slice(0, 12)}-`;
-        const isProofOwner =
-          filename.startsWith(ownerPrefix) || filename.startsWith(`r2-${ownerPrefix}`);
 
-        if (!membership.isAdmin && !isProofOwner) {
-          res.status(403).json({ error: 'Only administrators can inspect student payment screenshots.' });
+        if (filename.startsWith('ik-')) {
+          const decoded = safeDecodeSegment(filename.slice(3));
+          const subId = decoded ? decoded.trim() : '';
+          if (!subId || !isValidFirestoreId(subId)) {
+            res.status(400).json({ error: 'Invalid payment proof reference.' });
+            return;
+          }
+          const subDoc = await fsGetDoc<MembershipSubscription>(
+            'membershipSubscriptions',
+            subId,
+            caller.idToken
+          );
+          if (!subDoc) {
+            res.status(404).json({ error: 'Payment proof record not found.' });
+            return;
+          }
+          if (!membership.isAdmin && subDoc.userId !== caller.uid) {
+            res.status(403).json({
+              error: 'Only administrators can inspect student payment screenshots.',
+            });
+            return;
+          }
+          const filePath = String(subDoc.screenshotStorageFilePath || '').trim();
+          if (
+            subDoc.screenshotStorageMode !== 'imagekit' ||
+            !filePath ||
+            !filePath.startsWith('/eclub4u/payment-proofs/') ||
+            filePath.includes('..')
+          ) {
+            res.status(404).json({ error: 'Private ImageKit payment screenshot not found.' });
+            return;
+          }
+          if (!isImageKitConfigured()) {
+            res.status(503).json({
+              error: 'ImageKit media storage is not configured on this server.',
+            });
+            return;
+          }
+          try {
+            const signedUrl = getSignedImageKitUrl(filePath, 300);
+            res.setHeader('Cache-Control', 'private, no-store');
+
+            if (String(req.query.delivery || '').toLowerCase() === 'stream') {
+              const upstream = await fetch(signedUrl, {
+                signal: AbortSignal.timeout(15_000),
+              });
+              if (!upstream.ok) {
+                res.status(upstream.status === 404 ? 404 : 502).json({
+                  error:
+                    upstream.status === 404
+                      ? 'Private ImageKit payment screenshot not found.'
+                      : 'Unable to load private ImageKit payment screenshot.',
+                });
+                return;
+              }
+              const rawCt = (upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+              const safeContentType =
+                rawCt === 'image/jpeg' || rawCt === 'image/png' || rawCt === 'image/webp'
+                  ? rawCt
+                  : subDoc.screenshotMimeType === 'image/png' ||
+                      subDoc.screenshotMimeType === 'image/webp'
+                    ? subDoc.screenshotMimeType
+                    : 'image/jpeg';
+              const declaredLen = Number(upstream.headers.get('content-length') || '');
+              if (Number.isFinite(declaredLen) && declaredLen > 10 * 1024 * 1024) {
+                res.status(502).json({ error: 'Screenshot exceeds maximum allowed preview size.' });
+                return;
+              }
+              const bytes = Buffer.from(await upstream.arrayBuffer());
+              if (bytes.length > 10 * 1024 * 1024) {
+                res.status(502).json({ error: 'Screenshot exceeds maximum allowed preview size.' });
+                return;
+              }
+              res.setHeader('Content-Type', safeContentType);
+              res.setHeader('X-Content-Type-Options', 'nosniff');
+              res.setHeader('Cache-Control', 'private, no-store');
+              res.send(bytes);
+              return;
+            }
+
+            res.redirect(302, signedUrl);
+          } catch (signErr) {
+            console.error('[private/payment-proofs] ImageKit signing failed', {
+              subscriptionId: subId,
+              reason: sanitizeImageKitError(signErr),
+            });
+            res.status(502).json({ error: 'Unable to sign private ImageKit screenshot URL.' });
+          }
           return;
         }
 
-        if (filename.startsWith('r2-')) {
+        if (filename.startsWith('r2sub-')) {
+          const decoded = safeDecodeSegment(filename.slice(6));
+          const subId = decoded ? decoded.trim() : '';
+          if (!subId || !isValidFirestoreId(subId)) {
+            res.status(400).json({ error: 'Invalid payment proof reference.' });
+            return;
+          }
+          const subDoc = await fsGetDoc<MembershipSubscription>(
+            'membershipSubscriptions',
+            subId,
+            caller.idToken
+          );
+          if (!subDoc) {
+            res.status(404).json({ error: 'Payment proof record not found.' });
+            return;
+          }
+          if (!membership.isAdmin && subDoc.userId !== caller.uid) {
+            res.status(403).json({
+              error: 'Only administrators can inspect student payment screenshots.',
+            });
+            return;
+          }
+          const filePath = String(subDoc.screenshotStorageFilePath || '').trim();
+          const seg = filePath.startsWith('payment-proofs/')
+            ? sanitizeStrictSegment(filePath.slice('payment-proofs/'.length))
+            : null;
+          if (subDoc.screenshotStorageMode !== 'cloudflare-r2' || !seg) {
+            res.status(404).json({ error: 'Private R2 payment screenshot not found.' });
+            return;
+          }
           if (!isR2Configured()) {
             res.status(503).json({
               error: 'Cloudflare R2 storage is temporarily disabled or not configured.',
             });
             return;
           }
-          const r2Name = decodeURIComponent(filename.slice(3));
-          const signedUrl = getR2SignedDownloadUrl(`payment-proofs/${path.basename(r2Name)}`, 300);
-          res.setHeader('Cache-Control', 'private, no-store');
-          res.redirect(302, signedUrl);
+          try {
+            const signedUrl = getR2SignedDownloadUrl(`payment-proofs/${seg}`, 300);
+            res.setHeader('Cache-Control', 'private, no-store');
+            res.redirect(302, signedUrl);
+          } catch (signErr) {
+            console.error('[private/payment-proofs] R2 signing failed', {
+              subscriptionId: subId,
+              reason: sanitizeR2Error(signErr),
+            });
+            res.status(502).json({ error: 'Unable to sign private R2 screenshot URL.' });
+          }
           return;
         }
 
-        const safeFile = resolveSafePath(PRIVATE_PROOFS_DIR, filename);
+        const isLegacyR2 = filename.startsWith('r2-');
+        const decodedSegment = isLegacyR2
+          ? safeDecodeSegment(filename.slice(3))
+          : safeDecodeSegment(filename);
+        if (decodedSegment === null) {
+          res.status(400).json({ error: 'Invalid payment proof filename encoding.' });
+          return;
+        }
+        const safeSeg = sanitizeStrictSegment(decodedSegment);
+        if (!safeSeg) {
+          res.status(400).json({ error: 'Invalid payment proof filename.' });
+          return;
+        }
+
+        if (!membership.isAdmin) {
+          const ownSubs = await fsQueryDocsByField<MembershipSubscription>(
+            'membershipSubscriptions',
+            'userId',
+            caller.uid,
+            caller.idToken,
+            100
+          );
+          const candidateRaw = `/api/private/payment-proofs/${filename}`;
+          const candidateCanonical = isLegacyR2
+            ? `/api/private/payment-proofs/r2-${encodeURIComponent(safeSeg)}`
+            : `/api/private/payment-proofs/${encodeURIComponent(safeSeg)}`;
+          const expectedR2Path = `payment-proofs/${safeSeg}`;
+          const ownsCurrentProof = ownSubs.some((s) => {
+            if (s.userId !== caller.uid) return false;
+            const currentUrl = String(s.screenshotUrl || '').trim();
+            const currentPath = String(s.screenshotStorageFilePath || '').trim();
+            return (
+              currentUrl === candidateRaw ||
+              currentUrl === candidateCanonical ||
+              (isLegacyR2 && s.screenshotStorageMode === 'cloudflare-r2' && currentPath === expectedR2Path)
+            );
+          });
+          if (!ownsCurrentProof) {
+            res.status(403).json({
+              error: 'Only administrators can inspect student payment screenshots.',
+            });
+            return;
+          }
+        }
+
+        if (isLegacyR2) {
+          if (!isR2Configured()) {
+            res.status(503).json({
+              error: 'Cloudflare R2 storage is temporarily disabled or not configured.',
+            });
+            return;
+          }
+          try {
+            const signedUrl = getR2SignedDownloadUrl(`payment-proofs/${safeSeg}`, 300);
+            res.setHeader('Cache-Control', 'private, no-store');
+            res.redirect(302, signedUrl);
+          } catch (signErr) {
+            console.error('[private/payment-proofs] Legacy R2 signing failed', {
+              reason: sanitizeR2Error(signErr),
+            });
+            res.status(502).json({ error: 'Unable to sign private R2 screenshot URL.' });
+          }
+          return;
+        }
+
+        const safeFile = resolveSafePath(PRIVATE_PROOFS_DIR, safeSeg);
         if (!safeFile || !fs.existsSync(safeFile)) {
           res.status(404).json({ error: 'Payment proof image not found.' });
           return;
@@ -3134,7 +4910,7 @@ export async function createServerApp(): Promise<express.Express> {
         res.sendFile(safeFile);
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 500;
-        res.status(status).json({ error: err instanceof Error ? err.message : 'Access denied.' });
+        res.status(status).json({ error: err instanceof HttpError ? err.message : 'Access denied.' });
       }
     }
   );
@@ -3153,25 +4929,39 @@ export async function createServerApp(): Promise<express.Express> {
         }
         const filename = String(req.params.filename || '');
         const ownerPrefix = `${caller.uid.slice(0, 12)}-`;
-        if (!membership.isTeacher && !membership.isAdmin && !filename.startsWith(ownerPrefix)) {
+        if (
+          !membership.isTeacher &&
+          !membership.isAdmin &&
+          !filename.startsWith(ownerPrefix) &&
+          !filename.startsWith(`r2-${ownerPrefix}`)
+        ) {
           res.status(403).json({ error: 'You may only access your own writing attachments.' });
           return;
         }
 
         if (filename.startsWith('r2-')) {
+          const decoded = safeDecodeSegment(filename.slice(3));
+          const safeSeg = decoded ? sanitizeStrictSegment(decoded) : null;
+          if (!safeSeg) {
+            res.status(400).json({ error: 'Invalid filename.' });
+            return;
+          }
           if (!isR2Configured()) {
             res.status(503).json({
               error: 'Cloudflare R2 storage is temporarily disabled or not configured.',
             });
             return;
           }
-          const r2Name = decodeURIComponent(filename.slice(3));
-          const signedUrl = getR2SignedDownloadUrl(
-            `writing-attachments/${path.basename(r2Name)}`,
-            300
-          );
-          res.setHeader('Cache-Control', 'private, no-store');
-          res.redirect(302, signedUrl);
+          try {
+            const signedUrl = getR2SignedDownloadUrl(`writing-attachments/${safeSeg}`, 300);
+            res.setHeader('Cache-Control', 'private, no-store');
+            res.redirect(302, signedUrl);
+          } catch (signErr) {
+            console.error('[private/writing-attachments] R2 signing failed', {
+              reason: sanitizeR2Error(signErr),
+            });
+            res.status(502).json({ error: 'Unable to sign private attachment URL.' });
+          }
           return;
         }
 
@@ -3185,7 +4975,7 @@ export async function createServerApp(): Promise<express.Express> {
         res.sendFile(safeFile);
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 500;
-        res.status(status).json({ error: err instanceof Error ? err.message : 'Access denied.' });
+        res.status(status).json({ error: err instanceof HttpError ? err.message : 'Access denied.' });
       }
     }
   );

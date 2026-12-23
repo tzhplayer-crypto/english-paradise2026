@@ -3,6 +3,7 @@ import {
   getImageKitStatus,
   hasPartialImageKitConfig,
   isImageKitConfigured,
+  sanitizeImageKitError,
   uploadBufferToImageKit,
   type ImageKitStatus,
 } from './imagekit.ts';
@@ -136,7 +137,7 @@ export async function uploadOptionalStorageObject(
               : 'ImageKit upload failed';
         throw new HttpError(
           502,
-          ikErr instanceof Error ? `${label}: ${ikErr.message}` : `${label}.`,
+          `${label}: ${sanitizeImageKitError(env, ikErr)}`,
           'IMAGEKIT_UPLOAD_FAILED'
         );
       }

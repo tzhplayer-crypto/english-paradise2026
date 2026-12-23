@@ -1,8 +1,24 @@
 /**
+ * Returns true when the app is running inside a Google AI Studio Preview host
+ * (`ais-dev-*.run.app` or `ais-pre-*.run.app`), where backend API requests must
+ * always target the paired same-origin Express server instead of Production.
+ */
+export function isAiStudioPreviewHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  return (
+    host.endsWith('.run.app') &&
+    (host.startsWith('ais-dev-') || host.startsWith('ais-pre-'))
+  );
+}
+
+/**
  * Returns the configured cross-origin API base URL (without trailing slash),
- * or `''` when using same-origin requests.
+ * or `''` when using same-origin requests (always `''` on AI Studio Preview).
  */
 export function getApiBaseUrl(): string {
+  if (typeof window !== 'undefined' && isAiStudioPreviewHost(window.location.hostname)) {
+    return '';
+  }
   return (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
 }
 

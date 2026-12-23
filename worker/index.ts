@@ -1,4 +1,4 @@
-﻿import { Hono, type Context } from 'hono';
+import { Hono, type Context } from 'hono';
 import {
   formatBackendMediaUrl,
   HttpError,
@@ -15,23 +15,32 @@ import {
 } from './firebaseAuth.ts';
 import {
   FirestoreError,
+  fromFirestoreDoc,
   fsCommit,
   fsDeleteDoc,
   fsGetDoc,
   fsGetRawDoc,
+  fsGetRawDocWithMeta,
   fsListAllRawDocs,
   fsListDocs,
   fsQueryDocsByField,
   resolveCallerMembership,
 } from './firestoreClient.ts';
 import {
+  deleteImageKitFile,
   getImageKitUploadAuthParams,
   getSignedImageKitUrl,
+  hasPartialImageKitConfig,
   isImageKitConfigured,
+  sanitizeImageKitError,
+  uploadBufferToImageKit,
 } from './imagekit.ts';
 import {
+  deleteMediaObject,
   getR2Status,
   isR2Configured,
+  putMediaObject,
+  sanitizeR2Error,
 } from './r2.ts';
 import {
   getStorageSummary,
@@ -49,6 +58,7 @@ import {
   bytesToBase64,
   ALLOWED_LESSON_AUDIO_EXTENSIONS,
   ALLOWED_UPLOAD_EXTENSIONS,
+  MAX_PAYMENT_SCREENSHOT_BYTES,
   getLowerExt,
   inferUploadCategory,
   isAllowedMime,
@@ -2334,6 +2344,310 @@ app.get(
   }
 );
 
+function safeDecodeSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+function extractR2PaymentProofKey(sub: Partial<MembershipSubscription>): string {
+  const storedPath = String(sub.screenshotStorageFilePath || '').trim();
+  if (
+    sub.screenshotStorageMode === 'cloudflare-r2' &&
+    storedPath.startsWith('payment-proofs/') &&
+    !storedPath.includes('..')
+  ) {
+    const seg = sanitizeStorageKeySegment(storedPath.slice('payment-proofs/'.length));
+    if (seg) return `payment-proofs/${seg}`;
+  }
+  const url = String(sub.screenshotUrl || '').trim();
+  const marker = '/api/private/payment-proofs/r2-';
+  const idx = url.indexOf(marker);
+  if (idx >= 0) {
+    const encoded = url.slice(idx + marker.length).split('?')[0];
+    const decoded = safeDecodeSegment(encoded);
+    const seg = decoded ? sanitizeStorageKeySegment(decoded) : null;
+    if (seg) return `payment-proofs/${seg}`;
+  }
+  return '';
+}
+
+// 19b. POST /api/admin/memberships/:subId/screenshot (Admin-only private screenshot upload/replacement)
+app.post('/api/admin/memberships/:subId/screenshot', requireAuth, async (c) => {
+  let lockKey = '';
+  let newlyUploadedProvider: 'imagekit' | 'cloudflare-r2' | null = null;
+  let newlyUploadedFileId = '';
+  let newlyUploadedR2Key = '';
+  let committedToFirestore = false;
+
+  try {
+    const caller = c.get('verifiedCaller');
+    const membership = await resolveCallerMembership(c.env, caller);
+    if (!membership.isAdmin) {
+      return c.json(
+        { error: 'Only authorized administrators can upload or replace payment screenshots.' },
+        403
+      );
+    }
+
+    const subId = (c.req.param('subId') || '').trim();
+    if (!isValidFirestoreId(subId)) {
+      return c.json({ error: 'Invalid subscription ID.' }, 400);
+    }
+
+    // Reject obviously oversized multipart payloads before reading the request body into memory.
+    const rawContentLength = Number(c.req.header('content-length') || '');
+    if (
+      Number.isFinite(rawContentLength) &&
+      rawContentLength > MAX_PAYMENT_SCREENSHOT_BYTES + 256 * 1024
+    ) {
+      return c.json({ error: 'Payment screenshot must be 5 MB or smaller.' }, 400);
+    }
+
+    const candidateLockKey = `admin-screenshot:${subId}`;
+    const acquired = await acquireInFlightLock(c.env, candidateLockKey, 45_000);
+    if (!acquired) {
+      return c.json(
+        {
+          error:
+            'Another screenshot upload for this subscription is already in progress. Please wait and try again.',
+        },
+        409
+      );
+    }
+    lockKey = candidateLockKey;
+
+    const rawMeta = await fsGetRawDocWithMeta(
+      c.env,
+      'membershipSubscriptions',
+      subId,
+      caller.idToken
+    );
+    if (!rawMeta) {
+      return c.json({ error: 'Membership subscription not found.' }, 404);
+    }
+    const subDoc = fromFirestoreDoc<MembershipSubscription>({
+      name: `membershipSubscriptions/${subId}`,
+      fields: rawMeta.fields,
+    });
+    const oldStorageMode = subDoc.screenshotStorageMode || 'none';
+    const oldFileId = String(subDoc.screenshotStorageFileId || '').trim();
+    const oldR2Key = extractR2PaymentProofKey(subDoc);
+
+    const form = await c.req.formData().catch(() => null);
+    const screenshotEntry = form?.get('screenshot');
+    if (!(screenshotEntry instanceof File)) {
+      return c.json(
+        {
+          error:
+            'Please select a payment screenshot image (JPG, JPEG, PNG, or WebP, max 5 MB).',
+        },
+        400
+      );
+    }
+
+    if (screenshotEntry.size > MAX_PAYMENT_SCREENSHOT_BYTES) {
+      return c.json({ error: 'Payment screenshot must be 5 MB or smaller.' }, 400);
+    }
+
+    const bytes = new Uint8Array(await screenshotEntry.arrayBuffer());
+    const check = validatePaymentScreenshotBytes(
+      bytes,
+      screenshotEntry.name,
+      screenshotEntry.type
+    );
+    if (!check.valid) {
+      return c.json({ error: check.error }, 400);
+    }
+
+    const safeOriginalName =
+      safeBasename(screenshotEntry.name || `receipt${check.ext}`).slice(0, 180) ||
+      `receipt${check.ext}`;
+    const screenshotSha256 = await sha256HexBytes(bytes);
+    const ownerSegment = (subDoc.userId || 'user').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12);
+    const uniqueName = `${ownerSegment}-${subId}-${Date.now()}-${crypto.randomUUID()}${check.ext}`;
+
+    let storageProvider: 'imagekit' | 'cloudflare-r2';
+    let screenshotUrl: string;
+    let screenshotStorageFileId = '';
+    let screenshotStorageFilePath = '';
+
+    if (hasPartialImageKitConfig(c.env)) {
+      return c.json(
+        {
+          error:
+            'ImageKit configuration is incomplete. Set IMAGEKIT_URL_ENDPOINT, IMAGEKIT_PUBLIC_KEY, and IMAGEKIT_PRIVATE_KEY on the server.',
+        },
+        500
+      );
+    }
+
+    if (isImageKitConfigured(c.env)) {
+      try {
+        const ikResult = await uploadBufferToImageKit(c.env, {
+          bytes,
+          fileName: uniqueName,
+          mimeType: check.normalizedMime,
+          folder: '/eclub4u/payment-proofs',
+          isPrivateFile: true,
+          tags: ['payment-proof', 'admin-upload'],
+        });
+        storageProvider = 'imagekit';
+        screenshotStorageFileId = ikResult.fileId;
+        screenshotStorageFilePath = ikResult.filePath;
+        screenshotUrl = `/api/private/payment-proofs/ik-${encodeURIComponent(subId)}`;
+        newlyUploadedProvider = 'imagekit';
+        newlyUploadedFileId = ikResult.fileId;
+      } catch (ikErr) {
+        const safeErr = sanitizeImageKitError(c.env, ikErr);
+        console.error('[admin/screenshot] ImageKit upload failed', {
+          subscriptionId: subId,
+          reason: safeErr,
+        });
+        return c.json(
+          { error: `ImageKit private payment screenshot upload failed: ${safeErr}` },
+          502
+        );
+      }
+    } else if (isR2Configured(c.env)) {
+      const objectKey = `payment-proofs/${uniqueName}`;
+      try {
+        await putMediaObject(c.env, objectKey, bytes, check.normalizedMime);
+        storageProvider = 'cloudflare-r2';
+        screenshotStorageFilePath = objectKey;
+        screenshotUrl = `/api/private/payment-proofs/r2sub-${encodeURIComponent(subId)}`;
+        newlyUploadedProvider = 'cloudflare-r2';
+        newlyUploadedR2Key = objectKey;
+      } catch (r2Err) {
+        const safeErr = sanitizeR2Error(c.env, r2Err);
+        console.error('[admin/screenshot] R2 upload failed', {
+          subscriptionId: subId,
+          reason: safeErr,
+        });
+        return c.json(
+          { error: `Cloudflare R2 payment screenshot upload failed: ${safeErr}` },
+          502
+        );
+      }
+    } else {
+      return c.json(
+        {
+          error:
+            'No durable private storage provider is configured. Configure ImageKit (IMAGEKIT_URL_ENDPOINT, IMAGEKIT_PUBLIC_KEY, IMAGEKIT_PRIVATE_KEY) or Cloudflare R2 (R2_ENABLED=true with R2 credentials) before uploading payment screenshots. Ephemeral local disk is not used for payment proofs.',
+        },
+        503
+      );
+    }
+
+    const fields: Record<string, unknown> = {
+      screenshotUrl,
+      screenshotFilename: safeOriginalName,
+      screenshotMimeType: check.normalizedMime,
+      screenshotSizeBytes: bytes.byteLength,
+      screenshotAttached: true,
+      screenshotSha256,
+      screenshotStorageMode: storageProvider,
+      screenshotStorageFileId,
+      screenshotStorageFilePath,
+    };
+    const updateMaskPaths = [
+      'screenshotUrl',
+      'screenshotFilename',
+      'screenshotMimeType',
+      'screenshotSizeBytes',
+      'screenshotAttached',
+      'screenshotSha256',
+      'screenshotStorageMode',
+      'screenshotStorageFileId',
+      'screenshotStorageFilePath',
+    ];
+    if (storageProvider === 'imagekit') {
+      fields.imagekitStorageStatus = 'stored';
+      // Include imagekitStorageError in updateMask while omitting from fields to delete any stale error.
+      updateMaskPaths.push('imagekitStorageStatus', 'imagekitStorageError');
+    } else {
+      // Delete stale ImageKit metadata fields when switching storage provider to Cloudflare R2.
+      updateMaskPaths.push('imagekitStorageStatus', 'imagekitStorageError');
+    }
+
+    await fsCommit(
+      c.env,
+      [
+        {
+          collection: 'membershipSubscriptions',
+          docId: subId,
+          fields,
+          updateMaskPaths,
+          serverTimestampFields: ['updatedAt'],
+          ...(rawMeta.updateTime
+            ? { currentUpdateTime: rawMeta.updateTime }
+            : { mustExist: true }),
+        },
+      ],
+      caller.idToken
+    );
+    committedToFirestore = true;
+
+    // Best-effort cleanup of the previous private file ONLY after Firestore commit succeeds.
+    if (oldStorageMode === 'imagekit' && oldFileId && oldFileId !== screenshotStorageFileId) {
+      if (isImageKitConfigured(c.env)) {
+        await deleteImageKitFile(c.env, oldFileId).catch((cleanupErr) => {
+          console.warn('[admin/screenshot] Previous ImageKit file cleanup failed', {
+            subscriptionId: subId,
+            reason: sanitizeImageKitError(c.env, cleanupErr),
+          });
+        });
+      }
+    } else if (oldR2Key && oldR2Key !== screenshotStorageFilePath) {
+      if (isR2Configured(c.env)) {
+        await deleteMediaObject(c.env, oldR2Key).catch((cleanupErr) => {
+          console.warn('[admin/screenshot] Previous R2 file cleanup failed', {
+            subscriptionId: subId,
+            reason: sanitizeR2Error(c.env, cleanupErr),
+          });
+        });
+      }
+    }
+
+    return c.json({
+      ok: true,
+      subscriptionId: subId,
+      storageProvider,
+      screenshotUrl,
+      screenshotFilename: safeOriginalName,
+      screenshotMimeType: check.normalizedMime,
+      screenshotSizeBytes: bytes.byteLength,
+      screenshotSha256,
+      screenshotStorageMode: storageProvider,
+      ...(screenshotStorageFileId ? { screenshotStorageFileId } : {}),
+      ...(screenshotStorageFilePath ? { screenshotStorageFilePath } : {}),
+    });
+  } catch (err) {
+    if (!committedToFirestore) {
+      if (newlyUploadedProvider === 'imagekit' && newlyUploadedFileId && isImageKitConfigured(c.env)) {
+        await deleteImageKitFile(c.env, newlyUploadedFileId).catch((cleanupErr) => {
+          console.warn('[admin/screenshot] Orphan ImageKit cleanup failed', {
+            reason: sanitizeImageKitError(c.env, cleanupErr),
+          });
+        });
+      } else if (newlyUploadedProvider === 'cloudflare-r2' && newlyUploadedR2Key && isR2Configured(c.env)) {
+        await deleteMediaObject(c.env, newlyUploadedR2Key).catch((cleanupErr) => {
+          console.warn('[admin/screenshot] Orphan R2 cleanup failed', {
+            reason: sanitizeR2Error(c.env, cleanupErr),
+          });
+        });
+      }
+    }
+    return errorResponse(c, err, 'Unable to upload payment screenshot.');
+  } finally {
+    if (lockKey) {
+      await releaseInFlightLock(c.env, lockKey).catch(() => {});
+    }
+  }
+});
+
 // 20. POST /api/admin/memberships/:subId/decision
 app.post('/api/admin/memberships/:subId/decision', requireAuth, async (c) => {
   try {
@@ -3400,21 +3714,128 @@ app.get('/api/private/payment-proofs/:filename', requireAuth, async (c) => {
     const caller = c.get('verifiedCaller');
     const membership = await resolveCallerMembership(c.env, caller);
     const filename = c.req.param('filename') || '';
-    const ownerPrefix = `${caller.uid.slice(0, 12)}-`;
-    const isProofOwner = filename.startsWith(ownerPrefix) || filename.startsWith(`r2-${ownerPrefix}`);
-    if (!membership.isAdmin && !isProofOwner) {
-      return c.json(
-        { error: 'Only administrators can inspect student payment screenshots.' },
-        403
+
+    if (filename.startsWith('ik-')) {
+      const decoded = safeDecodeSegment(filename.slice(3));
+      const subId = decoded ? decoded.trim() : '';
+      if (!subId || !isValidFirestoreId(subId)) {
+        return c.json({ error: 'Invalid payment proof reference.' }, 400);
+      }
+      const subDoc = await fsGetDoc<MembershipSubscription>(
+        c.env,
+        'membershipSubscriptions',
+        subId,
+        caller.idToken
       );
+      if (!subDoc) {
+        return c.json({ error: 'Payment proof record not found.' }, 404);
+      }
+      if (!membership.isAdmin && subDoc.userId !== caller.uid) {
+        return c.json(
+          { error: 'Only administrators can inspect student payment screenshots.' },
+          403
+        );
+      }
+      const filePath = String(subDoc.screenshotStorageFilePath || '').trim();
+      if (
+        subDoc.screenshotStorageMode !== 'imagekit' ||
+        !filePath ||
+        !filePath.startsWith('/eclub4u/payment-proofs/') ||
+        filePath.includes('..')
+      ) {
+        return c.json({ error: 'Private ImageKit payment screenshot not found.' }, 404);
+      }
+      if (!isImageKitConfigured(c.env)) {
+        return c.json({ error: 'ImageKit media storage is not configured on this server.' }, 503);
+      }
+      try {
+        const signedUrl = await getSignedImageKitUrl(c.env, filePath, 300);
+
+        if ((c.req.query('delivery') || '').toLowerCase() === 'stream') {
+          const upstream = await fetch(signedUrl, {
+            signal: AbortSignal.timeout(15_000),
+          });
+          if (!upstream.ok) {
+            return c.json(
+              {
+                error:
+                  upstream.status === 404
+                    ? 'Private ImageKit payment screenshot not found.'
+                    : 'Unable to load private ImageKit payment screenshot.',
+              },
+              upstream.status === 404 ? 404 : 502
+            );
+          }
+          const rawCt = (upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+          const safeContentType =
+            rawCt === 'image/jpeg' || rawCt === 'image/png' || rawCt === 'image/webp'
+              ? rawCt
+              : subDoc.screenshotMimeType === 'image/png' ||
+                  subDoc.screenshotMimeType === 'image/webp'
+                ? subDoc.screenshotMimeType
+                : 'image/jpeg';
+          const declaredLen = Number(upstream.headers.get('content-length') || '');
+          if (Number.isFinite(declaredLen) && declaredLen > 10 * 1024 * 1024) {
+            return c.json({ error: 'Screenshot exceeds maximum allowed preview size.' }, 502);
+          }
+          const bytes = new Uint8Array(await upstream.arrayBuffer());
+          if (bytes.byteLength > 10 * 1024 * 1024) {
+            return c.json({ error: 'Screenshot exceeds maximum allowed preview size.' }, 502);
+          }
+          return new Response(bytes, {
+            status: 200,
+            headers: {
+              'Content-Type': safeContentType,
+              'X-Content-Type-Options': 'nosniff',
+              'Cache-Control': 'private, no-store',
+            },
+          });
+        }
+
+        return new Response(null, {
+          status: 302,
+          headers: { Location: signedUrl, 'Cache-Control': 'private, no-store' },
+        });
+      } catch (signErr) {
+        console.error('[private/payment-proofs] ImageKit signing failed', {
+          subscriptionId: subId,
+          reason: sanitizeImageKitError(c.env, signErr),
+        });
+        return c.json({ error: 'Unable to sign private ImageKit screenshot URL.' }, 502);
+      }
     }
 
-    if (filename.startsWith('r2-')) {
-      const r2Name = sanitizeStorageKeySegment(decodeURIComponent(filename.slice(3)));
-      if (!r2Name) return c.json({ error: 'Invalid filename.' }, 400);
+    if (filename.startsWith('r2sub-')) {
+      const decoded = safeDecodeSegment(filename.slice(6));
+      const subId = decoded ? decoded.trim() : '';
+      if (!subId || !isValidFirestoreId(subId)) {
+        return c.json({ error: 'Invalid payment proof reference.' }, 400);
+      }
+      const subDoc = await fsGetDoc<MembershipSubscription>(
+        c.env,
+        'membershipSubscriptions',
+        subId,
+        caller.idToken
+      );
+      if (!subDoc) {
+        return c.json({ error: 'Payment proof record not found.' }, 404);
+      }
+      if (!membership.isAdmin && subDoc.userId !== caller.uid) {
+        return c.json(
+          { error: 'Only administrators can inspect student payment screenshots.' },
+          403
+        );
+      }
+      const filePath = String(subDoc.screenshotStorageFilePath || '').trim();
+      const seg = filePath.startsWith('payment-proofs/')
+        ? sanitizeStorageKeySegment(filePath.slice('payment-proofs/'.length))
+        : null;
+      if (subDoc.screenshotStorageMode !== 'cloudflare-r2' || !seg) {
+        return c.json({ error: 'Private R2 payment screenshot not found.' }, 404);
+      }
       const result = await readOptionalR2Media(
         c.env,
-        `payment-proofs/${r2Name}`,
+        `payment-proofs/${seg}`,
         'private, no-store',
         300
       );
@@ -3429,11 +3850,71 @@ app.get('/api/private/payment-proofs/:filename', requireAuth, async (c) => {
       return c.json({ error: 'Payment proof image not found.' }, 404);
     }
 
-    const safeName = sanitizeStorageKeySegment(filename);
-    if (!safeName) return c.json({ error: 'Invalid filename.' }, 400);
+    const isLegacyR2 = filename.startsWith('r2-');
+    const decodedSegment = isLegacyR2
+      ? safeDecodeSegment(filename.slice(3))
+      : safeDecodeSegment(filename);
+    if (decodedSegment === null) {
+      return c.json({ error: 'Invalid payment proof filename encoding.' }, 400);
+    }
+    const safeSeg = sanitizeStorageKeySegment(decodedSegment);
+    if (!safeSeg) {
+      return c.json({ error: 'Invalid payment proof filename.' }, 400);
+    }
+
+    if (!membership.isAdmin) {
+      const ownSubs = await fsQueryDocsByField<MembershipSubscription>(
+        c.env,
+        'membershipSubscriptions',
+        'userId',
+        caller.uid,
+        caller.idToken,
+        100
+      );
+      const candidateRaw = `/api/private/payment-proofs/${filename}`;
+      const candidateCanonical = isLegacyR2
+        ? `/api/private/payment-proofs/r2-${encodeURIComponent(safeSeg)}`
+        : `/api/private/payment-proofs/${encodeURIComponent(safeSeg)}`;
+      const expectedR2Path = `payment-proofs/${safeSeg}`;
+      const ownsCurrentProof = ownSubs.some((s) => {
+        if (s.userId !== caller.uid) return false;
+        const currentUrl = String(s.screenshotUrl || '').trim();
+        const currentPath = String(s.screenshotStorageFilePath || '').trim();
+        return (
+          currentUrl === candidateRaw ||
+          currentUrl === candidateCanonical ||
+          (isLegacyR2 && s.screenshotStorageMode === 'cloudflare-r2' && currentPath === expectedR2Path)
+        );
+      });
+      if (!ownsCurrentProof) {
+        return c.json(
+          { error: 'Only administrators can inspect student payment screenshots.' },
+          403
+        );
+      }
+    }
+
+    if (isLegacyR2) {
+      const result = await readOptionalR2Media(
+        c.env,
+        `payment-proofs/${safeSeg}`,
+        'private, no-store',
+        300
+      );
+      if (result.kind === 'disabled') return c.json(storageDisabledJsonResponse(), 503);
+      if (result.kind === 'response') return result.response;
+      if (result.kind === 'redirect') {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: result.url, 'Cache-Control': 'private, no-store' },
+        });
+      }
+      return c.json({ error: 'Payment proof image not found.' }, 404);
+    }
+
     const result = await readOptionalR2Media(
       c.env,
-      `payment-proofs/${safeName}`,
+      `payment-proofs/${safeSeg}`,
       'private, no-store'
     );
     if (result.kind === 'disabled') return c.json(storageDisabledJsonResponse(), 503);
@@ -3464,7 +3945,8 @@ app.get('/api/private/writing-attachments/:filename', requireAuth, async (c) => 
     }
 
     if (filename.startsWith('r2-')) {
-      const r2Name = sanitizeStorageKeySegment(decodeURIComponent(filename.slice(3)));
+      const decoded = safeDecodeSegment(filename.slice(3));
+      const r2Name = decoded ? sanitizeStorageKeySegment(decoded) : null;
       if (!r2Name) return c.json({ error: 'Invalid filename.' }, 400);
       const result = await readOptionalR2Media(
         c.env,

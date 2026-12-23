@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   Check,
   Compass,
   CreditCard,
@@ -20,12 +21,14 @@ import {
   PenTool,
   Plus,
   RefreshCw,
+  RotateCcw,
   Send,
   Settings,
   ShieldCheck,
   Trash2,
   Upload,
   Users,
+  UserX,
   X,
 } from 'lucide-react';
 import { sanitizeId, timestampToMillis, useApp } from '../context/AppContext';
@@ -39,6 +42,7 @@ import {
   uploadImageAsset,
   uploadPaymentQrAsset,
   uploadScopedFile,
+  validatePaymentScreenshotFile,
   type UploadScope,
 } from '../utils/mediaUpload';
 import { parseVideoSource } from '../utils/youtube';
@@ -110,6 +114,10 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
     deleteMediaItem,
     reviewWritingSubmission,
     verifyLifetimePurchase,
+    revokeMembership,
+    archiveMembershipRequest,
+    restoreMembershipRequest,
+    uploadAdminPaymentScreenshot,
     updateUserRoleAndTier,
     updateContactMessageStatus,
     sendAnnouncement,
@@ -123,6 +131,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
   const [authError, setAuthError] = useState('');
   const [gmailQueryError, setGmailQueryError] = useState('');
   const [toast, setToast] = useState('');
+  const [toastTone, setToastTone] = useState<'success' | 'error'>('success');
 
   const [selectedPlanId, setSelectedPlanId] = useState<string>('plan_lifetime');
   const activeEditorPlan =
@@ -225,7 +234,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
 
   // Membership Requests & Private Screenshot Viewer State
   const [requestFilter, setRequestFilter] = useState<
-    'all' | 'pending_verification' | 'verified' | 'rejected'
+    'all' | 'pending_verification' | 'verified' | 'rejected' | 'revoked' | 'archived'
   >('all');
   const [pendingDecision, setPendingDecision] = useState<{
     subscription: MembershipSubscription;
@@ -233,16 +242,60 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
   } | null>(null);
   const [rejectionReason, setRejectionReason] = useState('');
   const [submittingDecision, setSubmittingDecision] = useState(false);
+  const [pendingRevoke, setPendingRevoke] = useState<MembershipSubscription | null>(null);
+  const [revokeReason, setRevokeReason] = useState('');
+  const [submittingRevoke, setSubmittingRevoke] = useState(false);
+  const [pendingArchive, setPendingArchive] = useState<MembershipSubscription | null>(null);
+  const [submittingArchive, setSubmittingArchive] = useState(false);
+  const [restoringSubId, setRestoringSubId] = useState<string | null>(null);
   const [screenshotPreview, setScreenshotPreview] = useState<{
     url: string;
     objectUrl?: string;
     title: string;
   } | null>(null);
   const [loadingScreenshot, setLoadingScreenshot] = useState(false);
+  const [uploadingScreenshotSubId, setUploadingScreenshotSubId] = useState<string | null>(null);
 
-  const showToast = (msg: string) => {
+  const showToast = (msg: string, tone: 'success' | 'error' = 'success') => {
+    setToastTone(tone);
     setToast(msg);
     setTimeout(() => setToast(''), 4500);
+  };
+
+  const handleAdminScreenshotUpload = async (
+    subscription: MembershipSubscription,
+    file: File
+  ) => {
+    if (!firebaseUser || !isAdmin || uploadingScreenshotSubId) return;
+    try {
+      validatePaymentScreenshotFile(file);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Invalid payment screenshot file.',
+        'error'
+      );
+      return;
+    }
+
+    setUploadingScreenshotSubId(subscription.id);
+    try {
+      const result = await uploadAdminPaymentScreenshot(subscription.id, file);
+      const providerLabel =
+        result.storageProvider === 'imagekit' ? 'ImageKit' : 'Cloudflare R2';
+      showToast(
+        `${subscription.screenshotUrl ? 'Replaced' : 'Uploaded'} private payment screenshot (${providerLabel}) for ${subscription.fullName || subscription.userEmail}.`,
+        'success'
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'Unable to upload payment screenshot. Existing request was not changed.',
+        'error'
+      );
+    } finally {
+      setUploadingScreenshotSubId(null);
+    }
   };
 
   const closeScreenshotPreview = () => {
@@ -267,7 +320,13 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
     setLoadingScreenshot(true);
     try {
       const token = await firebaseUser.getIdToken();
-      const res = await fetch(resolveApiUrl(safeUrl), {
+      const resolvedUrl = resolveApiUrl(safeUrl);
+      const fetchUrl =
+        resolvedUrl.includes('/api/private/payment-proofs/ik-') &&
+        !resolvedUrl.includes('delivery=')
+          ? `${resolvedUrl}${resolvedUrl.includes('?') ? '&' : '?'}delivery=stream`
+          : resolvedUrl;
+      const res = await fetch(fetchUrl, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) {
@@ -288,7 +347,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
         setScreenshotPreview({ url: objectUrl, objectUrl, title });
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to load private file.');
+      showToast(err instanceof Error ? err.message : 'Unable to load private file.', 'error');
     } finally {
       setLoadingScreenshot(false);
     }
@@ -411,11 +470,18 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
   };
 
   const pendingReviews = allSubmissions.filter((s) => s.status === 'submitted').length;
-  const pendingPurchases = allSubscriptions.filter(
+  const activeSubscriptions = allSubscriptions.filter((s) => s.archived !== true);
+  const archivedSubscriptions = allSubscriptions.filter((s) => s.archived === true);
+  const pendingPurchases = activeSubscriptions.filter(
     (s) => s.status === 'pending_verification'
   ).length;
-  const approvedPurchases = allSubscriptions.filter((s) => s.status === 'verified').length;
-  const rejectedPurchases = allSubscriptions.filter((s) => s.status === 'rejected').length;
+  const approvedPurchases = activeSubscriptions.filter(
+    (s) => s.status === 'verified' || s.status === 'active'
+  ).length;
+  const rejectedPurchases = activeSubscriptions.filter((s) => s.status === 'rejected').length;
+  const revokedPurchases = activeSubscriptions.filter(
+    (s) => s.revocationStatus === 'revoked'
+  ).length;
   const unreadMessages = contactMessages.filter((m) => m.status === 'unread').length;
 
   const totalSections = sitePages.reduce((sum, pg) => sum + pg.sections.length, 0);
@@ -472,8 +538,18 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
       </div>
 
       {toast && (
-        <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/45 border border-emerald-200 dark:border-emerald-800/70 text-sm text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
-          <Check className="w-4 h-4 shrink-0" />
+        <div
+          className={`p-3.5 rounded-xl border text-sm flex items-center gap-2 ${
+            toastTone === 'error'
+              ? 'bg-rose-50 dark:bg-rose-950/45 border-rose-200 dark:border-rose-800/70 text-rose-900 dark:text-rose-200'
+              : 'bg-emerald-50 dark:bg-emerald-950/45 border-emerald-200 dark:border-emerald-800/70 text-emerald-900 dark:text-emerald-200'
+          }`}
+        >
+          {toastTone === 'error' ? (
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+          ) : (
+            <Check className="w-4 h-4 shrink-0" />
+          )}
           <span>{toast}</span>
         </div>
       )}
@@ -623,38 +699,65 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
               </button>
               {(
                 [
-                  { id: 'all', label: `All (${allSubscriptions.length})` },
+                  { id: 'all', label: `All (${activeSubscriptions.length})` },
                   { id: 'pending_verification', label: `Pending (${pendingPurchases})` },
                   { id: 'verified', label: `Approved (${approvedPurchases})` },
                   { id: 'rejected', label: `Rejected (${rejectedPurchases})` },
+                  { id: 'revoked', label: `Revoked (${revokedPurchases})` },
+                  { id: 'archived', label: `Archived (${archivedSubscriptions.length})` },
                 ] as const
               ).map((pill) => (
                 <button
                   key={pill.id}
                   type="button"
                   onClick={() => setRequestFilter(pill.id)}
-                  className={`px-3 py-1.5 rounded-lg font-semibold border transition-colors ${
+                  className={`px-3 py-1.5 rounded-lg font-semibold border transition-colors inline-flex items-center gap-1.5 ${
                     requestFilter === pill.id
                       ? 'bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] border-[var(--theme-button-bg)]'
                       : 'bg-[var(--theme-hover-bg)] text-[var(--theme-text-secondary)] border-[var(--theme-border)] hover:text-[var(--theme-text-primary)]'
                   }`}
                 >
-                  {pill.label}
+                  {pill.id === 'archived' && <Archive className="w-3.5 h-3.5" />}
+                  <span>{pill.label}</span>
                 </button>
               ))}
             </div>
           </div>
 
-          <CfoAutoApprovalCard onToast={showToast} />
+          {requestFilter !== 'archived' && <CfoAutoApprovalCard onToast={showToast} />}
+
+          {requestFilter === 'archived' && (
+            <div className="p-3 rounded-xl bg-[var(--theme-hover-bg)] border border-[var(--theme-border)] text-xs text-[var(--theme-text-secondary)] flex items-start gap-2">
+              <Archive className="w-4 h-4 shrink-0 mt-0.5 text-[var(--theme-text-primary)]" />
+              <span>
+                <strong className="text-[var(--theme-text-primary)]">Archived Requests:</strong>{' '}
+                These completed requests are soft-deleted and hidden from the main verification list.
+                Payment screenshots, OCR results, transaction metadata, and audit history are preserved.
+                Archiving never revokes or modifies an active membership.
+              </span>
+            </div>
+          )}
 
           {(() => {
-            const visibleRequests = allSubscriptions.filter((s) =>
-              requestFilter === 'all' ? true : s.status === requestFilter
-            );
+            const visibleRequests =
+              requestFilter === 'archived'
+                ? archivedSubscriptions
+                : activeSubscriptions.filter((s) => {
+                    if (requestFilter === 'all') return true;
+                    if (requestFilter === 'verified') {
+                      return s.status === 'verified' || s.status === 'active';
+                    }
+                    if (requestFilter === 'revoked') {
+                      return s.revocationStatus === 'revoked';
+                    }
+                    return s.status === requestFilter;
+                  });
             if (visibleRequests.length === 0) {
               return (
                 <div className="py-10 text-center text-sm text-[var(--theme-text-secondary)]">
-                  No membership verification requests match this filter.
+                  {requestFilter === 'archived'
+                    ? 'No archived membership requests.'
+                    : 'No membership verification requests match this filter.'}
                 </div>
               );
             }
@@ -679,19 +782,29 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                           <span className="text-[var(--theme-text-secondary)] break-all">({s.userEmail})</span>
                           <span
                             className={`px-2 py-0.5 rounded font-semibold capitalize ${
-                              s.status === 'verified'
-                                ? 'bg-emerald-50 dark:bg-emerald-950/45 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70'
-                                : s.status === 'rejected'
-                                  ? 'bg-rose-50 dark:bg-rose-950/45 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70'
-                                  : 'bg-amber-50 dark:bg-amber-950/45 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800/70'
+                              s.revocationStatus === 'revoked'
+                                ? 'bg-slate-100 dark:bg-slate-800/80 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-600'
+                                : s.status === 'verified' || s.status === 'active'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/45 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70'
+                                  : s.status === 'rejected'
+                                    ? 'bg-rose-50 dark:bg-rose-950/45 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70'
+                                    : 'bg-amber-50 dark:bg-amber-950/45 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800/70'
                             }`}
                           >
-                            {s.status === 'verified'
-                              ? 'Approved'
-                              : s.status === 'rejected'
-                                ? 'Rejected'
-                                : 'Waiting for Approval'}
+                            {s.revocationStatus === 'revoked'
+                              ? 'Revoked'
+                              : s.status === 'verified' || s.status === 'active'
+                                ? 'Approved'
+                                : s.status === 'rejected'
+                                  ? 'Rejected'
+                                  : 'Waiting for Approval'}
                           </span>
+                          {s.archived === true && (
+                            <span className="px-2 py-0.5 rounded font-semibold bg-slate-100 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 inline-flex items-center gap-1">
+                              <Archive className="w-3 h-3" />
+                              <span>Archived</span>
+                            </span>
+                          )}
                           {s.telegramNotificationStatus === 'sent' && (
                             <span className="px-2 py-0.5 rounded font-semibold bg-emerald-50 dark:bg-emerald-950/45 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70 inline-flex items-center gap-1">
                               <span>Telegram Sent</span>
@@ -726,8 +839,19 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                             </span>
                           )}
                           {safeShot ? (
-                            <span className="px-2 py-0.5 rounded font-semibold bg-slate-100 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
-                              Legacy Stored Screenshot
+                            <span
+                              className={`px-2 py-0.5 rounded font-semibold border ${
+                                s.screenshotStorageMode === 'imagekit' ||
+                                s.screenshotStorageMode === 'cloudflare-r2'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/45 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70'
+                                  : 'bg-slate-100 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              {s.screenshotStorageMode === 'imagekit'
+                                ? 'Private ImageKit Screenshot'
+                                : s.screenshotStorageMode === 'cloudflare-r2'
+                                  ? 'Private R2 Screenshot'
+                                  : 'Legacy Stored Screenshot'}
                             </span>
                           ) : s.screenshotStorageMode === 'telegram-group' && s.screenshotAttached ? (
                             <span className="px-2 py-0.5 rounded font-semibold bg-blue-50 dark:bg-blue-950/45 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800/70">
@@ -804,6 +928,126 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                           </div>
                         )}
 
+                        {s.paymentOcrStatus && (() => {
+                          const ocr = (s.paymentOcrResult || {}) as {
+                            receiverName?: string | null;
+                            receiverPhone?: string | null;
+                            phoneMatchMode?: 'full' | 'masked_last4' | 'none';
+                            amount?: number | null;
+                            currency?: string | null;
+                            transactionId?: string | null;
+                            transactionDate?: string | null;
+                            dateValidation?: {
+                              valid?: boolean;
+                              status?: string;
+                              parsedIso?: string | null;
+                              reason?: string;
+                            };
+                            confidence?: string;
+                            reason?: string;
+                            matches?: {
+                              receiverName?: boolean;
+                              receiverPhone?: boolean;
+                              amount?: boolean;
+                              currency?: boolean;
+                              paymentDate?: boolean;
+                            };
+                          };
+                          const isApproved = s.paymentOcrStatus === 'completed';
+                          const isFailed = s.paymentOcrStatus === 'failed';
+                          return (
+                            <div
+                              className={`p-2.5 rounded-lg border text-[11px] space-y-1 ${
+                                isApproved
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800/70 text-emerald-900 dark:text-emerald-100'
+                                  : isFailed
+                                    ? 'bg-rose-50 dark:bg-rose-950/35 border-rose-200 dark:border-rose-800/70 text-rose-900 dark:text-rose-100'
+                                    : 'bg-amber-50 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800/70 text-amber-900 dark:text-amber-100'
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-semibold">
+                                <span>
+                                  Gemini OCR:{' '}
+                                  {isApproved
+                                    ? 'Matched & Auto-Approved'
+                                    : isFailed
+                                      ? 'Failed (Manual Review)'
+                                      : 'Manual Review Required'}
+                                </span>
+                                {ocr.confidence && (
+                                  <span className="opacity-80">· Confidence: {ocr.confidence}</span>
+                                )}
+                                {s.paymentOcrModel && (
+                                  <span className="font-mono-tabular opacity-70">
+                                    · {s.paymentOcrModel}
+                                  </span>
+                                )}
+                              </div>
+                              {(ocr.receiverName || ocr.receiverPhone || typeof ocr.amount === 'number' || ocr.transactionId || ocr.transactionDate || ocr.dateValidation) && (
+                                <div className="flex flex-wrap gap-x-3 gap-y-0.5">
+                                  {ocr.receiverName && (
+                                    <span>
+                                      Receiver: <strong>{ocr.receiverName}</strong>
+                                      {ocr.matches?.receiverName === true
+                                        ? ' (Match)'
+                                        : ocr.matches?.receiverName === false
+                                          ? ' (Mismatch)'
+                                          : ''}
+                                    </span>
+                                  )}
+                                  {ocr.receiverPhone && (
+                                    <span>
+                                      Phone: <strong className="font-mono-tabular">{ocr.receiverPhone}</strong>
+                                      {ocr.matches?.receiverPhone === true
+                                        ? ocr.phoneMatchMode === 'masked_last4'
+                                          ? ' (Match - Masked Last 4)'
+                                          : ' (Match - Full)'
+                                        : ocr.matches?.receiverPhone === false
+                                          ? ocr.phoneMatchMode === 'masked_last4'
+                                            ? ' (Mismatch - Masked Last 4)'
+                                            : ' (Mismatch)'
+                                          : ''}
+                                    </span>
+                                  )}
+                                  {typeof ocr.amount === 'number' && (
+                                    <span>
+                                      Amount:{' '}
+                                      <strong className="font-mono-tabular">
+                                        {ocr.amount.toLocaleString()} {ocr.currency || ''}
+                                      </strong>
+                                      {ocr.matches?.amount === true
+                                        ? ' (Match)'
+                                        : ocr.matches?.amount === false
+                                          ? ' (Mismatch)'
+                                          : ''}
+                                    </span>
+                                  )}
+                                  {ocr.transactionId && (
+                                    <span>
+                                      TxID: <strong className="font-mono-tabular">{ocr.transactionId}</strong>
+                                    </span>
+                                  )}
+                                  {(ocr.transactionDate || ocr.dateValidation?.status) && (
+                                    <span>
+                                      Date: {ocr.transactionDate || 'Missing'}
+                                      {ocr.dateValidation?.status
+                                        ? ocr.dateValidation.valid
+                                          ? ' (Valid ≤ 24h)'
+                                          : ` (${ocr.dateValidation.status.replace(/_/g, ' ')})`
+                                        : ''}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                              {(s.paymentOcrError || ocr.reason) && (
+                                <div className="opacity-90 break-words">
+                                  {s.paymentOcrError || ocr.reason}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+
                         {s.verifiedAt && (
                           <div className="text-[11px] text-[var(--theme-text-secondary)]">
                             Decision recorded by{' '}
@@ -812,6 +1056,23 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                             </span>{' '}
                             on {new Date(s.verifiedAt).toLocaleString()}
                             {s.rejectionReason ? ` · Reason: ${s.rejectionReason}` : ''}
+                          </div>
+                        )}
+                        {s.revocationStatus === 'revoked' && s.revokedAt && (
+                          <div className="text-[11px] text-rose-700 dark:text-rose-300">
+                            Membership revoked by{' '}
+                            <span className="font-semibold">{s.revokedBy || 'Admin'}</span> on{' '}
+                            {new Date(s.revokedAt).toLocaleString()}
+                            {s.revocationReason ? ` · Reason: ${s.revocationReason}` : ''}
+                          </div>
+                        )}
+                        {s.archived === true && s.archivedAt && (
+                          <div className="text-[11px] text-[var(--theme-text-secondary)]">
+                            Archived by{' '}
+                            <span className="font-semibold text-[var(--theme-text-primary)]">
+                              {s.archivedBy || 'Admin'}
+                            </span>{' '}
+                            on {new Date(s.archivedAt).toLocaleString()}
                           </div>
                         )}
                       </div>
@@ -848,31 +1109,119 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                           </span>
                         ) : null}
 
-                        {s.status !== 'verified' && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRejectionReason('');
-                              setPendingDecision({ subscription: s, approve: true });
+                        <label
+                          className={`px-3 py-2 border border-[var(--theme-border)] font-semibold rounded-lg inline-flex items-center gap-1.5 transition-colors ${
+                            uploadingScreenshotSubId
+                              ? 'opacity-60 cursor-not-allowed bg-[var(--theme-hover-bg)] text-[var(--theme-text-secondary)]'
+                              : 'cursor-pointer hover:bg-[var(--theme-hover-bg)] text-[var(--theme-text-primary)]'
+                          }`}
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>
+                            {uploadingScreenshotSubId === s.id
+                              ? 'Uploading...'
+                              : safeShot
+                                ? 'Replace Screenshot'
+                                : 'Upload Screenshot'}
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/jpeg,image/png,image/webp"
+                            className="sr-only"
+                            disabled={Boolean(uploadingScreenshotSubId)}
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = '';
+                              if (!file) return;
+                              void handleAdminScreenshotUpload(s, file);
                             }}
-                            className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-600 text-white font-semibold rounded-lg inline-flex items-center gap-1.5"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                            <span>Approve</span>
-                          </button>
-                        )}
+                          />
+                        </label>
 
-                        {s.status === 'pending_verification' && (
+                        {s.archived !== true ? (
+                          <>
+                            {s.status !== 'verified' &&
+                              s.status !== 'active' &&
+                              s.revocationStatus !== 'revoked' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRejectionReason('');
+                                    setPendingDecision({ subscription: s, approve: true });
+                                  }}
+                                  className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-600 text-white font-semibold rounded-lg inline-flex items-center gap-1.5"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  <span>Approve</span>
+                                </button>
+                              )}
+
+                            {s.status === 'pending_verification' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRejectionReason('');
+                                  setPendingDecision({ subscription: s, approve: false });
+                                }}
+                                className="px-3.5 py-2 border border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-semibold rounded-lg inline-flex items-center gap-1.5"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                                <span>Reject</span>
+                              </button>
+                            )}
+
+                            {(s.status === 'verified' || s.status === 'active') && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRevokeReason('');
+                                  setPendingRevoke(s);
+                                }}
+                                className="px-3.5 py-2 border border-rose-300 dark:border-rose-800/80 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-semibold rounded-lg inline-flex items-center gap-1.5"
+                              >
+                                <UserX className="w-3.5 h-3.5" />
+                                <span>Revoke Membership</span>
+                              </button>
+                            )}
+
+                            {s.status !== 'pending_verification' && (
+                              <button
+                                type="button"
+                                aria-label={`Archive request for ${s.fullName || s.userEmail}`}
+                                title="Archive completed request (soft delete — does not revoke active membership)"
+                                onClick={() => setPendingArchive(s)}
+                                className="p-2 border border-[var(--theme-border)] text-[var(--theme-text-secondary)] hover:text-rose-700 dark:hover:text-rose-300 hover:border-rose-200 dark:hover:border-rose-800/70 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg inline-flex items-center justify-center transition-colors"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
+                          </>
+                        ) : (
                           <button
                             type="button"
-                            onClick={() => {
-                              setRejectionReason('');
-                              setPendingDecision({ subscription: s, approve: false });
+                            disabled={restoringSubId === s.id}
+                            onClick={async () => {
+                              setRestoringSubId(s.id);
+                              try {
+                                await restoreMembershipRequest(s.id);
+                                showToast(
+                                  `Restored membership request for ${s.fullName || s.userEmail}.`
+                                );
+                              } catch (err) {
+                                showToast(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Unable to restore membership request.',
+                                  'error'
+                                );
+                              } finally {
+                                setRestoringSubId(null);
+                              }
                             }}
-                            className="px-3.5 py-2 border border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 font-semibold rounded-lg inline-flex items-center gap-1.5"
+                            className="px-3.5 py-2 bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] hover:opacity-90 font-semibold rounded-lg inline-flex items-center gap-1.5 disabled:opacity-60"
                           >
-                            <X className="w-3.5 h-3.5" />
-                            <span>Reject</span>
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>{restoringSubId === s.id ? 'Restoring...' : 'Restore'}</span>
                           </button>
                         )}
                       </div>
@@ -2401,6 +2750,189 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
         </div>
       )}
 
+      {/* Revoke Membership Confirmation Modal (separate from Approve/Reject & Archive) */}
+      {pendingRevoke && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-rose-50 dark:bg-rose-950/45 border border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-300 shrink-0">
+                <UserX className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-[var(--theme-text-primary)]">
+                  Revoke Membership Access
+                </h3>
+                <p className="text-xs text-[var(--theme-text-secondary)] mt-1">
+                  This immediately removes active paid access (including expiry or lifetime access)
+                  for this member. Payment screenshots, OCR results, transaction history, and their
+                  user account are preserved, and they may submit a new request later.
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-[var(--theme-hover-bg)] border border-[var(--theme-border)] text-xs space-y-1">
+              <div>
+                <span className="text-[var(--theme-text-secondary)]">Member:</span>{' '}
+                <span className="font-semibold text-[var(--theme-text-primary)]">
+                  {pendingRevoke.fullName || pendingRevoke.userName || 'Student'}
+                </span>
+              </div>
+              <div>
+                <span className="text-[var(--theme-text-secondary)]">Email:</span>{' '}
+                <span className="font-medium text-[var(--theme-text-primary)] break-all">
+                  {pendingRevoke.userEmail}
+                </span>
+              </div>
+              <div>
+                <span className="text-[var(--theme-text-secondary)]">Plan:</span>{' '}
+                <span className="font-semibold text-[var(--theme-text-primary)]">
+                  {pendingRevoke.planName || 'Membership'}
+                </span>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-[var(--theme-text-primary)] mb-1">
+                Revocation Reason (Audit Log)
+              </label>
+              <textarea
+                rows={2}
+                value={revokeReason}
+                onChange={(e) => setRevokeReason(e.target.value)}
+                placeholder="e.g. Refund issued, payment reversed, or policy violation."
+                className="w-full p-2.5 text-xs bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] border border-[var(--theme-border)] rounded-lg"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={submittingRevoke}
+                onClick={() => setPendingRevoke(null)}
+                className="px-4 py-2 text-xs font-semibold border border-[var(--theme-border)] rounded-lg text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={submittingRevoke}
+                onClick={async () => {
+                  setSubmittingRevoke(true);
+                  try {
+                    await revokeMembership(pendingRevoke.id, revokeReason.trim());
+                    showToast(
+                      `Revoked membership access for ${pendingRevoke.fullName || pendingRevoke.userEmail}.`
+                    );
+                    setPendingRevoke(null);
+                  } catch (err) {
+                    showToast(
+                      err instanceof Error ? err.message : 'Unable to revoke membership.',
+                      'error'
+                    );
+                  } finally {
+                    setSubmittingRevoke(false);
+                  }
+                }}
+                className="px-4 py-2 text-xs font-semibold text-white bg-rose-700 hover:bg-rose-600 rounded-lg disabled:opacity-60"
+              >
+                {submittingRevoke ? 'Revoking...' : 'Confirm Revoke Membership'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Archive Completed Request Confirmation Modal (soft delete — never revokes access) */}
+      {pendingArchive && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-[var(--theme-hover-bg)] border border-[var(--theme-border)] text-[var(--theme-text-primary)] shrink-0">
+                <Archive className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-[var(--theme-text-primary)]">
+                  Archive Completed Request
+                </h3>
+                <p className="text-xs text-[var(--theme-text-secondary)] mt-1">
+                  This hides the request from the main Membership Verification Requests list and
+                  moves it to Archived Requests. It is a soft delete — all screenshots, OCR data,
+                  and audit records are kept, and any active membership stays untouched.
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-[var(--theme-hover-bg)] border border-[var(--theme-border)] text-xs space-y-1">
+              <div>
+                <span className="text-[var(--theme-text-secondary)]">Student:</span>{' '}
+                <span className="font-semibold text-[var(--theme-text-primary)]">
+                  {pendingArchive.fullName || pendingArchive.userName || 'Student'}
+                </span>
+              </div>
+              <div>
+                <span className="text-[var(--theme-text-secondary)]">Email:</span>{' '}
+                <span className="font-medium text-[var(--theme-text-primary)] break-all">
+                  {pendingArchive.userEmail}
+                </span>
+              </div>
+              <div>
+                <span className="text-[var(--theme-text-secondary)]">Status:</span>{' '}
+                <span className="font-semibold text-[var(--theme-text-primary)] capitalize">
+                  {pendingArchive.revocationStatus === 'revoked'
+                    ? 'Revoked'
+                    : pendingArchive.status === 'verified' || pendingArchive.status === 'active'
+                      ? 'Approved'
+                      : pendingArchive.status}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={submittingArchive}
+                onClick={() => setPendingArchive(null)}
+                className="px-4 py-2 text-xs font-semibold border border-[var(--theme-border)] rounded-lg text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={submittingArchive}
+                onClick={async () => {
+                  setSubmittingArchive(true);
+                  try {
+                    await archiveMembershipRequest(pendingArchive.id);
+                    showToast(
+                      `Archived request for ${pendingArchive.fullName || pendingArchive.userEmail}.`
+                    );
+                    setPendingArchive(null);
+                  } catch (err) {
+                    showToast(
+                      err instanceof Error ? err.message : 'Unable to archive request.',
+                      'error'
+                    );
+                  } finally {
+                    setSubmittingArchive(false);
+                  }
+                }}
+                className="px-4 py-2 text-xs font-semibold text-white bg-slate-800 dark:bg-slate-700 hover:bg-slate-700 dark:hover:bg-slate-600 rounded-lg disabled:opacity-60"
+              >
+                {submittingArchive ? 'Archiving...' : 'Confirm Archive'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Private Screenshot Preview Modal */}
       {screenshotPreview && (
         <div
@@ -3133,6 +3665,20 @@ function PaymentConfigEditor({
   );
 }
 
+interface FirestoreDiagnosticState {
+  ok: boolean;
+  checkedAt?: string;
+  documentCount?: number;
+  readDocumentCount?: number;
+  cleanupOk?: boolean;
+  stage?: string;
+  code?: string;
+  httpStatus?: number;
+  googleStatus?: string;
+  googleReason?: string;
+  googleMessage?: string;
+}
+
 function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
   const { firebaseUser, isAdmin } = useApp();
   const [loading, setLoading] = useState(true);
@@ -3141,6 +3687,9 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
   const [persisted, setPersisted] = useState(false);
   const [updatedAt, setUpdatedAt] = useState<string | null>(null);
   const [serverAutoWriteReady, setServerAutoWriteReady] = useState(false);
+  const [blocker, setBlocker] = useState<string | null>(null);
+  const [readDiagnostic, setReadDiagnostic] = useState<FirestoreDiagnosticState | null>(null);
+  const [writeDiagnostic, setWriteDiagnostic] = useState<FirestoreDiagnosticState | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [diagnosticLoading, setDiagnosticLoading] = useState<'read' | 'write' | null>(null);
   const [diagnosticResult, setDiagnosticResult] = useState<{
@@ -3149,6 +3698,28 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
     status?: number;
     payload: string;
   } | null>(null);
+
+  const applySettingsResponse = (data: Record<string, unknown>) => {
+    setEnabled(data?.enabled === true);
+    setPersisted(Boolean(data?.persistedInFirestore));
+    setUpdatedAt(typeof data?.updatedAt === 'string' ? data.updatedAt : null);
+    setServerAutoWriteReady(data?.serverAutoWriteReady === true);
+    setBlocker(typeof data?.blocker === 'string' ? data.blocker : null);
+    if (data && 'firestoreReadDiagnostic' in data) {
+      setReadDiagnostic(
+        data.firestoreReadDiagnostic && typeof data.firestoreReadDiagnostic === 'object'
+          ? (data.firestoreReadDiagnostic as FirestoreDiagnosticState)
+          : null
+      );
+    }
+    if (data && 'firestoreWriteDiagnostic' in data) {
+      setWriteDiagnostic(
+        data.firestoreWriteDiagnostic && typeof data.firestoreWriteDiagnostic === 'object'
+          ? (data.firestoreWriteDiagnostic as FirestoreDiagnosticState)
+          : null
+      );
+    }
+  };
 
   const loadSetting = React.useCallback(async () => {
     if (!firebaseUser || !isAdmin) return;
@@ -3163,10 +3734,7 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
       if (!res.ok) {
         throw new Error(data?.error || 'Unable to load CFO Auto Approval setting.');
       }
-      setEnabled(data?.enabled === true);
-      setPersisted(Boolean(data?.persistedInFirestore));
-      setUpdatedAt(typeof data?.updatedAt === 'string' ? data.updatedAt : null);
-      setServerAutoWriteReady(data?.serverAutoWriteReady === true);
+      applySettingsResponse(data);
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to load CFO Auto Approval setting.'
@@ -3180,9 +3748,8 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
     loadSetting();
   }, [loadSetting]);
 
-  
-
   const handleToggle = async () => {
+    if (!firebaseUser || !isAdmin) return;
     const nextValue = !enabled;
     setSaving(true);
     setErrorMessage(null);
@@ -3200,10 +3767,7 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
       if (!res.ok) {
         throw new Error(data?.error || 'Unable to update CFO Auto Approval setting.');
       }
-      setEnabled(data?.enabled === true);
-      setPersisted(Boolean(data?.persistedInFirestore));
-      setUpdatedAt(typeof data?.updatedAt === 'string' ? data.updatedAt : null);
-      setServerAutoWriteReady(data?.serverAutoWriteReady === true);
+      applySettingsResponse(data);
       onToast(
         nextValue
           ? 'CFO Auto Approval turned ON (saved in Firestore).'
@@ -3217,6 +3781,7 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
       setSaving(false);
     }
   };
+
   const runFirestoreDiagnostic = async (mode: 'read' | 'write') => {
     setDiagnosticLoading(mode);
     setDiagnosticResult(null);
@@ -3238,24 +3803,91 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
       const rawText = await res.text();
       let payload = rawText;
       let parsedOk = false;
+      let parsedData: Record<string, unknown> | null = null;
       try {
-        const data = JSON.parse(rawText);
-        parsedOk = Boolean(data?.ok);
-        payload = JSON.stringify(data, null, 2);
+        parsedData = JSON.parse(rawText) as Record<string, unknown>;
+        parsedOk = Boolean(parsedData?.ok);
+        payload = JSON.stringify(parsedData, null, 2);
       } catch {
         payload = rawText || `Empty response (HTTP ${res.status}).`;
       }
+      const diagnosticOk =
+        mode === 'write'
+          ? Boolean(
+              res.ok &&
+                parsedOk &&
+                parsedData?.firestoreRead === true &&
+                parsedData?.firestoreWrite === true &&
+                parsedData?.cleanupOk === true
+            )
+          : Boolean(res.ok && parsedOk && parsedData?.firestoreRead === true);
+
+      const summary: FirestoreDiagnosticState = {
+        ok: diagnosticOk,
+        checkedAt:
+          typeof parsedData?.checkedAt === 'string'
+            ? parsedData.checkedAt
+            : new Date().toISOString(),
+        ...(typeof parsedData?.documentCount === 'number'
+          ? { documentCount: parsedData.documentCount }
+          : {}),
+        ...(typeof parsedData?.readDocumentCount === 'number'
+          ? { readDocumentCount: parsedData.readDocumentCount }
+          : {}),
+        ...(typeof parsedData?.cleanupOk === 'boolean'
+          ? { cleanupOk: parsedData.cleanupOk }
+          : {}),
+        ...(typeof parsedData?.stage === 'string' ? { stage: parsedData.stage } : {}),
+        ...(typeof parsedData?.code === 'string' ? { code: parsedData.code } : {}),
+        ...(typeof parsedData?.httpStatus === 'number'
+          ? { httpStatus: parsedData.httpStatus }
+          : {}),
+        ...(typeof parsedData?.googleStatus === 'string'
+          ? { googleStatus: parsedData.googleStatus }
+          : {}),
+        ...(typeof parsedData?.googleReason === 'string'
+          ? { googleReason: parsedData.googleReason }
+          : {}),
+        ...(typeof parsedData?.googleMessage === 'string'
+          ? { googleMessage: parsedData.googleMessage }
+          : typeof parsedData?.error === 'string'
+            ? { googleMessage: parsedData.error }
+            : {}),
+      };
+
+      if (mode === 'write') {
+        setWriteDiagnostic(summary);
+        setServerAutoWriteReady(diagnosticOk);
+        setBlocker(diagnosticOk ? null : summary.code || 'FIRESTORE_WRITE_DIAGNOSTIC_FAILED');
+      } else {
+        setReadDiagnostic(summary);
+      }
+
       setDiagnosticResult({
         mode,
-        ok: Boolean(res.ok && parsedOk),
+        ok: diagnosticOk,
         status: res.status,
         payload,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Diagnostic request failed.';
+      const failSummary: FirestoreDiagnosticState = {
+        ok: false,
+        checkedAt: new Date().toISOString(),
+        code: 'NETWORK_ERROR',
+        googleMessage: msg,
+      };
+      if (mode === 'write') {
+        setWriteDiagnostic(failSummary);
+        setServerAutoWriteReady(false);
+        setBlocker('NETWORK_ERROR');
+      } else {
+        setReadDiagnostic(failSummary);
+      }
       setDiagnosticResult({
         mode,
         ok: false,
-        payload: err instanceof Error ? err.message : 'Diagnostic request failed.',
+        payload: msg,
       });
     } finally {
       setDiagnosticLoading(null);
@@ -3263,6 +3895,21 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
   };
   const handleFirestoreDiagnostic = () => runFirestoreDiagnostic('read');
   const handleFirestoreWriteDiagnostic = () => runFirestoreDiagnostic('write');
+
+  const statusBadgeClass = (state: FirestoreDiagnosticState | null) =>
+    !state
+      ? 'bg-slate-100 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+      : state.ok
+        ? 'bg-emerald-50 dark:bg-emerald-950/45 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70'
+        : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800/70';
+
+  const statusLabel = (state: FirestoreDiagnosticState | null, kind: 'Read' | 'Write') => {
+    if (!state) return `${kind} Access: Not tested`;
+    if (state.ok) return `${kind} Access: Verified`;
+    const code = state.googleStatus || state.code || (state.httpStatus ? `HTTP ${state.httpStatus}` : 'Failed');
+    return `${kind} Access: Failed (${code})`;
+  };
+
   return (
     <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-hover-bg)]/60 p-4 space-y-2.5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -3287,6 +3934,9 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
               {enabled
                 ? 'Eligible CFO-verified Web App and Telegram payments are marked for automatic approval. Manual Admin Approve/Reject buttons remain available below.'
                 : 'Payments stay Pending and require manual Admin approval using the Approve/Reject buttons below.'}
+            </p>
+            <p className="text-[11px] text-[var(--theme-text-secondary)]">
+              Separate from Gemini OCR screenshot auto-approval.
             </p>
             {updatedAt && persisted && (
               <p className="text-[11px] text-[var(--theme-text-secondary)]">
@@ -3326,6 +3976,14 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
             />
           </button>
         </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className={`px-2 py-0.5 rounded text-[11px] font-semibold border ${statusBadgeClass(readDiagnostic)}`}>
+          {statusLabel(readDiagnostic, 'Read')}
+        </span>
+        <span className={`px-2 py-0.5 rounded text-[11px] font-semibold border ${statusBadgeClass(writeDiagnostic)}`}>
+          {statusLabel(writeDiagnostic, 'Write')}
+        </span>
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <button
@@ -3383,13 +4041,17 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
           </pre>
         </div>
       )}
-      {enabled && !serverAutoWriteReady && (
+      {!serverAutoWriteReady && (
         <div className="flex items-start gap-2 rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
           <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
           <span>
-            Setting is saved as ON in Firestore, but unattended server-side membership activation
-            is currently paused because server Firestore write access is unavailable on this
-            Firebase plan. Verified payments safely route to manual Admin review until enabled.
+            {writeDiagnostic && !writeDiagnostic.ok
+              ? `Server Firestore write check failed (${writeDiagnostic.googleStatus || writeDiagnostic.code || 'ERROR'}${writeDiagnostic.httpStatus ? `, HTTP ${writeDiagnostic.httpStatus}` : ''})${writeDiagnostic.googleMessage ? `: ${writeDiagnostic.googleMessage}` : '.'}`
+              : blocker === 'SERVER_FIRESTORE_AUTH_REQUIRED'
+                ? 'FIREBASE_SERVICE_ACCOUNT_JSON is not configured on the Preview server, so server Firestore writes cannot run.'
+                : enabled
+                  ? 'Setting is saved as ON in Firestore, but server Firestore write access has not been verified by a live write test yet. Click "Test Firestore Write Access" to verify. CFO Auto Approval execution remains disabled in Preview.'
+                  : 'Server Firestore write access has not been verified yet. Run "Test Firestore Write Access" above to check live read, write, and cleanup access.'}
           </span>
         </div>
       )}

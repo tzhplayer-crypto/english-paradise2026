@@ -195,6 +195,12 @@ export function buildMembershipDecisionWrites(
 
   const targetUserId = subDoc.userId;
   if (targetUserId && targetUserId !== 'guest' && targetUser) {
+    const rawPendingSubId = (
+      targetUser as unknown as { pendingSubscriptionId?: unknown }
+    ).pendingSubscriptionId;
+    const shouldClearPendingSubId =
+      rawPendingSubId === subId || rawPendingSubId === null;
+
     if (approve) {
       const userFields: Record<string, unknown> = {
         membershipStatus: 'approved',
@@ -224,6 +230,10 @@ export function buildMembershipDecisionWrites(
         userFields.lifetimeActivatedAt = nowIso;
         userMaskPaths.push('lifetimeActivatedAt');
       }
+      if (shouldClearPendingSubId) {
+        userFields.pendingSubscriptionId = '';
+        userMaskPaths.push('pendingSubscriptionId');
+      }
       writes.push({
         collection: 'users',
         docId: targetUserId,
@@ -239,22 +249,30 @@ export function buildMembershipDecisionWrites(
         !isProfileExpired(targetUser, nowMs) &&
         (targetUser.lifetimeAccess === true || effectiveExpiryMs === null || effectiveExpiryMs > nowMs);
 
+      const rejectUserFields: Record<string, unknown> = stillHasActivePlan
+        ? {
+            approvedByAdminId: input.actorUid,
+          }
+        : {
+            membershipStatus: 'rejected',
+            membershipTier: targetUser.membershipTier === 'lifetime' ? 'lifetime' : 'free',
+            lifetimeAccess: targetUser.membershipTier === 'lifetime',
+            approvedByAdminId: input.actorUid,
+          };
+      const rejectUserMaskPaths = stillHasActivePlan
+        ? ['approvedByAdminId']
+        : ['membershipStatus', 'membershipTier', 'lifetimeAccess', 'approvedByAdminId'];
+
+      if (shouldClearPendingSubId) {
+        rejectUserFields.pendingSubscriptionId = '';
+        rejectUserMaskPaths.push('pendingSubscriptionId');
+      }
+
       writes.push({
         collection: 'users',
         docId: targetUserId,
-        fields: stillHasActivePlan
-          ? {
-              approvedByAdminId: input.actorUid,
-            }
-          : {
-              membershipStatus: 'rejected',
-              membershipTier: targetUser.membershipTier === 'lifetime' ? 'lifetime' : 'free',
-              lifetimeAccess: targetUser.membershipTier === 'lifetime',
-              approvedByAdminId: input.actorUid,
-            },
-        updateMaskPaths: stillHasActivePlan
-          ? ['approvedByAdminId']
-          : ['membershipStatus', 'membershipTier', 'lifetimeAccess', 'approvedByAdminId'],
+        fields: rejectUserFields,
+        updateMaskPaths: rejectUserMaskPaths,
         serverTimestampFields: ['updatedAt'],
         mustExist: true,
       });
@@ -394,3 +412,305 @@ export function buildDirectMembershipExtensionWrite(
     allowedModules: entitlement.allowedModules,
   };
 }
+
+export interface BuildMembershipRevokeInput {
+  subId: string;
+  subDoc: MembershipSubscription;
+  targetUser: UserProfile | null;
+  reason?: string;
+  confirmReRevoke?: boolean;
+  actorEmailOrId: string;
+  actorUid: string;
+  now?: Date;
+}
+
+export interface MembershipRevokePlanResult {
+  ok: boolean;
+  errorStatus?: number;
+  errorMessage?: string;
+  alreadyRevoked?: boolean;
+  writes: CommitWriteInput[];
+  revokedAt: string;
+  previousStatus: string;
+}
+
+/**
+ * Pure write-builder for revoking an already-approved membership.
+ * Preserves historical payment verification evidence (verifiedBy, verifiedAt,
+ * screenshots, OCR results, transaction metadata) and never deletes the user.
+ * Sets user membershipStatus to 'inactive' so the user loses paid access immediately
+ * and is permitted to submit a new membership request afterward.
+ */
+export function buildMembershipRevokeWrites(
+  input: BuildMembershipRevokeInput
+): MembershipRevokePlanResult {
+  const nowDate = input.now ?? new Date();
+  const nowIso = nowDate.toISOString();
+  const { subId, subDoc, targetUser } = input;
+  const cleanReason = typeof input.reason === 'string' ? input.reason.trim().slice(0, 400) : '';
+
+  if (subDoc.archived === true) {
+    return {
+      ok: false,
+      errorStatus: 409,
+      errorMessage: 'Archived requests cannot be revoked. Restore the request first.',
+      writes: [],
+      revokedAt: nowIso,
+      previousStatus: subDoc.status,
+    };
+  }
+
+  const isAlreadyRevoked = subDoc.revocationStatus === 'revoked';
+  if (isAlreadyRevoked) {
+    if (!input.confirmReRevoke || !cleanReason) {
+      return {
+        ok: false,
+        errorStatus: 409,
+        errorMessage:
+          'This membership has already been revoked. Provide a revocation reason and explicit confirmation to record another revocation action.',
+        alreadyRevoked: true,
+        writes: [],
+        revokedAt: nowIso,
+        previousStatus: subDoc.status,
+      };
+    }
+  } else if (subDoc.status !== 'verified' && subDoc.status !== 'active') {
+    return {
+      ok: false,
+      errorStatus: 409,
+      errorMessage: 'Only approved or active memberships can be revoked.',
+      writes: [],
+      revokedAt: nowIso,
+      previousStatus: subDoc.status,
+    };
+  }
+
+  const targetUserId = subDoc.userId;
+  if (targetUser && targetUser.uid && targetUserId && targetUser.uid !== targetUserId) {
+    return {
+      ok: false,
+      errorStatus: 409,
+      errorMessage: 'Target user mismatch: refusing to revoke another user membership.',
+      writes: [],
+      revokedAt: nowIso,
+      previousStatus: subDoc.status,
+    };
+  }
+
+  const previousStatus =
+    isAlreadyRevoked && typeof subDoc.previousStatus === 'string' && subDoc.previousStatus
+      ? subDoc.previousStatus
+      : subDoc.status;
+
+  const subUpdateFields: Record<string, unknown> = {
+    status: 'cancelled',
+    revocationStatus: 'revoked',
+    revokedAt: nowIso,
+    revokedBy: input.actorEmailOrId,
+    revokedByUid: input.actorUid,
+    revocationReason: cleanReason,
+    previousStatus,
+  };
+  const subMaskPaths = [
+    'status',
+    'revocationStatus',
+    'revokedAt',
+    'revokedBy',
+    'revokedByUid',
+    'revocationReason',
+    'previousStatus',
+  ];
+
+  const writes: CommitWriteInput[] = [
+    {
+      collection: 'membershipSubscriptions',
+      docId: subId,
+      fields: subUpdateFields,
+      updateMaskPaths: subMaskPaths,
+      serverTimestampFields: ['updatedAt'],
+      mustExist: true,
+    },
+  ];
+
+  if (targetUserId && targetUserId !== 'guest' && targetUser) {
+    const rawPendingSubId = (
+      targetUser as unknown as { pendingSubscriptionId?: unknown }
+    ).pendingSubscriptionId;
+    const shouldClearPendingSubId =
+      rawPendingSubId === subId || rawPendingSubId === null;
+
+    const userFields: Record<string, unknown> = {
+      membershipStatus: 'inactive',
+      membershipTier: 'free',
+      lifetimeAccess: false,
+      membershipExpiresAt: '',
+      membershipExpiresAtTs: null,
+      activePlanId: '',
+      activePlanName: '',
+      allowedModules: [],
+      approvedByAdminId: input.actorUid,
+    };
+    const userMaskPaths = [
+      'membershipStatus',
+      'membershipTier',
+      'lifetimeAccess',
+      'membershipExpiresAt',
+      'membershipExpiresAtTs',
+      'activePlanId',
+      'activePlanName',
+      'allowedModules',
+      'approvedByAdminId',
+    ];
+    if (shouldClearPendingSubId) {
+      userFields.pendingSubscriptionId = '';
+      userMaskPaths.push('pendingSubscriptionId');
+    }
+
+    writes.push({
+      collection: 'users',
+      docId: targetUserId,
+      fields: userFields,
+      updateMaskPaths: userMaskPaths,
+      serverTimestampFields: ['updatedAt'],
+      mustExist: true,
+    });
+  }
+
+  return {
+    ok: true,
+    alreadyRevoked: isAlreadyRevoked,
+    writes,
+    revokedAt: nowIso,
+    previousStatus,
+  };
+}
+
+export interface BuildMembershipArchiveInput {
+  subId: string;
+  subDoc: MembershipSubscription;
+  actorEmailOrId: string;
+  actorUid: string;
+  now?: Date;
+}
+
+export interface MembershipArchivePlanResult {
+  ok: boolean;
+  errorStatus?: number;
+  errorMessage?: string;
+  alreadyArchived?: boolean;
+  writes: CommitWriteInput[];
+  archivedAt: string;
+}
+
+/**
+ * Soft-deletes (archives) a completed membership request.
+ * Strictly refuses pending requests and never touches the user profile or active membership.
+ */
+export function buildMembershipArchiveWrites(
+  input: BuildMembershipArchiveInput
+): MembershipArchivePlanResult {
+  const nowIso = (input.now ?? new Date()).toISOString();
+  const { subId, subDoc } = input;
+
+  if (subDoc.status === 'pending_verification') {
+    return {
+      ok: false,
+      errorStatus: 409,
+      errorMessage: 'Pending membership requests cannot be archived. Approve or reject the request first.',
+      writes: [],
+      archivedAt: nowIso,
+    };
+  }
+
+  const allowedStatuses = new Set(['verified', 'active', 'rejected', 'cancelled']);
+  if (!allowedStatuses.has(subDoc.status)) {
+    return {
+      ok: false,
+      errorStatus: 409,
+      errorMessage: 'Only completed membership requests can be archived.',
+      writes: [],
+      archivedAt: nowIso,
+    };
+  }
+
+  if (subDoc.archived === true) {
+    return {
+      ok: true,
+      alreadyArchived: true,
+      writes: [],
+      archivedAt: subDoc.archivedAt || nowIso,
+    };
+  }
+
+  return {
+    ok: true,
+    alreadyArchived: false,
+    writes: [
+      {
+        collection: 'membershipSubscriptions',
+        docId: subId,
+        fields: {
+          archived: true,
+          archivedAt: nowIso,
+          archivedBy: input.actorEmailOrId,
+          archivedByUid: input.actorUid,
+        },
+        updateMaskPaths: ['archived', 'archivedAt', 'archivedBy', 'archivedByUid'],
+        serverTimestampFields: ['updatedAt'],
+        mustExist: true,
+      },
+    ],
+    archivedAt: nowIso,
+  };
+}
+
+export interface MembershipRestorePlanResult {
+  ok: boolean;
+  errorStatus?: number;
+  errorMessage?: string;
+  alreadyRestored?: boolean;
+  writes: CommitWriteInput[];
+  restoredAt: string;
+}
+
+/**
+ * Restores a previously archived membership request back to the main list.
+ * Never modifies the user profile or active membership.
+ */
+export function buildMembershipRestoreWrites(
+  input: BuildMembershipArchiveInput
+): MembershipRestorePlanResult {
+  const nowIso = (input.now ?? new Date()).toISOString();
+  const { subId, subDoc } = input;
+
+  if (subDoc.archived !== true) {
+    return {
+      ok: true,
+      alreadyRestored: true,
+      writes: [],
+      restoredAt: nowIso,
+    };
+  }
+
+  return {
+    ok: true,
+    alreadyRestored: false,
+    writes: [
+      {
+        collection: 'membershipSubscriptions',
+        docId: subId,
+        fields: {
+          archived: false,
+          restoredAt: nowIso,
+          restoredBy: input.actorEmailOrId,
+          restoredByUid: input.actorUid,
+        },
+        updateMaskPaths: ['archived', 'restoredAt', 'restoredBy', 'restoredByUid'],
+        serverTimestampFields: ['updatedAt'],
+        mustExist: true,
+      },
+    ],
+    restoredAt: nowIso,
+  };
+}
+

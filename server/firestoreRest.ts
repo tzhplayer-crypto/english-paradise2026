@@ -31,9 +31,90 @@ type FirestoreValue =
 interface FirestoreDocument {
   name: string;
   fields?: Record<string, FirestoreValue>;
+  updateTime?: string;
 }
 
 const FIRESTORE_FETCH_TIMEOUT_MS = 15_000;
+
+export interface FirestoreRestErrorDetails {
+  googleStatus?: string;
+  googleReason?: string;
+  googleMessage?: string;
+}
+
+export class FirestoreError extends HttpError {
+  readonly httpStatus: number;
+  readonly googleStatus?: string;
+  readonly googleReason?: string;
+  readonly googleMessage?: string;
+
+  constructor(
+    status: number,
+    message: string,
+    details: FirestoreRestErrorDetails = {},
+    httpStatus = status
+  ) {
+    super(status, message);
+    this.name = 'FirestoreError';
+    this.httpStatus = httpStatus;
+    this.googleStatus = details.googleStatus;
+    this.googleReason = details.googleReason;
+    this.googleMessage = details.googleMessage;
+  }
+}
+
+function sanitizeDiagnosticMessage(raw: string): string {
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [redacted]')
+    .replace(/AIza[0-9A-Za-z\-_]{20,}/g, '[redacted]')
+    .replace(/[\r\n\s]+/g, ' ')
+    .trim()
+    .slice(0, 260);
+}
+
+export function parseFirestoreRestError(errText: string): FirestoreRestErrorDetails {
+  const trimmed = (errText || '').trim();
+  if (!trimmed) return {};
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      error?: {
+        status?: unknown;
+        message?: unknown;
+        details?: Array<{ reason?: unknown }>;
+      };
+    };
+    const errObj = parsed?.error;
+    if (errObj && typeof errObj === 'object') {
+      const googleStatus =
+        typeof errObj.status === 'string' && errObj.status.trim()
+          ? errObj.status.trim().slice(0, 80)
+          : undefined;
+      const googleMessage =
+        typeof errObj.message === 'string' && errObj.message.trim()
+          ? sanitizeDiagnosticMessage(errObj.message)
+          : undefined;
+      const reasonEntry = Array.isArray(errObj.details)
+        ? errObj.details.find(
+            (d) => d && typeof d === 'object' && typeof d.reason === 'string' && d.reason.trim()
+          )
+        : undefined;
+      const googleReason =
+        reasonEntry && typeof reasonEntry.reason === 'string'
+          ? reasonEntry.reason.trim().slice(0, 80)
+          : undefined;
+      return {
+        ...(googleStatus ? { googleStatus } : {}),
+        ...(googleReason ? { googleReason } : {}),
+        ...(googleMessage ? { googleMessage } : {}),
+      };
+    }
+  } catch {
+    // Non-JSON response body; fall through to sanitized snippet.
+  }
+  return {
+    googleMessage: sanitizeDiagnosticMessage(trimmed),
+  };
+}
 
 function getFirestoreBaseUrl(): { base: string; docRoot: string } {
   const cfg = getFirebaseConfig();
@@ -210,6 +291,40 @@ export async function fsGetRawDoc(
   return doc.fields || {};
 }
 
+export async function fsGetRawDocWithMeta(
+  collectionName: string,
+  docId: string,
+  idToken: string
+): Promise<{ fields: Record<string, FirestoreValue>; updateTime?: string } | null> {
+  const { base } = getFirestoreBaseUrl();
+
+  const res = await fetch(
+    `${base}/${collectionName}/${encodeURIComponent(docId)}`,
+    {
+      headers: { Authorization: `Bearer ${idToken}` },
+      signal: AbortSignal.timeout(FIRESTORE_FETCH_TIMEOUT_MS),
+    }
+  );
+
+  if (res.status === 404) return null;
+  if (res.status === 401 || res.status === 403) {
+    throw new HttpError(403, 'Access denied by Firestore security rules.');
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new HttpError(
+      res.status,
+      `Firestore read failed: ${errText.slice(0, 200)}`
+    );
+  }
+
+  const doc = (await res.json()) as FirestoreDocument;
+  return {
+    fields: doc.fields || {},
+    ...(typeof doc.updateTime === 'string' && doc.updateTime ? { updateTime: doc.updateTime } : {}),
+  };
+}
+
 export async function fsListDocs<T>(
   collectionName: string,
   idToken: string,
@@ -225,15 +340,22 @@ export async function fsListDocs<T>(
     }
   );
 
-  if (res.status === 401 || res.status === 403) {
-    throw new HttpError(403, 'Access denied by Firestore security rules.');
-  }
-
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new HttpError(
+    const details = parseFirestoreRestError(errText);
+    if (res.status === 401 || res.status === 403) {
+      throw new FirestoreError(
+        403,
+        details.googleMessage || 'Access denied by Firestore security rules.',
+        details,
+        res.status
+      );
+    }
+    throw new FirestoreError(
       res.status,
-      `Firestore list failed: ${errText.slice(0, 200)}`
+      `Firestore list failed: ${details.googleMessage || `HTTP ${res.status}`}`,
+      details,
+      res.status
     );
   }
 
@@ -369,6 +491,7 @@ export interface CommitWriteInput {
   updateMaskPaths?: string[];
   serverTimestampFields?: string[];
   mustExist?: boolean;
+  currentUpdateTime?: string;
 }
 
 export async function fsCommit(
@@ -401,7 +524,11 @@ export async function fsCommit(
         );
       }
 
-      if (typeof w.mustExist === 'boolean') {
+      if (typeof w.currentUpdateTime === 'string' && w.currentUpdateTime) {
+        writeObj.currentDocument = {
+          updateTime: w.currentUpdateTime,
+        };
+      } else if (typeof w.mustExist === 'boolean') {
         writeObj.currentDocument = {
           exists: w.mustExist,
         };
@@ -410,33 +537,6 @@ export async function fsCommit(
       return writeObj;
     }),
   };
-
-  // Temporary diagnostic log. Does not print tokens or personal field values.
-  console.log(
-    '[MEMBERSHIP DECISION DEBUG]',
-    JSON.stringify(
-      writes.map((w) => ({
-        collection: w.collection,
-        docId: w.docId,
-        updateMaskPaths: w.updateMaskPaths || [],
-        serverTimestampFields: w.serverTimestampFields || [],
-        mustExist: w.mustExist,
-        fieldNames: Object.keys(w.fields),
-        fieldTypes: Object.fromEntries(
-          Object.entries(w.fields).map(([key, value]) => [
-            key,
-            value === null
-              ? 'null'
-              : value instanceof Date
-                ? 'Date'
-                : Array.isArray(value)
-                  ? 'array'
-                  : typeof value,
-          ])
-        ),
-      }))
-    )
-  );
 
   const res = await fetch(`${base}:commit`, {
     method: 'POST',
@@ -450,6 +550,7 @@ export async function fsCommit(
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+    const details = parseFirestoreRestError(errText);
 
     const targets = writes.map(
       (w) =>
@@ -458,30 +559,77 @@ export async function fsCommit(
         }`
     );
 
-    const compactDetail = errText
-      .replace(/[\r\n\s]+/g, ' ')
-      .trim()
-      .slice(0, 260);
+    const compactDetail =
+      details.googleMessage || sanitizeDiagnosticMessage(errText);
 
     console.error(
       `[firestoreRest] commit failed status=${res.status} targets=${targets.join(',')} detail=${compactDetail}`
     );
 
     if (res.status === 401 || res.status === 403) {
-      throw new HttpError(
+      throw new FirestoreError(
         403,
         `Permission denied while committing record (${targets
           .map(
             (t) =>
               t.split('/')[0] + ':' + t.split(':')[1]
           )
-          .join(', ')}): ${compactDetail}`
+          .join(', ')}): ${compactDetail}`,
+        details,
+        res.status
       );
     }
 
-    throw new HttpError(
+    if (
+      res.status === 409 ||
+      res.status === 412 ||
+      (res.status === 400 && compactDetail.includes('FAILED_PRECONDITION'))
+    ) {
+      throw new FirestoreError(
+        409,
+        'The record was modified concurrently. Please refresh and try again.',
+        details,
+        res.status
+      );
+    }
+
+    throw new FirestoreError(
       res.status,
-      `Firestore commit failed: ${compactDetail}`
+      `Firestore commit failed: ${compactDetail}`,
+      details,
+      res.status
+    );
+  }
+}
+
+export async function fsDeleteDoc(
+  collectionName: string,
+  docId: string,
+  idToken: string
+): Promise<void> {
+  const { base } = getFirestoreBaseUrl();
+  const res = await fetch(
+    `${base}/${collectionName}/${encodeURIComponent(docId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${idToken}` },
+      signal: AbortSignal.timeout(FIRESTORE_FETCH_TIMEOUT_MS),
+    }
+  );
+
+  if (res.status === 404) {
+    return;
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    const details = parseFirestoreRestError(errText);
+    const message = details.googleMessage || `HTTP ${res.status}`;
+    throw new FirestoreError(
+      res.status === 401 || res.status === 403 ? 403 : res.status,
+      `Firestore delete failed: ${message}`,
+      details,
+      res.status
     );
   }
 }

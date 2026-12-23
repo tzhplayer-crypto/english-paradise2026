@@ -25,24 +25,42 @@ export function getFirebaseConfig(): FirebaseConfigFile {
   } catch {
     // Fall back cleanly to environment variables on serverless deployments
   }
-  const projectId = (
-    process.env.FIREBASE_PROJECT_ID ||
-    process.env.VITE_FIREBASE_PROJECT_ID ||
-    fileConfig.projectId ||
-    ''
-  ).trim();
-  const firestoreDatabaseId = (
-    process.env.FIREBASE_FIRESTORE_DATABASE_ID ||
-    process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID ||
-    fileConfig.firestoreDatabaseId ||
-    ''
-  ).trim();
-  const storageBucket = (
-    process.env.FIREBASE_STORAGE_BUCKET ||
-    process.env.VITE_FIREBASE_STORAGE_BUCKET ||
-    fileConfig.storageBucket ||
-    ''
-  ).trim();
+  const pickFirebaseValue = (candidates: Array<string | undefined>): string => {
+    for (const candidate of candidates) {
+      const trimmed = (candidate || '').trim();
+      if (!trimmed) continue;
+      const upper = trimmed.toUpperCase();
+      if (
+        upper.startsWith('YOUR_') ||
+        upper.includes('YOUR_PROJECT_ID') ||
+        upper.includes('YOUR_FIREBASE_') ||
+        upper.includes('YOUR_FIRESTORE_') ||
+        upper.startsWith('REPLACE_') ||
+        upper === 'CHANGEME' ||
+        (upper.startsWith('<') && upper.endsWith('>'))
+      ) {
+        continue;
+      }
+      return trimmed;
+    }
+    return '';
+  };
+
+  const projectId = pickFirebaseValue([
+    process.env.FIREBASE_PROJECT_ID,
+    process.env.VITE_FIREBASE_PROJECT_ID,
+    fileConfig.projectId,
+  ]);
+  const firestoreDatabaseId = pickFirebaseValue([
+    process.env.FIREBASE_FIRESTORE_DATABASE_ID,
+    process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID,
+    fileConfig.firestoreDatabaseId,
+  ]);
+  const storageBucket = pickFirebaseValue([
+    process.env.FIREBASE_STORAGE_BUCKET,
+    process.env.VITE_FIREBASE_STORAGE_BUCKET,
+    fileConfig.storageBucket,
+  ]);
 
   cachedConfig = {
     projectId,

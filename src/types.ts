@@ -477,6 +477,24 @@ export interface MembershipSubscription {
   verifiedByUid?: string;
   verifiedAt?: string;
   rejectionReason?: string;
+
+  // Revocation audit (separate from Approve/Reject)
+  revocationStatus?: 'revoked';
+  revokedAt?: string;
+  revokedBy?: string;
+  revokedByUid?: string;
+  revocationReason?: string;
+  previousStatus?: string;
+
+  // Soft delete / archive audit (never permanently deletes records)
+  archived?: boolean;
+  archivedAt?: string;
+  archivedBy?: string;
+  archivedByUid?: string;
+  restoredAt?: string;
+  restoredBy?: string;
+  restoredByUid?: string;
+
   status:
     | 'pending_verification'
     | 'verified'
@@ -521,6 +539,20 @@ export interface PaymentEmailRetryResult {
   error?: string;
   missingEnvVars?: string[];
   setupSteps?: string[];
+}
+
+export interface AdminScreenshotUploadResult {
+  ok: true;
+  subscriptionId: string;
+  storageProvider: 'imagekit' | 'cloudflare-r2';
+  screenshotUrl: string;
+  screenshotFilename: string;
+  screenshotMimeType: string;
+  screenshotSizeBytes: number;
+  screenshotSha256: string;
+  screenshotStorageMode: 'imagekit' | 'cloudflare-r2';
+  screenshotStorageFileId?: string;
+  screenshotStorageFilePath?: string;
 }
 
 export interface AdminEmailDiagnostics {

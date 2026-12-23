@@ -13,20 +13,53 @@ import {
 import { getStorage } from 'firebase/storage';
 import bundledFirebaseConfig from '../firebase-applet-config.json';
 
+function pickFirebaseValue(envValue: string | undefined, fallback: string): string {
+  const trimmed = (envValue || '').trim();
+  if (!trimmed) return fallback;
+  const upper = trimmed.toUpperCase();
+  if (
+    upper.startsWith('YOUR_') ||
+    upper.includes('YOUR_PROJECT_ID') ||
+    upper.includes('YOUR_FIREBASE_') ||
+    upper.includes('YOUR_FIRESTORE_') ||
+    upper.startsWith('REPLACE_') ||
+    upper === 'CHANGEME' ||
+    (upper.startsWith('<') && upper.endsWith('>'))
+  ) {
+    return fallback;
+  }
+  return trimmed;
+}
+
 const firebaseConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || bundledFirebaseConfig.apiKey,
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || bundledFirebaseConfig.authDomain,
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || bundledFirebaseConfig.projectId,
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || bundledFirebaseConfig.storageBucket,
-  messagingSenderId:
-    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || bundledFirebaseConfig.messagingSenderId,
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || bundledFirebaseConfig.appId,
-  measurementId:
-    import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || bundledFirebaseConfig.measurementId,
+  apiKey: pickFirebaseValue(import.meta.env.VITE_FIREBASE_API_KEY, bundledFirebaseConfig.apiKey),
+  authDomain: pickFirebaseValue(
+    import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+    bundledFirebaseConfig.authDomain
+  ),
+  projectId: pickFirebaseValue(
+    import.meta.env.VITE_FIREBASE_PROJECT_ID,
+    bundledFirebaseConfig.projectId
+  ),
+  storageBucket: pickFirebaseValue(
+    import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+    bundledFirebaseConfig.storageBucket
+  ),
+  messagingSenderId: pickFirebaseValue(
+    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+    bundledFirebaseConfig.messagingSenderId
+  ),
+  appId: pickFirebaseValue(import.meta.env.VITE_FIREBASE_APP_ID, bundledFirebaseConfig.appId),
+  measurementId: pickFirebaseValue(
+    import.meta.env.VITE_FIREBASE_MEASUREMENT_ID,
+    bundledFirebaseConfig.measurementId
+  ),
 };
 
-const firestoreDatabaseId =
-  import.meta.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID || bundledFirebaseConfig.firestoreDatabaseId;
+const firestoreDatabaseId = pickFirebaseValue(
+  import.meta.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID,
+  bundledFirebaseConfig.firestoreDatabaseId
+);
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firestoreDatabaseId);

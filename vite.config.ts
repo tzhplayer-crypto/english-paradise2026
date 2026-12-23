@@ -4,8 +4,19 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
-export default defineConfig(() => {
+export default defineConfig(({command}) => {
+  const rawApiBase = (process.env.VITE_API_BASE_URL || '').trim();
+  const isLoopbackApiBase =
+    /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(rawApiBase);
+  const useSameOriginInDev =
+    command === 'serve' &&
+    !isLoopbackApiBase &&
+    (process.env.DISABLE_HMR === 'true' || Boolean(rawApiBase));
+
   return {
+    define: useSameOriginInDev
+      ? {'import.meta.env.VITE_API_BASE_URL': JSON.stringify('')}
+      : undefined,
     plugins: [
       react(),
       tailwindcss(),
