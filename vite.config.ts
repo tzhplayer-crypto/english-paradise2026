@@ -4,7 +4,9 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
-export default defineConfig(({command}) => {
+const PRODUCTION_API_BASE_URL = 'https://english-paradise-api.tzhplayer6.workers.dev';
+
+export default defineConfig(({command, mode}) => {
   const rawApiBase = (process.env.VITE_API_BASE_URL || '').trim();
   const isLoopbackApiBase =
     /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(rawApiBase);
@@ -12,11 +14,17 @@ export default defineConfig(({command}) => {
     command === 'serve' &&
     !isLoopbackApiBase &&
     (process.env.DISABLE_HMR === 'true' || Boolean(rawApiBase));
+  const useDefaultProdApiBase =
+    command === 'build' && mode === 'production' && !rawApiBase;
+
+  const defineConfigEntries = useSameOriginInDev
+    ? {'import.meta.env.VITE_API_BASE_URL': JSON.stringify('')}
+    : useDefaultProdApiBase
+      ? {'import.meta.env.VITE_API_BASE_URL': JSON.stringify(PRODUCTION_API_BASE_URL)}
+      : undefined;
 
   return {
-    define: useSameOriginInDev
-      ? {'import.meta.env.VITE_API_BASE_URL': JSON.stringify('')}
-      : undefined,
+    define: defineConfigEntries,
     plugins: [
       react(),
       tailwindcss(),

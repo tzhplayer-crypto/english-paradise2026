@@ -7,13 +7,7 @@ on:
       - main
     paths:
       - 'worker/**'
-      - 'server/auth.ts'
-      - 'server/cfo.ts'
-      - 'server/cfoAutoApproval.ts'
-      - 'server/firestoreRest.ts'
-      - 'server/membershipDecision.ts'
-      - 'server/protectedLessons.ts'
-      - 'server/telegram.ts'
+      - 'server/**'
       - 'src/data/defaultSeed.ts'
       - 'src/utils/membershipExpiry.ts'
       - 'src/types.ts'
@@ -54,6 +48,33 @@ jobs:
           fi
           echo "Cloudflare credentials present (values masked)."
 
+      - name: Verify API Wrangler config targets english-paradise-api
+        run: |
+          node -e "
+            const fs = require('fs');
+            const raw = fs.readFileSync('wrangler.jsonc', 'utf8');
+            const stripped = raw.replace(/^\s*\/\/.*$/gm, '');
+            const cfg = JSON.parse(stripped);
+            if (cfg.name !== 'english-paradise-api') {
+              console.error('Expected wrangler.jsonc name to be english-paradise-api, got:', cfg.name);
+              process.exit(1);
+            }
+            if (cfg.main !== 'worker/index.ts') {
+              console.error('Expected wrangler.jsonc main to be worker/index.ts, got:', cfg.main);
+              process.exit(1);
+            }
+            const hasCfoState = Boolean(
+              cfg.durable_objects &&
+              Array.isArray(cfg.durable_objects.bindings) &&
+              cfg.durable_objects.bindings.some((b) => b.name === 'CFO_STATE' && b.class_name === 'CfoStateDurableObject')
+            );
+            if (!hasCfoState) {
+              console.error('Expected wrangler.jsonc to preserve CFO_STATE Durable Object binding.');
+              process.exit(1);
+            }
+            console.log('Verified wrangler.jsonc targets english-paradise-api with CFO_STATE Durable Object.');
+          "
+
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
@@ -72,7 +93,7 @@ jobs:
 
       - name: Build frontend production bundle (dist)
         env:
-          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || 'https://english-paradise-api.tzhplayer6.workers.dev' }}
           VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
           VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
           VITE_FIREBASE_PROJECT_ID: ${{ vars.VITE_FIREBASE_PROJECT_ID }}
@@ -89,4 +110,4 @@ jobs:
         run: bun run worker:dry-run
 
       - name: Deploy english-paradise-api Worker
-        run: bunx wrangler deploy
+        run: bunx wrangler deploy --config wrangler.jsonc
