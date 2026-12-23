@@ -28,6 +28,7 @@ import {
 } from './firestoreClient.ts';
 import {
   deleteImageKitFile,
+  downloadPrivateImageKitFile,
   getImageKitUploadAuthParams,
   getSignedImageKitUrl,
   hasPartialImageKitConfig,
@@ -117,7 +118,10 @@ import {
   saveSyncedAutoApprovalStateToStore,
 } from './stateClient.ts';
 import {
+  buildMembershipArchiveWrites,
   buildMembershipDecisionWrites,
+  buildMembershipRestoreWrites,
+  buildMembershipRevokeWrites,
 } from '../server/membershipDecision.ts';
 import {
   cleanDecisionField,
@@ -136,7 +140,12 @@ import {
   DEFAULT_MEMBERSHIP_PLANS,
 } from '../src/data/defaultSeed.ts';
 import { planExpiryTimestampMigration } from '../src/utils/membershipExpiry.ts';
-import { verifyPaymentScreenshotWithGemini } from './paymentOcr.ts';
+import {
+  getGeminiOcrConfigStatus,
+  isGeminiOcrAutoApprovalEnabled,
+  sanitizeOcrError,
+  verifyPaymentScreenshotWithGemini,
+} from './paymentOcr.ts';
 import type { CommitWriteInput } from '../server/firestoreRest.ts';
 import type {
   Lesson,
@@ -627,6 +636,8 @@ app.get('/api/health', async (c) => {
     storage,
     telegram: getTelegramStatus(c.env),
     cfo: getCfoStatus(c.env, autoState.enabled),
+    geminiOcr: getGeminiOcrConfigStatus(c.env),
+    firebaseServiceAccountConfigured: hasServiceAccountSecret(c.env),
     emailConfigured: gmailDiagnostics.readyToSend,
     gmailConfigured: gmailDiagnostics.readyToRead,
     gmailSendConfigured: gmailDiagnostics.readyToSend,
@@ -1094,6 +1105,7 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
     }
 
     const normalizedTx = transactionId.toLowerCase();
+    let duplicateCheckFailed = false;
     const existingSubs = await fsQueryDocsByField<MembershipSubscription>(
       c.env,
       'membershipSubscriptions',
@@ -1102,6 +1114,7 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
       paymentFirestoreToken,
       50
     ).catch((queryErr) => {
+      duplicateCheckFailed = true;
       console.warn('[payments/submit] duplicate check query failed', {
         stage: 'duplicate_check',
         httpStatus: queryErr instanceof HttpError ? queryErr.status : 500,
@@ -1189,6 +1202,45 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
     const subId = `sub_${Date.now()}_${randomHex(4)}`;
     const submittedAtIso = new Date().toISOString();
 
+    // Store payment screenshot in private ImageKit folder before Firestore commit (never public; cleanup on commit failure).
+    let uploadedIkFileId = '';
+    let uploadedIkFilePath = '';
+    let imagekitUploadStatus: 'stored' | 'failed' | 'unconfigured' = isImageKitConfigured(c.env)
+      ? 'failed'
+      : hasPartialImageKitConfig(c.env)
+        ? 'failed'
+        : 'unconfigured';
+    let imagekitUploadError = '';
+
+    if (isImageKitConfigured(c.env)) {
+      const ikExt = getLowerExt(validatedImage.filename) || '.jpg';
+      const uniqueIkName = `pay_${subId}_${randomHex(4)}${ikExt}`;
+      try {
+        const ikResult = await uploadBufferToImageKit(c.env, {
+          bytes: validatedImage.bytes,
+          fileName: uniqueIkName,
+          mimeType: validatedImage.mimeType,
+          folder: '/eclub4u/payment-proofs',
+          isPrivateFile: true,
+          tags: ['payment-proof', 'student-submit'],
+        });
+        uploadedIkFileId = ikResult.fileId;
+        uploadedIkFilePath = ikResult.filePath;
+        imagekitUploadStatus = 'stored';
+      } catch (ikErr) {
+        imagekitUploadError = sanitizeImageKitError(c.env, ikErr);
+        console.warn('[payments/submit] ImageKit private upload failed', {
+          subscriptionId: subId,
+          reason: imagekitUploadError,
+        });
+      }
+    } else if (hasPartialImageKitConfig(c.env)) {
+      imagekitUploadError = 'ImageKit configuration is incomplete. Manual review required.';
+      console.warn('[payments/submit] ImageKit partial configuration detected', {
+        subscriptionId: subId,
+      });
+    }
+
     const subFields: Record<string, unknown> = {
       id: subId,
       userId: caller.uid,
@@ -1207,9 +1259,22 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
       paymentVerified: false,
       ...(transactionId ? { paymentReference: transactionId, transactionId } : {}),
       paymentDate,
-      screenshotAttached: false,
+      screenshotAttached: imagekitUploadStatus === 'stored',
       screenshotSha256: validatedImage.sha256,
-      screenshotStorageMode: 'telegram-group',
+      screenshotStorageMode: imagekitUploadStatus === 'stored' ? 'imagekit' : 'telegram-group',
+      ...(imagekitUploadStatus === 'stored'
+        ? {
+            screenshotUrl: `/api/private/payment-proofs/ik-${encodeURIComponent(subId)}`,
+            screenshotStorageFileId: uploadedIkFileId,
+            screenshotStorageFilePath: uploadedIkFilePath,
+            imagekitStorageStatus: 'stored',
+          }
+        : imagekitUploadStatus === 'failed'
+          ? {
+              imagekitStorageStatus: 'failed',
+              imagekitStorageError: imagekitUploadError.slice(0, 390),
+            }
+          : {}),
       screenshotFilename: validatedImage.filename,
       screenshotMimeType: validatedImage.mimeType,
       screenshotSizeBytes: validatedImage.sizeBytes,
@@ -1269,6 +1334,14 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
     try {
       await fsCommit(c.env, writes, paymentFirestoreToken);
     } catch (commitErr) {
+      if (uploadedIkFileId && isImageKitConfigured(c.env)) {
+        await deleteImageKitFile(c.env, uploadedIkFileId).catch((cleanupErr) => {
+          console.warn('[payments/submit] Orphan ImageKit cleanup failed', {
+            subscriptionId: subId,
+            reason: sanitizeImageKitError(c.env, cleanupErr),
+          });
+        });
+      }
       const httpStatus = commitErr instanceof HttpError ? commitErr.status : 500;
       const googleStatus =
         commitErr instanceof FirestoreError ? commitErr.googleStatus : undefined;
@@ -1299,143 +1372,360 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
       throw commitErr;
     }
 
-        // Gemini OCR Auto Approval (temporary test; KPay Notification is not used)
+    // Gemini OCR Auto Approval (Production parity with Preview Express; KPay Notification is not used)
     let ocrAutoApproved = false;
     let paymentOcrStatus: 'disabled' | 'completed' | 'failed' | 'manual_review' = 'disabled';
+    let paymentOcrReason = '';
 
-    if (c.env.GEMINI_OCR_AUTO_APPROVAL_ENABLED?.trim().toLowerCase() === 'true') {
+    if (isGeminiOcrAutoApprovalEnabled(c.env)) {
       try {
-        const ocrResult = await verifyPaymentScreenshotWithGemini(c.env, {
-          imageBytes: validatedImage.bytes,
-          mimeType: validatedImage.mimeType,
-          expectedAmount: amount,
-        });
+        let ocrImageBytes: Uint8Array | null = null;
+        let ocrMimeType = validatedImage.mimeType;
 
-        let persistedResult = ocrResult;
-
-        if (ocrResult.approved && ocrResult.status === 'completed') {
+        if (imagekitUploadStatus === 'stored' && uploadedIkFilePath) {
           try {
-            const targetUser = await fsGetDoc<UserProfile>(
-              c.env, 'users', caller.uid, paymentFirestoreToken
-            ).catch(() => null);
-
-            if (!targetUser) {
-              throw new Error('User profile unavailable for automatic approval.');
-            }
-
-            const decision = buildMembershipDecisionWrites({
-              subId,
-              subDoc: {
-                ...subFields,
-                status: 'pending_verification',
-                paymentVerified: false,
-              } as unknown as MembershipSubscription,
-              targetUser,
-              planFallback: authoritativePlan,
-              approve: true,
-              actorEmailOrId: 'Gemini OCR Auto Approval',
-              actorUid: 'gemini-ocr-auto',
-              now: new Date(),
+            const retrieved = await downloadPrivateImageKitFile(c.env, uploadedIkFilePath, {
+              maxBytes: MAX_PAYMENT_SCREENSHOT_BYTES,
+              timeoutMs: 15_000,
             });
-
-            const approvalWrites = decision.writes.map((write) => ({ ...write }));
-            const subscriptionWrite = approvalWrites.find(
-              (write) => write.collection === 'membershipSubscriptions' && write.docId === subId
-            );
-            const userWrite = approvalWrites.find(
-              (write) => write.collection === 'users' && write.docId === caller.uid
-            );
-
-            if (decision.alreadyProcessed || !subscriptionWrite || !userWrite) {
-              throw new Error('Automatic approval writes could not be prepared.');
+            ocrImageBytes = retrieved.bytes;
+            if (
+              retrieved.contentType === 'image/jpeg' ||
+              retrieved.contentType === 'image/png' ||
+              retrieved.contentType === 'image/webp'
+            ) {
+              ocrMimeType = retrieved.contentType;
             }
+          } catch (retrieveErr) {
+            const safeRetrieveErr = sanitizeImageKitError(c.env, retrieveErr);
+            console.warn('[payments/submit] Private ImageKit retrieval for OCR failed', {
+              subscriptionId: subId,
+              reason: safeRetrieveErr,
+            });
+            paymentOcrStatus = 'failed';
+            paymentOcrReason = `Private screenshot retrieval failed: ${safeRetrieveErr}. Manual review required.`;
+            await fsCommit(
+              c.env,
+              [
+                {
+                  collection: 'membershipSubscriptions',
+                  docId: subId,
+                  fields: {
+                    paymentOcrStatus: 'failed',
+                    paymentOcrProvider: 'gemini',
+                    paymentOcrError: paymentOcrReason.slice(0, 390),
+                    paymentOcrProcessedAt: new Date().toISOString(),
+                  },
+                  updateMaskPaths: [
+                    'paymentOcrStatus',
+                    'paymentOcrProvider',
+                    'paymentOcrError',
+                    'paymentOcrProcessedAt',
+                  ],
+                  serverTimestampFields: ['updatedAt'],
+                  mustExist: true,
+                },
+              ],
+              paymentFirestoreToken
+            ).catch(() => {});
+          }
+        } else if (imagekitUploadStatus === 'failed') {
+          paymentOcrStatus = 'failed';
+          paymentOcrReason = imagekitUploadError
+            ? `Private ImageKit screenshot upload failed: ${imagekitUploadError}. Manual review required.`
+            : 'Private ImageKit screenshot upload failed. Manual review required.';
+          await fsCommit(
+            c.env,
+            [
+              {
+                collection: 'membershipSubscriptions',
+                docId: subId,
+                fields: {
+                  paymentOcrStatus: 'failed',
+                  paymentOcrProvider: 'gemini',
+                  paymentOcrError: paymentOcrReason.slice(0, 390),
+                  paymentOcrProcessedAt: new Date().toISOString(),
+                },
+                updateMaskPaths: [
+                  'paymentOcrStatus',
+                  'paymentOcrProvider',
+                  'paymentOcrError',
+                  'paymentOcrProcessedAt',
+                ],
+                serverTimestampFields: ['updatedAt'],
+                mustExist: true,
+              },
+            ],
+            paymentFirestoreToken
+          ).catch(() => {});
+        } else {
+          // Matches Preview Express fallback strictly when ImageKit is completely unconfigured.
+          ocrImageBytes = validatedImage.bytes;
+        }
 
-            const ocrFields: Record<string, unknown> = {
-              paymentOcrStatus: 'completed',
-              paymentOcrProvider: ocrResult.provider,
-              paymentOcrModel: ocrResult.model,
-              paymentOcrResult: { ...ocrResult },
-              paymentOcrProcessedAt: ocrResult.processedAt,
-              paymentOcrError: '',
-            };
+        if (ocrImageBytes) {
+          const ocrResult = await verifyPaymentScreenshotWithGemini(c.env, {
+            imageBytes: ocrImageBytes,
+            mimeType: ocrMimeType,
+            expectedAmount: amount,
+            expectedCurrency: currency,
+          });
 
-            Object.assign(subscriptionWrite.fields, ocrFields);
-            subscriptionWrite.updateMaskPaths = [
-              ...(subscriptionWrite.updateMaskPaths || []),
-              ...Object.keys(ocrFields),
-            ];
+          let persistedResult = ocrResult;
 
-            userWrite.fields.pendingSubscriptionId = null;
-            userWrite.updateMaskPaths = [
-              ...(userWrite.updateMaskPaths || []),
-              'pendingSubscriptionId',
-            ];
+          if (ocrResult.approved && ocrResult.status === 'completed') {
+            let reservedTxId = '';
+            try {
+              if (duplicateCheckFailed) {
+                throw new Error(
+                  'Duplicate check could not be completed. Manual review required.'
+                );
+              }
 
-            await fsCommit(c.env, approvalWrites, paymentFirestoreToken);
+              const effectiveTxId = normalizeTransactionId(
+                transactionId || ocrResult.transactionId || ''
+              );
 
-            ocrAutoApproved = true;
-            paymentOcrStatus = 'completed';
+              if (ocrResult.transactionId && !transactionId) {
+                const ocrTxLower = ocrResult.transactionId.trim().toLowerCase();
+                if (
+                  existingSubs.some(
+                    (item) =>
+                      item.id !== subId &&
+                      item.status !== 'rejected' &&
+                      String(item.transactionId || item.paymentReference || '')
+                        .trim()
+                        .toLowerCase() === ocrTxLower
+                  )
+                ) {
+                  throw new Error(
+                    'Duplicate transaction ID detected from receipt OCR. Manual review required.'
+                  );
+                }
 
-            const txId = normalizeTransactionId(transactionId || '');
-            if (txId && txId.length >= 4) {
-              await commitProcessedTxAtomic(c.env, txId, subId).catch(() => {});
+                const globalMatches = await fsQueryDocsByField<MembershipSubscription>(
+                  c.env,
+                  'membershipSubscriptions',
+                  'transactionId',
+                  ocrResult.transactionId.trim(),
+                  paymentFirestoreToken,
+                  5
+                ).catch(() => null);
+                if (globalMatches === null) {
+                  throw new Error(
+                    'Global duplicate transaction check unavailable. Manual review required.'
+                  );
+                }
+                if (
+                  globalMatches.some((item) => item.id !== subId && item.status !== 'rejected')
+                ) {
+                  throw new Error(
+                    'Duplicate transaction ID detected from receipt OCR. Manual review required.'
+                  );
+                }
+              }
+
+              if (effectiveTxId && effectiveTxId.length >= 4) {
+                const reservation = await reserveProcessedTxAtomic(c.env, effectiveTxId, subId);
+                if (!reservation.ok || reservation.duplicate || reservation.alreadyCommitted) {
+                  throw new Error(
+                    'This transaction ID has already been processed or is currently being verified. Manual review required.'
+                  );
+                }
+                reservedTxId = effectiveTxId;
+              }
+
+              const [subDocMeta, userDocMeta] = await Promise.all([
+                fsGetRawDocWithMeta(
+                  c.env,
+                  'membershipSubscriptions',
+                  subId,
+                  paymentFirestoreToken
+                ).catch(() => null),
+                fsGetRawDocWithMeta(c.env, 'users', caller.uid, paymentFirestoreToken).catch(
+                  () => null
+                ),
+              ]);
+
+              if (!subDocMeta || !userDocMeta) {
+                throw new Error('Payment or user profile unavailable for automatic approval.');
+              }
+
+              const latestSubDoc = fromFirestoreDoc<MembershipSubscription>({
+                name: `membershipSubscriptions/${subId}`,
+                fields: subDocMeta.fields,
+              });
+              if (latestSubDoc.status !== 'pending_verification' || latestSubDoc.archived === true) {
+                throw new Error('Payment request is no longer pending verification.');
+              }
+
+              const targetUser = fromFirestoreDoc<UserProfile>({
+                name: `users/${caller.uid}`,
+                fields: userDocMeta.fields,
+              });
+
+              const decision = buildMembershipDecisionWrites({
+                subId,
+                subDoc: latestSubDoc,
+                targetUser,
+                planFallback: authoritativePlan,
+                approve: true,
+                actorEmailOrId: 'Gemini OCR Auto Approval',
+                actorUid: 'gemini-ocr-auto',
+                now: new Date(),
+              });
+
+              const approvalWrites = decision.writes.map((write) => ({ ...write }));
+              const subscriptionWrite = approvalWrites.find(
+                (write) => write.collection === 'membershipSubscriptions' && write.docId === subId
+              );
+              const userWrite = approvalWrites.find(
+                (write) => write.collection === 'users' && write.docId === caller.uid
+              );
+
+              if (decision.alreadyProcessed || !subscriptionWrite || !userWrite) {
+                throw new Error('Automatic approval writes could not be prepared.');
+              }
+
+              if (subDocMeta.updateTime) {
+                subscriptionWrite.currentUpdateTime = subDocMeta.updateTime;
+              }
+
+              const ocrFields: Record<string, unknown> = {
+                paymentOcrStatus: 'completed',
+                paymentOcrProvider: ocrResult.provider,
+                paymentOcrModel: ocrResult.model,
+                paymentOcrResult: { ...ocrResult },
+                paymentOcrProcessedAt: ocrResult.processedAt,
+                paymentOcrError: '',
+              };
+
+              Object.assign(subscriptionWrite.fields, ocrFields);
+              subscriptionWrite.updateMaskPaths = Array.from(
+                new Set([...(subscriptionWrite.updateMaskPaths || []), ...Object.keys(ocrFields)])
+              );
+
+              // Must be empty string (never null) to match Firestore security rules and Preview Express.
+              userWrite.fields.pendingSubscriptionId = '';
+              userWrite.updateMaskPaths = Array.from(
+                new Set([...(userWrite.updateMaskPaths || []), 'pendingSubscriptionId'])
+              );
+
+              await fsCommit(c.env, approvalWrites, paymentFirestoreToken);
+
+              ocrAutoApproved = true;
+              paymentOcrStatus = 'completed';
+              paymentOcrReason = ocrResult.reason;
+
+              if (reservedTxId) {
+                await commitProcessedTxAtomic(c.env, reservedTxId, subId).catch(() => {});
+              }
+            } catch (approvalErr) {
+              if (reservedTxId) {
+                await releaseProcessedTxAtomic(c.env, reservedTxId, subId).catch(() => {});
+              }
+              const safeReason = sanitizeOcrError(approvalErr, [
+                c.env.GEMINI_API_KEY,
+                c.env.IMAGEKIT_PRIVATE_KEY,
+                c.env.IMAGEKIT_PUBLIC_KEY,
+                c.env.IMAGEKIT_URL_ENDPOINT,
+              ]);
+              console.warn('[payments/submit] Gemini auto-approval failed; manual review required', {
+                subscriptionId: subId,
+                reason: safeReason,
+              });
+              const isManualReviewMsg = safeReason.toLowerCase().includes('manual review');
+              persistedResult = {
+                ...ocrResult,
+                status: 'manual_review',
+                approved: false,
+                reason: isManualReviewMsg
+                  ? safeReason
+                  : 'OCR matched, but automatic membership activation could not be completed. Manual review required.',
+              };
             }
-          } catch (approvalErr) {
-            console.warn('[payments/submit] Gemini auto-approval failed; manual review required', approvalErr);
-            persistedResult = {
-              ...ocrResult,
-              status: 'manual_review',
-              approved: false,
-              reason: 'OCR matched, but automatic membership activation could not be completed. Manual review required.',
-            };
+          }
+
+          if (!ocrAutoApproved) {
+            paymentOcrStatus = persistedResult.status;
+            paymentOcrReason = persistedResult.reason;
+
+            await fsCommit(
+              c.env,
+              [
+                {
+                  collection: 'membershipSubscriptions',
+                  docId: subId,
+                  fields: {
+                    paymentOcrStatus: persistedResult.status,
+                    paymentOcrProvider: persistedResult.provider,
+                    paymentOcrModel: persistedResult.model,
+                    paymentOcrResult: { ...persistedResult },
+                    paymentOcrProcessedAt: persistedResult.processedAt,
+                    paymentOcrError:
+                      persistedResult.status === 'failed'
+                        ? persistedResult.reason.slice(0, 400)
+                        : '',
+                  },
+                  updateMaskPaths: [
+                    'paymentOcrStatus',
+                    'paymentOcrProvider',
+                    'paymentOcrModel',
+                    'paymentOcrResult',
+                    'paymentOcrProcessedAt',
+                    'paymentOcrError',
+                  ],
+                  serverTimestampFields: ['updatedAt'],
+                  mustExist: true,
+                },
+              ],
+              paymentFirestoreToken
+            ).catch((persistErr) => {
+              console.warn('[payments/submit] Unable to persist Gemini OCR result', {
+                subscriptionId: subId,
+                reason: sanitizeOcrError(persistErr, [c.env.GEMINI_API_KEY]),
+              });
+            });
           }
         }
-
-        if (!ocrAutoApproved) {
-          paymentOcrStatus = persistedResult.status;
-
-          await fsCommit(c.env, [{
-            collection: 'membershipSubscriptions',
-            docId: subId,
-            fields: {
-              paymentOcrStatus: persistedResult.status,
-              paymentOcrProvider: persistedResult.provider,
-              paymentOcrModel: persistedResult.model,
-              paymentOcrResult: { ...persistedResult },
-              paymentOcrProcessedAt: persistedResult.processedAt,
-              paymentOcrError: persistedResult.status === 'failed' ? persistedResult.reason : '',
-            },
-            updateMaskPaths: [
-              'paymentOcrStatus',
-              'paymentOcrProvider',
-              'paymentOcrModel',
-              'paymentOcrResult',
-              'paymentOcrProcessedAt',
-              'paymentOcrError',
-            ],
-            serverTimestampFields: ['updatedAt'],
-            mustExist: true,
-          }], paymentFirestoreToken).catch((persistErr) => {
-            console.warn('[payments/submit] Unable to persist Gemini OCR result', persistErr);
-          });
-        }
       } catch (ocrErr) {
-        console.warn('[payments/submit] Gemini OCR failed unexpectedly', ocrErr);
+        const safeOcrErr = sanitizeOcrError(ocrErr, [
+          c.env.GEMINI_API_KEY,
+          c.env.IMAGEKIT_PRIVATE_KEY,
+          c.env.IMAGEKIT_PUBLIC_KEY,
+          c.env.IMAGEKIT_URL_ENDPOINT,
+        ]);
+        console.warn('[payments/submit] Gemini OCR failed unexpectedly', {
+          subscriptionId: subId,
+          reason: safeOcrErr,
+        });
         paymentOcrStatus = 'failed';
+        paymentOcrReason = 'Unexpected Gemini OCR error. Manual review required.';
 
-        await fsCommit(c.env, [{
-          collection: 'membershipSubscriptions',
-          docId: subId,
-          fields: {
-            paymentOcrStatus: 'failed',
-            paymentOcrError: ocrErr instanceof Error
-              ? ocrErr.message.slice(0, 390)
-              : 'Unexpected Gemini OCR error.',
-          },
-          updateMaskPaths: ['paymentOcrStatus', 'paymentOcrError'],
-          serverTimestampFields: ['updatedAt'],
-          mustExist: true,
-        }], paymentFirestoreToken).catch(() => {});
+        await fsCommit(
+          c.env,
+          [
+            {
+              collection: 'membershipSubscriptions',
+              docId: subId,
+              fields: {
+                paymentOcrStatus: 'failed',
+                paymentOcrProvider: 'gemini',
+                paymentOcrError: paymentOcrReason.slice(0, 390),
+                paymentOcrProcessedAt: new Date().toISOString(),
+              },
+              updateMaskPaths: [
+                'paymentOcrStatus',
+                'paymentOcrProvider',
+                'paymentOcrError',
+                'paymentOcrProcessedAt',
+              ],
+              serverTimestampFields: ['updatedAt'],
+              mustExist: true,
+            },
+          ],
+          paymentFirestoreToken
+        ).catch(() => {});
       }
     }
 
@@ -1512,7 +1802,7 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
                 fields: {
                   telegramNotificationStatus: 'failed',
                   telegramNotificationError: telegramErrorMsg.slice(0, 390),
-                  screenshotAttached: false,
+                  screenshotAttached: imagekitUploadStatus === 'stored',
                 },
                 updateMaskPaths: [
                   'telegramNotificationStatus',
@@ -1570,6 +1860,9 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
         membershipStatus: keepApprovedForUpgrade || ocrAutoApproved ? 'approved' : 'pending',
         paymentOcrStatus,
         paymentOcrApproved: ocrAutoApproved,
+        ...(paymentOcrReason ? { paymentOcrReason } : {}),
+        imagekitStorageStatus: imagekitUploadStatus,
+        screenshotStorageMode: imagekitUploadStatus === 'stored' ? 'imagekit' : 'telegram-group',
         planId,
         planName,
         cfoNotificationStatus,
@@ -2685,6 +2978,16 @@ app.post('/api/admin/memberships/:subId/decision', requireAuth, async (c) => {
       return c.json({ error: 'Membership request not found.' }, 404);
     }
 
+    if (subDoc.archived === true) {
+      return c.json(
+        {
+          error:
+            'Archived requests cannot be approved or rejected. Restore the request first.',
+        },
+        409
+      );
+    }
+
     const nowDate = new Date();
     const nowIso = nowDate.toISOString();
     const targetUserId = subDoc.userId;
@@ -2755,6 +3058,297 @@ app.post('/api/admin/memberships/:subId/decision', requireAuth, async (c) => {
     });
   } catch (err) {
     return errorResponse(c, err, 'Unable to process decision.');
+  }
+});
+
+async function commitWorkerAdminMembershipWrites(
+  env: WorkerEnv,
+  caller: VerifiedFirebaseCaller,
+  writes: CommitWriteInput[]
+): Promise<'service-account' | 'caller-token'> {
+  const saToken = await mintServiceAccountFirestoreToken(env).catch(() => null);
+  if (saToken) {
+    try {
+      await fsCommit(env, writes, saToken);
+      return 'service-account';
+    } catch (saErr) {
+      if (saErr instanceof HttpError && saErr.status === 409) {
+        throw saErr;
+      }
+      // Fall back to verified admin caller token only if service-account commit fails.
+    }
+  }
+  await fsCommit(env, writes, caller.idToken);
+  return 'caller-token';
+}
+
+// 20b. POST /api/admin/memberships/:subId/revoke
+app.post('/api/admin/memberships/:subId/revoke', requireAuth, async (c) => {
+  try {
+    const caller = c.get('verifiedCaller');
+    const membership = await resolveCallerMembership(c.env, caller);
+    if (!membership.isAdmin) {
+      return c.json(
+        { error: 'Only authorized administrators can revoke memberships.' },
+        403
+      );
+    }
+
+    const subId = c.req.param('subId') || '';
+    if (!isValidFirestoreId(subId)) {
+      return c.json({ error: 'Invalid subscription ID.' }, 400);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    if (body.confirmRevoke !== true) {
+      return c.json(
+        {
+          error:
+            'Explicit confirmation ("confirmRevoke": true) is required to revoke membership.',
+        },
+        400
+      );
+    }
+
+    const reason =
+      typeof body.reason === 'string' ? body.reason.trim().slice(0, 400) : '';
+    const confirmReRevoke = body.confirmReRevoke === true;
+
+    const subDocMeta = await fsGetRawDocWithMeta(
+      c.env,
+      'membershipSubscriptions',
+      subId,
+      caller.idToken
+    );
+    if (!subDocMeta) {
+      return c.json({ error: 'Membership request not found.' }, 404);
+    }
+    const subDoc = fromFirestoreDoc<MembershipSubscription>({
+      name: `membershipSubscriptions/${subId}`,
+      fields: subDocMeta.fields,
+    });
+
+    const targetUserId = subDoc.userId;
+    const userDocMeta =
+      targetUserId && targetUserId !== 'guest' && isValidFirestoreId(targetUserId)
+        ? await fsGetRawDocWithMeta(c.env, 'users', targetUserId, caller.idToken)
+        : null;
+    const targetUser = userDocMeta
+      ? fromFirestoreDoc<UserProfile>({
+          name: `users/${targetUserId}`,
+          fields: userDocMeta.fields,
+        })
+      : null;
+
+    const plan = buildMembershipRevokeWrites({
+      subId,
+      subDoc,
+      targetUser,
+      reason,
+      confirmReRevoke,
+      actorEmailOrId: caller.email || caller.uid,
+      actorUid: caller.uid,
+      now: new Date(),
+    });
+
+    if (!plan.ok) {
+      return c.json(
+        {
+          error: plan.errorMessage || 'Membership cannot be revoked.',
+          ...(plan.alreadyRevoked ? { alreadyRevoked: true } : {}),
+        },
+        (plan.errorStatus || 409) as 400 | 404 | 409
+      );
+    }
+
+    const subWrite = plan.writes.find(
+      (w) => w.collection === 'membershipSubscriptions' && w.docId === subId
+    );
+    if (subWrite && subDocMeta.updateTime) {
+      subWrite.currentUpdateTime = subDocMeta.updateTime;
+    }
+
+    const authMode = await commitWorkerAdminMembershipWrites(c.env, caller, plan.writes);
+
+    return c.json({
+      ok: true,
+      subscriptionId: subId,
+      userId: targetUserId,
+      revocationStatus: 'revoked',
+      revokedAt: plan.revokedAt,
+      revokedBy: caller.email || caller.uid,
+      revokedByUid: caller.uid,
+      revocationReason: reason,
+      previousStatus: plan.previousStatus,
+      alreadyRevoked: Boolean(plan.alreadyRevoked),
+      authMode,
+    });
+  } catch (err) {
+    return errorResponse(c, err, 'Unable to revoke membership.');
+  }
+});
+
+// 20c. POST /api/admin/memberships/:subId/archive
+app.post('/api/admin/memberships/:subId/archive', requireAuth, async (c) => {
+  try {
+    const caller = c.get('verifiedCaller');
+    const membership = await resolveCallerMembership(c.env, caller);
+    if (!membership.isAdmin) {
+      return c.json(
+        { error: 'Only authorized administrators can archive membership requests.' },
+        403
+      );
+    }
+
+    const subId = c.req.param('subId') || '';
+    if (!isValidFirestoreId(subId)) {
+      return c.json({ error: 'Invalid subscription ID.' }, 400);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    if (body.confirmArchive !== true) {
+      return c.json(
+        {
+          error:
+            'Explicit confirmation ("confirmArchive": true) is required to archive a request.',
+        },
+        400
+      );
+    }
+
+    const subDocMeta = await fsGetRawDocWithMeta(
+      c.env,
+      'membershipSubscriptions',
+      subId,
+      caller.idToken
+    );
+    if (!subDocMeta) {
+      return c.json({ error: 'Membership request not found.' }, 404);
+    }
+    const subDoc = fromFirestoreDoc<MembershipSubscription>({
+      name: `membershipSubscriptions/${subId}`,
+      fields: subDocMeta.fields,
+    });
+
+    const plan = buildMembershipArchiveWrites({
+      subId,
+      subDoc,
+      actorEmailOrId: caller.email || caller.uid,
+      actorUid: caller.uid,
+      now: new Date(),
+    });
+
+    if (!plan.ok) {
+      return c.json(
+        { error: plan.errorMessage || 'Membership request cannot be archived.' },
+        (plan.errorStatus || 409) as 400 | 404 | 409
+      );
+    }
+
+    if (plan.alreadyArchived) {
+      return c.json({
+        ok: true,
+        alreadyArchived: true,
+        subscriptionId: subId,
+        archived: true,
+        archivedAt: plan.archivedAt,
+        archivedBy: subDoc.archivedBy || caller.email || caller.uid,
+        archivedByUid: subDoc.archivedByUid || caller.uid,
+      });
+    }
+
+    const subWrite = plan.writes.find(
+      (w) => w.collection === 'membershipSubscriptions' && w.docId === subId
+    );
+    if (subWrite && subDocMeta.updateTime) {
+      subWrite.currentUpdateTime = subDocMeta.updateTime;
+    }
+
+    const authMode = await commitWorkerAdminMembershipWrites(c.env, caller, plan.writes);
+
+    return c.json({
+      ok: true,
+      subscriptionId: subId,
+      archived: true,
+      archivedAt: plan.archivedAt,
+      archivedBy: caller.email || caller.uid,
+      archivedByUid: caller.uid,
+      authMode,
+    });
+  } catch (err) {
+    return errorResponse(c, err, 'Unable to archive membership request.');
+  }
+});
+
+// 20d. POST /api/admin/memberships/:subId/restore
+app.post('/api/admin/memberships/:subId/restore', requireAuth, async (c) => {
+  try {
+    const caller = c.get('verifiedCaller');
+    const membership = await resolveCallerMembership(c.env, caller);
+    if (!membership.isAdmin) {
+      return c.json(
+        { error: 'Only authorized administrators can restore membership requests.' },
+        403
+      );
+    }
+
+    const subId = c.req.param('subId') || '';
+    if (!isValidFirestoreId(subId)) {
+      return c.json({ error: 'Invalid subscription ID.' }, 400);
+    }
+
+    const subDocMeta = await fsGetRawDocWithMeta(
+      c.env,
+      'membershipSubscriptions',
+      subId,
+      caller.idToken
+    );
+    if (!subDocMeta) {
+      return c.json({ error: 'Membership request not found.' }, 404);
+    }
+    const subDoc = fromFirestoreDoc<MembershipSubscription>({
+      name: `membershipSubscriptions/${subId}`,
+      fields: subDocMeta.fields,
+    });
+
+    const plan = buildMembershipRestoreWrites({
+      subId,
+      subDoc,
+      actorEmailOrId: caller.email || caller.uid,
+      actorUid: caller.uid,
+      now: new Date(),
+    });
+
+    if (plan.alreadyRestored) {
+      return c.json({
+        ok: true,
+        alreadyRestored: true,
+        subscriptionId: subId,
+        archived: false,
+        restoredAt: plan.restoredAt,
+      });
+    }
+
+    const subWrite = plan.writes.find(
+      (w) => w.collection === 'membershipSubscriptions' && w.docId === subId
+    );
+    if (subWrite && subDocMeta.updateTime) {
+      subWrite.currentUpdateTime = subDocMeta.updateTime;
+    }
+
+    const authMode = await commitWorkerAdminMembershipWrites(c.env, caller, plan.writes);
+
+    return c.json({
+      ok: true,
+      subscriptionId: subId,
+      archived: false,
+      restoredAt: plan.restoredAt,
+      restoredBy: caller.email || caller.uid,
+      restoredByUid: caller.uid,
+      authMode,
+    });
+  } catch (err) {
+    return errorResponse(c, err, 'Unable to restore membership request.');
   }
 });
 // Diagnostic only: tests service-account Firestore READ access.

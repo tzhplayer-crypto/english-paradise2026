@@ -265,3 +265,75 @@ export async function deleteImageKitFile(env: WorkerEnv, fileId: string): Promis
   }
 }
 
+/**
+ * Retrieves a private ImageKit payment screenshot strictly from `/eclub4u/payment-proofs/`
+ * on the configured ImageKit endpoint using a short-lived signed URL.
+ * Enforces HTTPS, exact origin match, no redirects, timeout, non-empty body, and byte limit.
+ */
+export async function downloadPrivateImageKitFile(
+  env: WorkerEnv,
+  rawFilePath: string,
+  options?: { maxBytes?: number; timeoutMs?: number }
+): Promise<{ bytes: Uint8Array; contentType: string; sizeBytes: number }> {
+  const cfg = getImageKitConfig(env);
+  if (!cfg) {
+    throw new Error('ImageKit is not configured on this server.');
+  }
+
+  const trimmed = String(rawFilePath || '').trim().replace(/^ik:\/\//, '');
+  if (
+    !trimmed ||
+    trimmed.includes('..') ||
+    /^https?:\/\//i.test(trimmed) ||
+    trimmed.includes('\\')
+  ) {
+    throw new Error('Invalid private ImageKit payment screenshot path.');
+  }
+  const normalizedPath = `/${trimmed.replace(/^\/+/, '')}`;
+  if (!normalizedPath.startsWith('/eclub4u/payment-proofs/')) {
+    throw new Error('Private ImageKit path must reside inside /eclub4u/payment-proofs/.');
+  }
+
+  const maxBytes = Math.max(1024, Math.min(10 * 1024 * 1024, options?.maxBytes ?? 5 * 1024 * 1024));
+  const timeoutMs = Math.max(1000, Math.min(30_000, options?.timeoutMs ?? 15_000));
+
+  const signedUrl = await getSignedImageKitUrl(env, normalizedPath, 120);
+  const parsedSigned = new URL(signedUrl);
+  const parsedEndpoint = new URL(cfg.urlEndpoint);
+  if (parsedSigned.protocol !== 'https:' || parsedSigned.origin !== parsedEndpoint.origin) {
+    throw new Error('Signed ImageKit URL did not match the configured endpoint origin.');
+  }
+
+  const response = await fetch(signedUrl, {
+    redirect: 'manual',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (response.status >= 300 && response.status < 400) {
+    throw new Error('ImageKit retrieval returned an unexpected redirect.');
+  }
+  if (!response.ok) {
+    throw new Error(`ImageKit retrieval returned HTTP ${response.status}.`);
+  }
+
+  const declaredLen = Number(response.headers.get('content-length') || '');
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    throw new Error('Retrieved private ImageKit file exceeds allowed size limit.');
+  }
+
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (bytes.byteLength === 0) {
+    throw new Error('Retrieved private ImageKit file was empty.');
+  }
+  if (bytes.byteLength > maxBytes) {
+    throw new Error('Retrieved private ImageKit file exceeds allowed size limit.');
+  }
+
+  const rawCt = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  return {
+    bytes,
+    contentType: rawCt,
+    sizeBytes: bytes.byteLength,
+  };
+}
+
+

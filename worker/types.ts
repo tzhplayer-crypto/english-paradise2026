@@ -56,6 +56,7 @@ export interface WorkerEnv {
   // Gemini OCR (Secret)
   GEMINI_API_KEY?: string;
   GEMINI_OCR_AUTO_APPROVAL_ENABLED?: string;
+  GEMINI_OCR_MODEL?: string;
   // Optional external S3-compatible R2 credentials (used for presigned redirect URLs when set)
   R2_ENABLED?: string;
   R2_ACCOUNT_ID?: string;
