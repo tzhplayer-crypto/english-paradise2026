@@ -37,6 +37,8 @@
     <link rel="icon" type="image/png" sizes="48x48" href="/icons/favicon-dark-48x48.png?v=ep20261224" media="(prefers-color-scheme: dark)" />
     <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-dark-192x192.png?v=ep20261224" media="(prefers-color-scheme: dark)" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=ep20261224" />
+    <link rel="preload" as="image" href="/assets/branding/english-paradise-dark.png?v=ep20261224" />
+    <link rel="preload" as="image" href="/assets/branding/english-paradise-light.png?v=ep20261224" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -55,7 +57,7 @@
           var defaultMode =
             cached && (cached.defaultTheme === 'light' || cached.defaultTheme === 'dark' || cached.defaultTheme === 'system')
               ? cached.defaultTheme
-              : 'light';
+              : 'system';
           var mode =
             allowSwitch && (rawPref === 'light' || rawPref === 'dark' || rawPref === 'system')
               ? rawPref

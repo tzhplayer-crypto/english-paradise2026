@@ -336,7 +336,13 @@ export function AdminPushNotificationsPanel({
             ) : (
               <>
                 <AlertTriangle className="w-4 h-4 text-amber-600" />
-                <span>{loading ? 'Checking...' : 'Secrets Required'}</span>
+                <span>
+                  {loading
+                    ? 'Checking...'
+                    : status && status.missingSecrets.length === 0 && (status.invalidConfig?.length || 0) > 0
+                      ? 'Config Invalid'
+                      : 'Secrets Required'}
+                </span>
               </>
             )}
           </div>
@@ -385,20 +391,38 @@ export function AdminPushNotificationsPanel({
         </div>
       </div>
 
-      {/* Missing Secrets Setup Guidance */}
+      {/* Configuration Issues / Missing Secrets Setup Guidance */}
       {status && !status.configured && (
         <div className="rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-5 space-y-2.5 text-xs text-amber-950 dark:text-amber-100">
           <div className="font-semibold text-sm flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
-              Missing Cloudflare Worker Secrets: {status.missingSecrets.join(', ')}
+              {status.missingSecrets.length > 0
+                ? `Missing Cloudflare Worker Secrets: ${status.missingSecrets.join(', ')}`
+                : 'Invalid Web Push Server Configuration'}
             </span>
           </div>
+          {status.invalidConfig && status.invalidConfig.length > 0 && (
+            <ul className="list-disc list-inside space-y-1 font-medium text-rose-800 dark:text-rose-200">
+              {status.invalidConfig.map((issue) => (
+                <li key={issue}>{issue}</li>
+              ))}
+            </ul>
+          )}
+          {!status.invalidConfig?.length && status.reason && (
+            <div className="font-medium">{status.reason}</div>
+          )}
           <ol className="list-decimal list-inside space-y-1 leading-relaxed">
             {status.setupInstructions.map((step) => (
               <li key={step}>{step}</li>
             ))}
           </ol>
+        </div>
+      )}
+
+      {status?.firestoreError && (
+        <div className="rounded-2xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 p-4 text-xs text-rose-900 dark:text-rose-200">
+          <strong>Firestore access warning:</strong> {status.firestoreError}
         </div>
       )}
 

@@ -753,6 +753,7 @@ export interface PushPublicConfig {
   vapidSubjectConfigured: boolean;
   cronServiceAccountConfigured: boolean;
   missingSecrets: string[];
+  invalidConfig?: string[];
   reason?: string;
 }
 
@@ -763,6 +764,9 @@ export interface AdminPushStatus {
   vapidSubjectConfigured: boolean;
   cronServiceAccountConfigured: boolean;
   missingSecrets: string[];
+  invalidConfig?: string[];
+  reason?: string;
+  firestoreError?: string;
   totalSubscriptions: number;
   activeSubscriptions: number;
   uniqueSubscribers: number;

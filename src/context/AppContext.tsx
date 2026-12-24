@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   createUserWithEmailAndPassword,
@@ -670,6 +670,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [hasExplicitThemeChoice, setHasExplicitThemeChoice] = useState<boolean>(
     () => readStoredThemePreference() !== null
   );
+  const hasExplicitThemeChoiceRef = useRef<boolean>(hasExplicitThemeChoice);
+  useEffect(() => {
+    hasExplicitThemeChoiceRef.current = hasExplicitThemeChoice;
+  }, [hasExplicitThemeChoice]);
+
   const [themePreference, setThemePreferenceState] = useState<ThemeMode>(() => {
     const stored = readStoredThemePreference();
     if (stored) return stored;
@@ -705,13 +710,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const effectiveThemeMode = useMemo<ThemeMode>(() => {
-    if (hasExplicitThemeChoice) {
-      return themePreference;
-    }
     if (!isAdmin && themeConfig.allowUserThemeSwitch === false) {
       return themeConfig.defaultTheme;
     }
-    return themePreference;
+    if (hasExplicitThemeChoice) {
+      return themePreference;
+    }
+    return themeConfig.defaultTheme;
   }, [hasExplicitThemeChoice, isAdmin, themeConfig.allowUserThemeSwitch, themeConfig.defaultTheme, themePreference]);
 
   const resolvedTheme = useMemo<ResolvedTheme>(() => {
@@ -726,11 +731,42 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     setSystemPrefersDark(mq.matches);
     const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    }
+    mq.addListener(onChange);
+    return () => mq.removeListener(onChange);
   }, []);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === THEME_PREF_STORAGE_KEY) {
+        if (isValidThemeMode(e.newValue)) {
+          hasExplicitThemeChoiceRef.current = true;
+          setHasExplicitThemeChoice(true);
+          setThemePreferenceState(e.newValue);
+        } else if (e.newValue === null) {
+          hasExplicitThemeChoiceRef.current = false;
+          setHasExplicitThemeChoice(false);
+          setThemePreferenceState(themeConfig.defaultTheme);
+        }
+      } else if (e.key === SITE_THEME_CACHE_KEY && e.newValue) {
+        try {
+          const parsed = sanitizeThemeConfig(JSON.parse(e.newValue) as Partial<SiteThemeConfig>);
+          setSiteSettings((prev) => ({ ...prev, themeConfig: parsed }));
+        } catch {
+          // Ignore malformed cache payload
+        }
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [themeConfig.defaultTheme]);
+
+  useLayoutEffect(() => {
+    if (typeof document === 'undefined') return;
     const root = document.documentElement;
     if (resolvedTheme === 'dark') {
       root.classList.add('dark');
@@ -768,6 +804,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setThemePreference = useCallback(
     async (mode: ThemeMode) => {
       if (!isValidThemeMode(mode)) return;
+      hasExplicitThemeChoiceRef.current = true;
       setHasExplicitThemeChoice(true);
       setThemePreferenceState(mode);
       try {
@@ -1218,7 +1255,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (userDoc && userDoc.exists()) {
           const loadedProfile = userDoc.data() as UserProfile;
           setUserProfile(loadedProfile);
-          if (isValidThemeMode(loadedProfile.themePreference) && !hasExplicitThemeChoice) {
+          if (isValidThemeMode(loadedProfile.themePreference) && !hasExplicitThemeChoiceRef.current) {
+            hasExplicitThemeChoiceRef.current = true;
             setHasExplicitThemeChoice(true);
             setThemePreferenceState(loadedProfile.themePreference);
             try {

@@ -5,16 +5,18 @@ import {
   ChevronDown,
   LineChart,
   Menu,
+  Monitor,
   Moon,
   Shield,
+  Sun,
   User,
   X,
 } from 'lucide-react';
-import { useApp } from '../context/AppContext';
+import { parseUrlToRoute, useApp } from '../context/AppContext';
 import { BRAND_NAME } from '../constants/branding';
 import { BrandLogo } from './BrandLogo';
 import { DEFAULT_NAV_ITEMS } from '../data/defaultSeed';
-import type { AppRoute, NavItemConfig, SkillModule } from '../types';
+import type { AppRoute, NavItemConfig, SkillModule, ThemeMode } from '../types';
 
 const MODULE_LINKS: { id: SkillModule; label: string; desc: string }[] = [
   { id: 'listening', label: 'Listening', desc: 'Audio workshops & transcripts' },
@@ -72,8 +74,13 @@ export function resolveNavTarget(
     navigate({ name: 'admin', tab: sub || undefined });
     return;
   }
-  if (['listening', 'reading', 'speaking', 'writing', 'grammar'].includes(clean)) {
-    navigate({ name: 'module', module: clean as SkillModule });
+  const [first, second] = clean.split('/').filter(Boolean);
+  if (first && ['listening', 'reading', 'speaking', 'writing', 'grammar'].includes(first)) {
+    navigate(parseUrlToRoute(`/${clean}`));
+    return;
+  }
+  if (second) {
+    navigate(parseUrlToRoute(`/${clean}`));
     return;
   }
   navigate({ name: 'custom-page', slug: clean.replace(/^page\//, '') });
@@ -106,6 +113,7 @@ export function Navbar() {
   const {
     route,
     navigate,
+    themePreference,
     resolvedTheme,
     setThemePreference,
     firebaseUser,
@@ -122,6 +130,7 @@ export function Navbar() {
   const [openDropdownId, setOpenDropdownId] = useState<string | null>(null);
   const [accountOpen, setAccountOpen] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
 
   const headerRef = useRef<HTMLElement | null>(null);
 
@@ -130,12 +139,14 @@ export function Navbar() {
       if (headerRef.current && !headerRef.current.contains(e.target as Node)) {
         setAccountOpen(false);
         setOpenDropdownId(null);
+        setThemeMenuOpen(false);
       }
     };
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setAccountOpen(false);
         setOpenDropdownId(null);
+        setThemeMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', handleOutside);
@@ -170,10 +181,21 @@ export function Navbar() {
     resolveNavTarget(item.target, navigate);
   };
 
-  const isNightMode = resolvedTheme === 'dark';
-  const handleToggleNightMode = () => {
-    void setThemePreference(isNightMode ? 'light' : 'dark');
+  const canSwitchTheme = isAdmin || siteSettings.themeConfig?.allowUserThemeSwitch !== false;
+  const activeThemeChoice: ThemeMode = canSwitchTheme
+    ? themePreference
+    : siteSettings.themeConfig?.defaultTheme || 'system';
+  const themeOptions: { mode: ThemeMode; label: string; icon: typeof Sun }[] = [
+    { mode: 'system', label: 'System', icon: Monitor },
+    { mode: 'light', label: 'Light', icon: Sun },
+    { mode: 'dark', label: 'Dark', icon: Moon },
+  ];
+  const handleSelectTheme = (mode: ThemeMode) => {
+    setThemeMenuOpen(false);
+    void setThemePreference(mode);
   };
+  const ActiveThemeIcon =
+    activeThemeChoice === 'system' ? Monitor : resolvedTheme === 'dark' ? Moon : Sun;
 
   return (
     <header
@@ -339,17 +361,67 @@ export function Navbar() {
         {/* Zone 3: Primary Account Action + Mobile Menu */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {!firebaseUser ? (
-            <button
-              type="button"
-              onClick={() => setAuthModalOpen(true)}
-              style={{
-                backgroundColor: 'var(--theme-button-bg)',
-                color: 'var(--theme-button-text)',
-              }}
-              className="hidden sm:inline-flex items-center justify-center px-4 py-2 text-sm font-semibold rounded-lg hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
-            >
-              Sign In
-            </button>
+            <div className="hidden sm:flex items-center gap-2">
+              {canSwitchTheme && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    aria-label="Theme preference"
+                    aria-expanded={themeMenuOpen}
+                    data-testid="header-theme-menu-button"
+                    onClick={() => {
+                      setOpenDropdownId(null);
+                      setThemeMenuOpen((v) => !v);
+                    }}
+                    className="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-[var(--theme-border)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] transition-colors"
+                    title={`Theme: ${activeThemeChoice}`}
+                  >
+                    <ActiveThemeIcon className="w-4 h-4" />
+                  </button>
+                  {themeMenuOpen && (
+                    <div
+                      role="menu"
+                      aria-label="Select theme mode"
+                      className="absolute right-0 top-full mt-2 w-40 bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-xl shadow-xl p-1.5 z-50 space-y-0.5"
+                    >
+                      {themeOptions.map((opt) => {
+                        const Icon = opt.icon;
+                        const selected = activeThemeChoice === opt.mode;
+                        return (
+                          <button
+                            key={opt.mode}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={selected}
+                            data-testid={`header-theme-option-${opt.mode}`}
+                            onClick={() => handleSelectTheme(opt.mode)}
+                            className={`w-full text-left px-2.5 py-2 rounded-lg text-sm flex items-center gap-2 transition-colors ${
+                              selected
+                                ? 'bg-[var(--theme-hover-bg)] text-[var(--theme-text-primary)] font-semibold'
+                                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-hover-bg)] hover:text-[var(--theme-text-primary)]'
+                            }`}
+                          >
+                            <Icon className="w-4 h-4 shrink-0" />
+                            <span>{opt.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(true)}
+                style={{
+                  backgroundColor: 'var(--theme-button-bg)',
+                  color: 'var(--theme-button-text)',
+                }}
+                className="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold rounded-lg hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
+              >
+                Sign In
+              </button>
+            </div>
           ) : (
             <div className="relative hidden sm:block">
               <button
@@ -437,33 +509,39 @@ export function Navbar() {
                     </button>
                   )}
 
-                  {/* Night Mode toggle switch positioned directly above Sign Out */}
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={isNightMode}
-                    aria-label="Toggle Night Mode"
-                    data-testid="dropdown-night-mode-switch"
-                    onClick={handleToggleNightMode}
-                    className="w-full text-left px-3 py-2 rounded-lg text-sm text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] flex items-center justify-between gap-2 mt-1 border-t border-[var(--theme-border)]"
-                  >
-                    <span className="inline-flex items-center gap-2.5">
-                      <Moon className="w-4 h-4 text-[var(--theme-text-secondary)] shrink-0" />
-                      <span>Night Mode</span>
-                    </span>
-                    <span
-                      aria-hidden="true"
-                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 ${
-                        isNightMode ? 'bg-amber-500' : 'bg-slate-300 dark:bg-slate-600'
-                      }`}
+                  {canSwitchTheme && (
+                    <div
+                      className="mt-1 pt-2 px-2 pb-1 border-t border-[var(--theme-border)]"
+                      data-testid="dropdown-theme-selector"
                     >
-                      <span
-                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform duration-150 ${
-                          isNightMode ? 'translate-x-4' : 'translate-x-1'
-                        }`}
-                      />
-                    </span>
-                  </button>
+                      <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--theme-text-secondary)] px-1 mb-1.5">
+                        Appearance
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[var(--theme-hover-bg)] border border-[var(--theme-border)]">
+                        {themeOptions.map((opt) => {
+                          const Icon = opt.icon;
+                          const selected = activeThemeChoice === opt.mode;
+                          return (
+                            <button
+                              key={opt.mode}
+                              type="button"
+                              aria-pressed={selected}
+                              data-testid={`dropdown-theme-option-${opt.mode}`}
+                              onClick={() => handleSelectTheme(opt.mode)}
+                              className={`flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                                selected
+                                  ? 'bg-[var(--theme-card-bg)] text-[var(--theme-text-primary)] shadow-sm'
+                                  : 'text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'
+                              }`}
+                            >
+                              <Icon className="w-3.5 h-3.5 shrink-0" />
+                              <span>{opt.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   <button
                     type="button"
@@ -577,31 +655,35 @@ export function Navbar() {
           <div className="pt-3 border-t border-[var(--theme-border)] flex flex-wrap gap-2">
             {!firebaseUser ? (
               <div className="w-full space-y-2">
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={isNightMode}
-                  aria-label="Toggle Night Mode"
-                  onClick={handleToggleNightMode}
-                  className="w-full min-h-[44px] px-3 py-2.5 rounded-lg text-sm text-[var(--theme-text-primary)] bg-[var(--theme-hover-bg)] border border-[var(--theme-border)] flex items-center justify-between gap-2"
-                >
-                  <span className="inline-flex items-center gap-2.5 font-medium">
-                    <Moon className="w-4 h-4 text-[var(--theme-text-secondary)] shrink-0" />
-                    <span>Night Mode</span>
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 ${
-                      isNightMode ? 'bg-amber-500' : 'bg-slate-300 dark:bg-slate-600'
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform duration-150 ${
-                        isNightMode ? 'translate-x-4' : 'translate-x-1'
-                      }`}
-                    />
-                  </span>
-                </button>
+                {canSwitchTheme && (
+                  <div className="space-y-1.5" data-testid="mobile-guest-theme-selector">
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--theme-text-secondary)] px-1">
+                      Appearance
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[var(--theme-hover-bg)] border border-[var(--theme-border)]">
+                      {themeOptions.map((opt) => {
+                        const Icon = opt.icon;
+                        const selected = activeThemeChoice === opt.mode;
+                        return (
+                          <button
+                            key={opt.mode}
+                            type="button"
+                            aria-pressed={selected}
+                            onClick={() => handleSelectTheme(opt.mode)}
+                            className={`min-h-[38px] flex items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors ${
+                              selected
+                                ? 'bg-[var(--theme-card-bg)] text-[var(--theme-text-primary)] shadow-sm'
+                                : 'text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'
+                            }`}
+                          >
+                            <Icon className="w-3.5 h-3.5 shrink-0" />
+                            <span>{opt.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -687,32 +769,35 @@ export function Navbar() {
                   </button>
                 )}
 
-                {/* Night Mode toggle switch positioned directly above Sign Out */}
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={isNightMode}
-                  aria-label="Toggle Night Mode"
-                  onClick={handleToggleNightMode}
-                  className="w-full min-h-[44px] px-3 py-2.5 rounded-lg text-sm text-[var(--theme-text-primary)] bg-[var(--theme-hover-bg)] border border-[var(--theme-border)] flex items-center justify-between gap-2"
-                >
-                  <span className="inline-flex items-center gap-2.5 font-medium">
-                    <Moon className="w-4 h-4 text-[var(--theme-text-secondary)] shrink-0" />
-                    <span>Night Mode</span>
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 ${
-                      isNightMode ? 'bg-amber-500' : 'bg-slate-300 dark:bg-slate-600'
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform duration-150 ${
-                        isNightMode ? 'translate-x-4' : 'translate-x-1'
-                      }`}
-                    />
-                  </span>
-                </button>
+                {canSwitchTheme && (
+                  <div className="space-y-1.5 pt-1" data-testid="mobile-theme-selector">
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--theme-text-secondary)] px-1">
+                      Appearance
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[var(--theme-hover-bg)] border border-[var(--theme-border)]">
+                      {themeOptions.map((opt) => {
+                        const Icon = opt.icon;
+                        const selected = activeThemeChoice === opt.mode;
+                        return (
+                          <button
+                            key={opt.mode}
+                            type="button"
+                            aria-pressed={selected}
+                            onClick={() => handleSelectTheme(opt.mode)}
+                            className={`min-h-[38px] flex items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors ${
+                              selected
+                                ? 'bg-[var(--theme-card-bg)] text-[var(--theme-text-primary)] shadow-sm'
+                                : 'text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)]'
+                            }`}
+                          >
+                            <Icon className="w-3.5 h-3.5 shrink-0" />
+                            <span>{opt.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 <button
                   type="button"

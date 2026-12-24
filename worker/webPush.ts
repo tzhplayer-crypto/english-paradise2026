@@ -8,6 +8,8 @@ export interface VapidConfigStatus {
   vapidSubjectConfigured: boolean;
   cronServiceAccountConfigured: boolean;
   missingSecrets: string[];
+  invalidConfig: string[];
+  reason?: string;
   setupInstructions: string[];
 }
 
@@ -58,6 +60,23 @@ export const VAPID_SETUP_INSTRUCTIONS = [
   'Deploy updated firestore.rules when ready to activate push collection security rules.',
 ];
 
+export function isValidVapidSubject(sub: string): boolean {
+  const trimmed = (sub || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.toLowerCase().startsWith('mailto:')) {
+    return /^mailto:[^@\s]+@[^@\s]+\.[^@\s]+$/i.test(trimmed);
+  }
+  if (trimmed.toLowerCase().startsWith('https://')) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === 'https:' && Boolean(parsed.hostname);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function getVapidConfigStatus(env: WorkerEnv): VapidConfigStatus {
   const pub = (env.VAPID_PUBLIC_KEY || '').trim();
   const priv = (env.VAPID_PRIVATE_KEY || '').trim();
@@ -69,16 +88,63 @@ export function getVapidConfigStatus(env: WorkerEnv): VapidConfigStatus {
   if (!priv) missingSecrets.push('VAPID_PRIVATE_KEY');
   if (!sub) missingSecrets.push('VAPID_SUBJECT');
 
-  const validSub =
-    sub.length > 0 && (sub.startsWith('mailto:') || sub.startsWith('https://'));
+  const invalidConfig: string[] = [];
+  const validSub = isValidVapidSubject(sub);
+  if (sub && !validSub) {
+    invalidConfig.push(
+      'VAPID_SUBJECT must be a valid mailto: email (e.g. mailto:admin@example.com) or https:// URL.'
+    );
+  }
+
+  let validPubFormat = false;
+  if (pub) {
+    try {
+      const pubBytes = base64UrlDecode(pub);
+      validPubFormat = pubBytes.byteLength === 65 && pubBytes[0] === 0x04;
+      if (!validPubFormat) {
+        invalidConfig.push('VAPID_PUBLIC_KEY must be a base64url-encoded 65-byte uncompressed P-256 key.');
+      }
+    } catch {
+      invalidConfig.push('VAPID_PUBLIC_KEY is not valid base64url.');
+    }
+  }
+
+  let validPrivFormat = false;
+  if (priv) {
+    try {
+      if (priv.startsWith('{')) {
+        const parsed = JSON.parse(priv) as JsonWebKey;
+        validPrivFormat = parsed.kty === 'EC' && parsed.crv === 'P-256' && Boolean(parsed.d);
+      } else {
+        const privBytes = base64UrlDecode(priv);
+        validPrivFormat = privBytes.byteLength === 32;
+      }
+      if (!validPrivFormat) {
+        invalidConfig.push('VAPID_PRIVATE_KEY must be a base64url-encoded 32-byte P-256 scalar or EC JWK.');
+      }
+    } catch {
+      invalidConfig.push('VAPID_PRIVATE_KEY is malformed.');
+    }
+  }
+
+  const configured = Boolean(validPubFormat && validPrivFormat && validSub);
+  const reasonParts: string[] = [];
+  if (missingSecrets.length > 0) {
+    reasonParts.push(`Missing secret(s): ${missingSecrets.join(', ')}.`);
+  }
+  if (invalidConfig.length > 0) {
+    reasonParts.push(invalidConfig.join(' '));
+  }
 
   return {
-    configured: Boolean(pub && priv && validSub),
-    vapidPublicKeyConfigured: Boolean(pub),
-    vapidPrivateKeyConfigured: Boolean(priv),
+    configured,
+    vapidPublicKeyConfigured: validPubFormat,
+    vapidPrivateKeyConfigured: validPrivFormat,
     vapidSubjectConfigured: validSub,
     cronServiceAccountConfigured: cronSa,
     missingSecrets,
+    invalidConfig,
+    reason: configured ? undefined : `Web Push configuration issue: ${reasonParts.join(' ')}`,
     setupInstructions: VAPID_SETUP_INSTRUCTIONS,
   };
 }
@@ -272,6 +338,54 @@ async function importVapidPrivateKey(
 }
 
 /**
+ * Verifies that VAPID_PRIVATE_KEY cryptographically matches VAPID_PUBLIC_KEY by signing
+ * and verifying a fixed probe message with Web Crypto ECDSA P-256.
+ */
+export async function verifyVapidKeyPairMatches(
+  vapidPublicKey: string,
+  vapidPrivateKey: string
+): Promise<{ matches: boolean; error?: string }> {
+  try {
+    const pubBytes = base64UrlDecode(vapidPublicKey.trim());
+    if (pubBytes.byteLength !== 65 || pubBytes[0] !== 0x04) {
+      return { matches: false, error: 'VAPID_PUBLIC_KEY is not a 65-byte uncompressed P-256 key.' };
+    }
+    const { key: privKey } = await importVapidPrivateKey(vapidPublicKey, vapidPrivateKey);
+    const pubKey = await crypto.subtle.importKey(
+      'raw',
+      toArrayBuffer(pubBytes),
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify']
+    );
+    const probe = new TextEncoder().encode('english-paradise-vapid-keypair-check');
+    const sig = await crypto.subtle.sign(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      privKey,
+      toArrayBuffer(probe)
+    );
+    const ok = await crypto.subtle.verify(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      pubKey,
+      sig,
+      toArrayBuffer(probe)
+    );
+    return ok
+      ? { matches: true }
+      : { matches: false, error: 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY do not belong to the same keypair.' };
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : 'Unable to validate VAPID keypair.';
+    const friendly = /invalid keydata|key does not match|incompatible/i.test(rawMsg)
+      ? 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY do not belong to the same keypair.'
+      : rawMsg;
+    return {
+      matches: false,
+      error: sanitizeErrorText(friendly),
+    };
+  }
+}
+
+/**
  * Generates an RFC 8292 VAPID Authorization header (`vapid t=<jwt>, k=<pub>`).
  */
 export async function buildVapidAuthHeader(params: {
@@ -458,8 +572,8 @@ export async function sendWebPushNotification(
       category: payload.category,
       campaignId: payload.campaignId || '',
       tag: payload.tag || payload.campaignId || `ep-${Date.now()}`,
-      icon: payload.icon || '/icons/icon-192x192.png',
-      badge: payload.badge || '/icons/icon-192x192.png',
+      icon: payload.icon || '/icons/icon-192x192.png?v=ep20261224',
+      badge: payload.badge || '/icons/icon-192x192.png?v=ep20261224',
       timestamp: payload.timestamp || Date.now(),
     });
     bodyBytes = await encryptWebPushPayload(

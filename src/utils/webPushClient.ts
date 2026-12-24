@@ -206,43 +206,65 @@ export async function fetchPushPublicConfig(): Promise<PushPublicConfig> {
   return parseJsonOrThrow<PushPublicConfig>(res, 'Unable to load notification configuration.');
 }
 
+export async function computeEndpointHashId(endpoint: string): Promise<string> {
+  const bytes = new TextEncoder().encode((endpoint || '').trim());
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const hex = Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `ps_${hex.slice(0, 24)}`;
+}
+
+export async function ensureServiceWorkerReady(timeoutMs = 12_000): Promise<ServiceWorkerRegistration> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+    throw new Error('Service workers are not supported in this browser.');
+  }
+  let reg = await navigator.serviceWorker.getRegistration('/');
+  if (!reg) {
+    reg = await navigator.serviceWorker.register('/service-worker.js', {
+      scope: '/',
+      updateViaCache: 'none',
+    });
+  }
+  const readyWithTimeout = await Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise<ServiceWorkerRegistration>((_, reject) =>
+      window.setTimeout(
+        () => reject(new Error('Service worker activation timed out. Please refresh and try again.')),
+        timeoutMs
+      )
+    ),
+  ]);
+  return readyWithTimeout || reg;
+}
+
+function applicationServerKeyMatches(sub: PushSubscription, vapidPublicKey: string): boolean {
+  try {
+    const existing = sub.options?.applicationServerKey;
+    if (!existing) return true; // Browser does not expose key bytes; keep subscription unless server rejects
+    const existingBytes = new Uint8Array(existing);
+    const expectedBytes = urlBase64ToUint8Array(vapidPublicKey);
+    if (existingBytes.byteLength !== expectedBytes.byteLength) return false;
+    for (let i = 0; i < existingBytes.byteLength; i += 1) {
+      if (existingBytes[i] !== expectedBytes[i]) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function getActiveBrowserSubscription(): Promise<PushSubscription | null> {
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return null;
-  const reg = await navigator.serviceWorker.getRegistration();
+  const reg = await navigator.serviceWorker.getRegistration('/');
   if (!reg || !reg.pushManager) return null;
   return reg.pushManager.getSubscription();
 }
 
-export async function subscribeCurrentDevice(
-  vapidPublicKey: string
+async function postSubscriptionToBackend(
+  sub: PushSubscription,
+  env: PushEnvironmentInfo
 ): Promise<{ subscriptionId: string; endpoint: string }> {
-  const env = detectPushEnvironment();
-  if (!env.supportsPushApi) {
-    throw new Error(
-      env.requiresHomeScreenInstall
-        ? 'Add English Paradise to your Home Screen first to enable notifications on iPhone or iPad.'
-        : 'Push notifications are not supported in this browser.'
-    );
-  }
-
-  const permission = await Notification.requestPermission();
-  if (permission !== 'granted') {
-    throw new Error(
-      permission === 'denied'
-        ? 'Notifications were blocked in your browser settings.'
-        : 'Notification permission was dismissed.'
-    );
-  }
-
-  const reg = await navigator.serviceWorker.ready;
-  let sub = await reg.pushManager.getSubscription();
-  if (!sub) {
-    sub = await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
-    });
-  }
-
   const serialized = sub.toJSON();
   const headers = await getAuthHeaders();
   const res = await fetch(resolveApiUrl('/api/push/subscribe'), {
@@ -266,6 +288,76 @@ export async function subscribeCurrentDevice(
   return { subscriptionId: data.subscriptionId, endpoint: sub.endpoint };
 }
 
+async function ensureMatchingPushSubscription(
+  reg: ServiceWorkerRegistration,
+  vapidPublicKey: string
+): Promise<PushSubscription> {
+  let sub = await reg.pushManager.getSubscription();
+  if (sub && !applicationServerKeyMatches(sub, vapidPublicKey)) {
+    const staleEndpoint = sub.endpoint;
+    await sub.unsubscribe().catch(() => {});
+    if (staleEndpoint && auth.currentUser) {
+      const headers = await getAuthHeaders().catch(() => null);
+      if (headers) {
+        await fetch(resolveApiUrl('/api/push/unsubscribe'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ endpoint: staleEndpoint }),
+        }).catch(() => {});
+      }
+    }
+    sub = null;
+  }
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
+    });
+  }
+  return sub;
+}
+
+export async function subscribeCurrentDevice(
+  vapidPublicKey: string
+): Promise<{ subscriptionId: string; endpoint: string }> {
+  const env = detectPushEnvironment();
+  if (!env.supportsPushApi) {
+    throw new Error(
+      env.requiresHomeScreenInstall
+        ? 'Add English Paradise to your Home Screen first to enable notifications on iPhone or iPad.'
+        : 'Push notifications are not supported in this browser.'
+    );
+  }
+
+  const permission = await Notification.requestPermission();
+  if (permission !== 'granted') {
+    throw new Error(
+      permission === 'denied'
+        ? 'Notifications were blocked in your browser settings.'
+        : 'Notification permission was dismissed.'
+    );
+  }
+
+  const reg = await ensureServiceWorkerReady();
+  const sub = await ensureMatchingPushSubscription(reg, vapidPublicKey);
+  return postSubscriptionToBackend(sub, env);
+}
+
+/**
+ * Silently ensures an already-granted browser subscription matches the current VAPID key
+ * and is saved on the backend. NEVER calls Notification.requestPermission().
+ */
+export async function syncSubscriptionWithBackend(
+  vapidPublicKey: string
+): Promise<{ subscriptionId: string; endpoint: string } | null> {
+  if (!auth.currentUser || !vapidPublicKey) return null;
+  const env = detectPushEnvironment();
+  if (!env.supportsPushApi || env.permission !== 'granted') return null;
+  const reg = await ensureServiceWorkerReady();
+  const sub = await ensureMatchingPushSubscription(reg, vapidPublicKey);
+  return postSubscriptionToBackend(sub, env);
+}
+
 export async function unsubscribeCurrentDevice(): Promise<void> {
   const sub = await getActiveBrowserSubscription();
   const endpoint = sub?.endpoint || '';
@@ -282,6 +374,16 @@ export async function unsubscribeCurrentDevice(): Promise<void> {
   }
 }
 
+export async function removeUserPushDevice(subscriptionId: string): Promise<void> {
+  const headers = await getAuthHeaders();
+  const res = await fetch(resolveApiUrl('/api/push/unsubscribe'), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ subscriptionId }),
+  });
+  await parseJsonOrThrow(res, 'Unable to remove this device.');
+}
+
 export interface PushDeviceSummary {
   id: string;
   platform: PushPlatform;
@@ -296,6 +398,7 @@ export async function fetchUserPushPreferences(): Promise<{
   preferences: PushPreferences;
   deviceCount: number;
   devices: PushDeviceSummary[];
+  firestoreError?: string;
 }> {
   const headers = await getAuthHeaders();
   const res = await fetch(resolveApiUrl('/api/push/preferences'), { headers });

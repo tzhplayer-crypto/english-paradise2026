@@ -12,9 +12,11 @@ import {
   verifyBearerHeader,
 } from './firebaseAuth.ts';
 import {
+  fromFirestoreDoc,
   fsCommit,
   fsDeleteDoc,
   fsGetDoc,
+  fsListAllRawDocs,
   fsListDocs,
   fsQueryDocsByField,
 } from './firestoreClient.ts';
@@ -32,6 +34,7 @@ import {
   sendWebPushNotification,
   sha256Hex,
   validatePushEndpoint,
+  verifyVapidKeyPairMatches,
 } from './webPush.ts';
 import type {
   PushCampaign,
@@ -91,6 +94,23 @@ const PUSH_SENT_DEDUPE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const MAX_TITLE_LEN = 80;
 const MAX_MESSAGE_LEN = 240;
 const MAX_DEST_URL_LEN = 200;
+const PUSH_ICON_URL = '/icons/icon-192x192.png?v=ep20261224';
+
+async function fsListAllDocs<T>(
+  env: WorkerEnv,
+  collectionName: string,
+  bearerToken: string,
+  pageSize = 200,
+  maxPages = 50
+): Promise<T[]> {
+  const raw = await fsListAllRawDocs(env, collectionName, bearerToken, pageSize, maxPages);
+  return raw.map((item) =>
+    fromFirestoreDoc<T>({
+      name: `projects/_/databases/_/documents/${collectionName}/${item.id}`,
+      fields: item.fields,
+    })
+  );
+}
 
 interface StoredPushSubscription {
   id: string;
@@ -392,7 +412,9 @@ async function dispatchCampaignCore(
 
     const vapid = getVapidConfigStatus(env);
     if (!vapid.configured) {
-      const errMsg = `Missing Web Push secrets: ${vapid.missingSecrets.join(', ')}.`;
+      const errMsg =
+        vapid.reason ||
+        `Missing Web Push secrets: ${vapid.missingSecrets.join(', ')}.`;
       const nowIso = new Date().toISOString();
       await fsCommit(
         env,
@@ -442,10 +464,10 @@ async function dispatchCampaignCore(
     );
 
     const [allSubs, allPrefs, allUsers] = await Promise.all([
-      fsListDocs<StoredPushSubscription>(env, 'pushSubscriptions', bearerToken, 500),
-      fsListDocs<PushPreferences>(env, 'pushPreferences', bearerToken, 500).catch(() => []),
+      fsListAllDocs<StoredPushSubscription>(env, 'pushSubscriptions', bearerToken),
+      fsListAllDocs<PushPreferences>(env, 'pushPreferences', bearerToken).catch(() => []),
       existing.targetAudience === 'membership_group'
-        ? fsListDocs<UserProfile>(env, 'users', bearerToken, 500).catch(() => [])
+        ? fsListAllDocs<UserProfile>(env, 'users', bearerToken).catch(() => [])
         : Promise.resolve([] as UserProfile[]),
     ]);
 
@@ -522,8 +544,8 @@ async function dispatchCampaignCore(
           category: existing.category,
           campaignId,
           tag: campaignId,
-          icon: '/icons/icon-192x192.png',
-          badge: '/icons/icon-192x192.png',
+          icon: PUSH_ICON_URL,
+          badge: PUSH_ICON_URL,
         }
       );
 
@@ -640,6 +662,12 @@ async function dispatchCampaignCore(
       finalStatus = 'partially_sent';
     } else if (stats.failedCount > 0 && stats.sentCount === 0) {
       finalStatus = 'failed';
+    } else if (!lastError && stats.sentCount === 0 && stats.expiredCleanedCount === 0) {
+      if (stats.targetedCount === 0) {
+        lastError = 'No active subscribed devices matched this audience.';
+      } else if (stats.skippedPreferenceCount === stats.targetedCount) {
+        lastError = 'All targeted subscribers have this notification category disabled.';
+      }
     }
 
     const sentAtIso = new Date().toISOString();
@@ -706,9 +734,10 @@ export async function handleScheduledPush(env: WorkerEnv): Promise<void> {
     if (!token) return;
 
     // Periodically reconcile scheduled campaigns from Firestore every ~5 minutes
+    // even if a previous due campaign is still queued, so stuck items never starve new schedules.
     const lastReconcile =
       (await stateKvGet<number>(env, 'push:last_cron_reconcile').catch(() => 0)) || 0;
-    if (dueIds.size === 0 && nowMs - lastReconcile > 5 * 60 * 1000) {
+    if (nowMs - lastReconcile > 5 * 60 * 1000) {
       await stateKvSet(env, 'push:last_cron_reconcile', nowMs, 10 * 60 * 1000).catch(() => {});
       const scheduledDocs = await fsQueryDocsByField<PushCampaign>(
         env,
@@ -803,9 +832,8 @@ export function registerPushRoutes(app: PushHonoApp): void {
       vapidSubjectConfigured: status.vapidSubjectConfigured,
       cronServiceAccountConfigured: status.cronServiceAccountConfigured,
       missingSecrets: status.missingSecrets,
-      reason: status.configured
-        ? undefined
-        : `Web Push is awaiting server configuration: ${status.missingSecrets.join(', ')}`,
+      invalidConfig: status.invalidConfig,
+      reason: status.reason,
     });
   });
 
@@ -883,13 +911,22 @@ export function registerPushRoutes(app: PushHonoApp): void {
         failureCount: 0,
       };
 
+      const usingServiceAccount = hasServiceAccountSecret(c.env);
+      if (existingSub && existingSub.userId !== caller.uid && !usingServiceAccount) {
+        throw new HttpError(
+          409,
+          'This browser subscription belongs to another account. Please sign out of that account or reset notifications in browser settings.'
+        );
+      }
+
       const writes = [
-        existingSub && existingSub.userId === caller.uid
+        existingSub
           ? {
               collection: 'pushSubscriptions',
               docId: subscriptionId,
               fields: subFields,
               updateMaskPaths: [
+                'userId',
                 'endpoint',
                 'endpointHash',
                 'keys',
@@ -951,7 +988,26 @@ export function registerPushRoutes(app: PushHonoApp): void {
       const caller = await requireUser(c);
       const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
       const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '';
+      const subscriptionIdInput =
+        typeof body.subscriptionId === 'string' ? body.subscriptionId.trim() : '';
       const writeToken = await resolveUserFirestoreToken(c.env, caller);
+
+      if (subscriptionIdInput) {
+        if (!isValidFirestoreId(subscriptionIdInput) || !subscriptionIdInput.startsWith('ps_')) {
+          throw new HttpError(400, 'Invalid subscription identifier.');
+        }
+        const existingSub = await fsGetDoc<StoredPushSubscription>(
+          c.env,
+          'pushSubscriptions',
+          subscriptionIdInput,
+          writeToken
+        ).catch(() => null);
+        if (existingSub && existingSub.userId === caller.uid) {
+          await fsDeleteDoc(c.env, 'pushSubscriptions', subscriptionIdInput, writeToken);
+          return c.json({ ok: true, removed: true, subscriptionId: subscriptionIdInput });
+        }
+        return c.json({ ok: true, removed: false, subscriptionId: subscriptionIdInput });
+      }
 
       if (endpoint) {
         const endpointHash = await sha256Hex(endpoint);
@@ -965,7 +1021,7 @@ export function registerPushRoutes(app: PushHonoApp): void {
         if (existingSub && existingSub.userId === caller.uid) {
           await fsDeleteDoc(c.env, 'pushSubscriptions', subscriptionId, writeToken);
         }
-        return c.json({ ok: true, removed: Boolean(existingSub) });
+        return c.json({ ok: true, removed: Boolean(existingSub && existingSub.userId === caller.uid) });
       }
 
       if (body.allDevices === true) {
@@ -983,7 +1039,10 @@ export function registerPushRoutes(app: PushHonoApp): void {
         return c.json({ ok: true, removedCount: subs.length });
       }
 
-      throw new HttpError(400, 'Provide a subscription endpoint or set allDevices=true.');
+      throw new HttpError(
+        400,
+        'Provide a subscription endpoint, subscriptionId, or set allDevices=true.'
+      );
     } catch (err) {
       return jsonErr(c, err, 'Unable to remove push subscription.');
     }
@@ -995,10 +1054,12 @@ export function registerPushRoutes(app: PushHonoApp): void {
       const caller = await requireUser(c);
       const readToken = await resolveUserFirestoreToken(c.env, caller);
 
+      let firestoreError = '';
       const [pref, subs] = await Promise.all([
-        fsGetDoc<PushPreferences>(c.env, 'pushPreferences', caller.uid, readToken).catch(
-          () => null
-        ),
+        fsGetDoc<PushPreferences>(c.env, 'pushPreferences', caller.uid, readToken).catch((err) => {
+          firestoreError = err instanceof Error ? err.message : 'Unable to read push preferences.';
+          return null;
+        }),
         fsQueryDocsByField<StoredPushSubscription>(
           c.env,
           'pushSubscriptions',
@@ -1006,7 +1067,12 @@ export function registerPushRoutes(app: PushHonoApp): void {
           caller.uid,
           readToken,
           50
-        ).catch(() => [] as StoredPushSubscription[]),
+        ).catch((err) => {
+          firestoreError =
+            firestoreError ||
+            (err instanceof Error ? err.message : 'Unable to read push subscriptions.');
+          return [] as StoredPushSubscription[];
+        }),
       ]);
 
       return c.json({
@@ -1025,6 +1091,7 @@ export function registerPushRoutes(app: PushHonoApp): void {
           enabled: Boolean(s.enabled),
           updatedAt: s.updatedAt || s.createdAt || '',
         })),
+        ...(firestoreError ? { firestoreError } : {}),
       });
     } catch (err) {
       return jsonErr(c, err, 'Unable to load notification preferences.');
@@ -1076,20 +1143,42 @@ export function registerPushRoutes(app: PushHonoApp): void {
     try {
       const { token } = await requireAdmin(c);
       const status = getVapidConfigStatus(c.env);
-      const subs = await fsListDocs<StoredPushSubscription>(
+      let firestoreError = '';
+      const subs = await fsListAllDocs<StoredPushSubscription>(
         c.env,
         'pushSubscriptions',
-        token,
-        500
-      ).catch(() => [] as StoredPushSubscription[]);
+        token
+      ).catch((err) => {
+        firestoreError = err instanceof Error ? err.message : 'Unable to read pushSubscriptions.';
+        return [] as StoredPushSubscription[];
+      });
       const activeSubs = subs.filter((s) => s && s.enabled);
       const uniqueSubscribers = new Set(activeSubs.map((s) => s.userId)).size;
 
+      let keyPairCheck: { matches: boolean; error?: string } | null = null;
+      if (status.configured) {
+        keyPairCheck = await verifyVapidKeyPairMatches(
+          getVapidPublicKey(c.env),
+          (c.env.VAPID_PRIVATE_KEY || '').trim()
+        );
+      }
+
+      const invalidConfig = [...status.invalidConfig];
+      if (keyPairCheck && !keyPairCheck.matches && keyPairCheck.error) {
+        invalidConfig.push(keyPairCheck.error);
+      }
+
       return c.json({
         ...status,
+        configured: status.configured && (keyPairCheck ? keyPairCheck.matches : true),
+        invalidConfig,
+        reason:
+          status.reason ||
+          (keyPairCheck && !keyPairCheck.matches ? keyPairCheck.error : undefined),
         totalSubscriptions: subs.length,
         activeSubscriptions: activeSubs.length,
         uniqueSubscribers,
+        ...(firestoreError ? { firestoreError } : {}),
       });
     } catch (err) {
       return jsonErr(c, err, 'Unable to load Web Push status.');
@@ -1388,7 +1477,28 @@ export function registerPushRoutes(app: PushHonoApp): void {
           {
             ok: false,
             vapidMissing: true,
-            error: `Missing Web Push secrets: ${vapid.missingSecrets.join(', ')}.`,
+            missingSecrets: vapid.missingSecrets,
+            invalidConfig: vapid.invalidConfig,
+            error:
+              vapid.reason ||
+              `Missing Web Push secrets: ${vapid.missingSecrets.join(', ')}.`,
+            setupInstructions: vapid.setupInstructions,
+          },
+          503
+        );
+      }
+
+      const keyPairCheck = await verifyVapidKeyPairMatches(
+        getVapidPublicKey(c.env),
+        (c.env.VAPID_PRIVATE_KEY || '').trim()
+      );
+      if (!keyPairCheck.matches) {
+        return c.json(
+          {
+            ok: false,
+            vapidMissing: false,
+            invalidConfig: [keyPairCheck.error || 'VAPID keypair mismatch.'],
+            error: keyPairCheck.error || 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY do not match.',
             setupInstructions: vapid.setupInstructions,
           },
           503
@@ -1434,8 +1544,8 @@ export function registerPushRoutes(app: PushHonoApp): void {
             url: '/admin/push',
             category: 'admin_announcement',
             tag: `ep-test-${Date.now()}`,
-            icon: '/icons/icon-192x192.png',
-            badge: '/icons/icon-192x192.png',
+            icon: PUSH_ICON_URL,
+            badge: PUSH_ICON_URL,
           }
         );
         if (res.outcome === 'sent') {

@@ -6,17 +6,21 @@ import {
   CheckCircle2,
   Share,
   Smartphone,
+  Trash2,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
+  computeEndpointHashId,
   DEFAULT_PUSH_CATEGORY_PREFS,
   detectPushEnvironment,
   fetchPushPublicConfig,
   fetchUserPushPreferences,
   getActiveBrowserSubscription,
   PUSH_CATEGORIES,
+  removeUserPushDevice,
   saveUserPushPreferences,
   subscribeCurrentDevice,
+  syncSubscriptionWithBackend,
   unsubscribeCurrentDevice,
   type PushDeviceSummary,
   type PushEnvironmentInfo,
@@ -29,12 +33,15 @@ export function PushNotificationSettings() {
   const [config, setConfig] = useState<PushPublicConfig | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
+  const [currentSubId, setCurrentSubId] = useState<string | null>(null);
   const [isSubscribedHere, setIsSubscribedHere] = useState(false);
   const [globalEnabled, setGlobalEnabled] = useState(true);
   const [categories, setCategories] = useState<PushCategoryPreferences>(
     DEFAULT_PUSH_CATEGORY_PREFS
   );
   const [devices, setDevices] = useState<PushDeviceSummary[]>([]);
+  const [firestoreError, setFirestoreError] = useState('');
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
 
@@ -42,7 +49,9 @@ export function PushNotificationSettings() {
     let active = true;
     async function load() {
       setLoading(true);
-      setEnvInfo(detectPushEnvironment());
+      const env = detectPushEnvironment();
+      setEnvInfo(env);
+      setFirestoreError('');
       try {
         const [cfg, localSub] = await Promise.all([
           fetchPushPublicConfig().catch(() => null),
@@ -50,18 +59,53 @@ export function PushNotificationSettings() {
         ]);
         if (!active) return;
         setConfig(cfg);
-        setIsSubscribedHere(Boolean(localSub));
+
+        const localId = localSub ? await computeEndpointHashId(localSub.endpoint).catch(() => null) : null;
+        if (!active) return;
+        setCurrentSubId(localId);
 
         if (firebaseUser) {
-          const prefRes = await fetchUserPushPreferences().catch(() => null);
-          if (active && prefRes) {
+          let prefRes = await fetchUserPushPreferences().catch(() => null);
+          if (!active) return;
+          const backendList = prefRes?.devices || [];
+          let syncedOnBackend = Boolean(
+            localId && backendList.some((d) => d.id === localId && d.enabled)
+          );
+
+          // If this browser already granted permission and has a local subscription missing on backend
+          // (or rotated), silently resync once without ever re-prompting.
+          if (
+            cfg?.configured &&
+            cfg.vapidPublicKey &&
+            env.permission === 'granted' &&
+            localSub &&
+            !syncedOnBackend &&
+            !prefRes?.firestoreError
+          ) {
+            const synced = await syncSubscriptionWithBackend(cfg.vapidPublicKey).catch(() => null);
+            if (active && synced) {
+              setCurrentSubId(synced.subscriptionId);
+              prefRes = await fetchUserPushPreferences().catch(() => prefRes);
+              if (!active) return;
+              const updatedList = prefRes?.devices || [];
+              syncedOnBackend = updatedList.some((d) => d.id === synced.subscriptionId && d.enabled);
+            }
+          }
+
+          if (prefRes) {
             setGlobalEnabled(prefRes.preferences.enabled !== false);
             setCategories({
               ...DEFAULT_PUSH_CATEGORY_PREFS,
               ...(prefRes.preferences.categories || {}),
             });
             setDevices(prefRes.devices || []);
+            if (prefRes.firestoreError) {
+              setFirestoreError(prefRes.firestoreError);
+            }
           }
+          setIsSubscribedHere(Boolean(localSub && syncedOnBackend));
+        } else {
+          setIsSubscribedHere(Boolean(localSub));
         }
       } finally {
         if (active) setLoading(false);
@@ -79,13 +123,15 @@ export function PushNotificationSettings() {
     setErrorMessage('');
     setStatusMessage('');
     try {
-      await subscribeCurrentDevice(config.vapidPublicKey);
+      const res = await subscribeCurrentDevice(config.vapidPublicKey);
+      setCurrentSubId(res.subscriptionId);
       setIsSubscribedHere(true);
       setEnvInfo(detectPushEnvironment());
       const prefRes = await fetchUserPushPreferences().catch(() => null);
       if (prefRes) {
         setGlobalEnabled(true);
         setDevices(prefRes.devices || []);
+        setFirestoreError(prefRes.firestoreError || '');
       }
       setStatusMessage('Push notifications are enabled on this device.');
     } catch (err) {
@@ -105,6 +151,7 @@ export function PushNotificationSettings() {
     try {
       await unsubscribeCurrentDevice();
       setIsSubscribedHere(false);
+      setCurrentSubId(null);
       const prefRes = await fetchUserPushPreferences().catch(() => null);
       if (prefRes) {
         setDevices(prefRes.devices || []);
@@ -116,6 +163,29 @@ export function PushNotificationSettings() {
       );
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleRemoveDevice = async (deviceId: string) => {
+    setRemovingDeviceId(deviceId);
+    setErrorMessage('');
+    setStatusMessage('');
+    try {
+      if (currentSubId && deviceId === currentSubId) {
+        await unsubscribeCurrentDevice();
+        setIsSubscribedHere(false);
+        setCurrentSubId(null);
+      } else {
+        await removeUserPushDevice(deviceId);
+      }
+      setDevices((prev) => prev.filter((d) => d.id !== deviceId));
+      setStatusMessage('Device removed from push notifications.');
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Could not remove that device.'
+      );
+    } finally {
+      setRemovingDeviceId(null);
     }
   };
 
@@ -237,10 +307,21 @@ export function PushNotificationSettings() {
         </div>
       )}
 
-      {/* Server VAPID not yet configured */}
+      {/* Server VAPID not yet configured or invalid */}
       {!loading && !serverReady && (
-        <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-hover-bg)]/60 p-4 text-xs text-[var(--theme-text-secondary)]">
-          Device push alerts are currently awaiting server key setup by the administrator. Your category preferences below are still saved for when push alerts are activated.
+        <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-hover-bg)]/60 p-4 text-xs text-[var(--theme-text-secondary)] space-y-1">
+          <div>
+            Device push alerts are currently awaiting server configuration by the administrator. Your category preferences below are still saved for when push alerts are activated.
+          </div>
+          {config?.reason && (
+            <div className="text-amber-700 dark:text-amber-300 font-medium">{config.reason}</div>
+          )}
+        </div>
+      )}
+
+      {firestoreError && (
+        <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 p-3.5 text-xs text-amber-950 dark:text-amber-100">
+          {firestoreError}
         </div>
       )}
 
@@ -268,6 +349,51 @@ export function PushNotificationSettings() {
           </span>
         )}
       </div>
+
+      {/* Linked Devices list with independent per-device removal */}
+      {firebaseUser && devices.length > 0 && (
+        <div className="space-y-2">
+          <div className="text-xs font-semibold text-[var(--theme-text-primary)]">
+            Linked Devices
+          </div>
+          <div className="divide-y divide-[var(--theme-border)] rounded-xl border border-[var(--theme-border)] overflow-hidden">
+            {devices.map((device) => {
+              const isCurrent = Boolean(currentSubId && device.id === currentSubId);
+              const isRemoving = removingDeviceId === device.id;
+              return (
+                <div
+                  key={device.id}
+                  className="flex items-center justify-between gap-3 px-3.5 py-2.5 bg-[var(--theme-card-bg)] text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-[var(--theme-text-primary)] truncate">
+                      {device.deviceLabel || `${device.platform} · ${device.browser || 'Browser'}`}
+                      {isCurrent && (
+                        <span className="ml-2 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                          (This device)
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-[var(--theme-text-secondary)]">
+                      {device.enabled ? 'Active' : 'Paused'}
+                      {device.isStandalone ? ' · Installed App' : ''}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isRemoving || busy}
+                    onClick={() => void handleRemoveDevice(device.id)}
+                    className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:border-rose-200 dark:hover:border-rose-800 text-rose-700 dark:text-rose-400 font-medium inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{isRemoving ? 'Removing...' : 'Remove'}</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Category Preferences */}
       {firebaseUser && (

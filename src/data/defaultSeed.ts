@@ -640,7 +640,7 @@ export const DEFAULT_DARK_PALETTE: ThemePalette = {
 };
 
 export const DEFAULT_THEME_CONFIG: SiteThemeConfig = {
-  defaultTheme: 'light',
+  defaultTheme: 'system',
   allowUserThemeSwitch: true,
   light: DEFAULT_LIGHT_PALETTE,
   dark: DEFAULT_DARK_PALETTE,
