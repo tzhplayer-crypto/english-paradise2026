@@ -480,6 +480,105 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidPushCategory(cat) {
+      return cat in ['new_lesson', 'daily_reminder', 'membership_update', 'admin_announcement', 'platform_update'];
+    }
+
+    function isValidPushCategoriesMap(cats) {
+      return cats is map
+        && cats.keys().hasAll(['new_lesson', 'daily_reminder', 'membership_update', 'admin_announcement', 'platform_update'])
+        && cats.keys().hasOnly(['new_lesson', 'daily_reminder', 'membership_update', 'admin_announcement', 'platform_update'])
+        && cats.new_lesson is bool
+        && cats.daily_reminder is bool
+        && cats.membership_update is bool
+        && cats.admin_announcement is bool
+        && cats.platform_update is bool;
+    }
+
+    function isValidPushSubscription(data) {
+      return data.keys().hasAll(['id', 'userId', 'endpoint', 'endpointHash', 'keys', 'enabled', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'userId', 'endpoint', 'endpointHash', 'keys',
+          'platform', 'browser', 'deviceLabel', 'isStandalone', 'enabled',
+          'failureCount', 'lastSuccessAt', 'lastErrorAt', 'lastErrorCode',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && data.endpoint is string && data.endpoint.size() >= 12 && data.endpoint.size() <= 2048
+        && data.endpoint.matches('^https://.*')
+        && data.endpointHash is string && data.endpointHash.size() == 64 && data.endpointHash.matches('^[0-9a-f]{64}$')
+        && data.keys is map
+        && data.keys.keys().hasAll(['p256dh', 'auth'])
+        && data.keys.keys().hasOnly(['p256dh', 'auth'])
+        && data.keys.p256dh is string && data.keys.p256dh.size() >= 16 && data.keys.p256dh.size() <= 256
+        && data.keys.auth is string && data.keys.auth.size() >= 8 && data.keys.auth.size() <= 128
+        && (!('platform' in data) || data.platform in ['android', 'ios', 'ipados', 'windows', 'macos', 'linux', 'unknown'])
+        && (!('browser' in data) || (data.browser is string && data.browser.size() <= 64))
+        && (!('deviceLabel' in data) || (data.deviceLabel is string && data.deviceLabel.size() <= 120))
+        && (!('isStandalone' in data) || data.isStandalone is bool)
+        && data.enabled is bool
+        && (!('failureCount' in data) || (data.failureCount is int && data.failureCount >= 0 && data.failureCount <= 1000))
+        && (!('lastSuccessAt' in data) || (data.lastSuccessAt is string && data.lastSuccessAt.size() <= 64))
+        && (!('lastErrorAt' in data) || (data.lastErrorAt is string && data.lastErrorAt.size() <= 64))
+        && (!('lastErrorCode' in data) || (data.lastErrorCode is int && data.lastErrorCode >= 100 && data.lastErrorCode <= 599))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPushPreferences(data) {
+      return data.keys().hasAll(['userId', 'enabled', 'categories', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'enabled', 'categories', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.enabled is bool
+        && isValidPushCategoriesMap(data.categories)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPushCampaign(data) {
+      return data.keys().hasAll(['id', 'title', 'message', 'category', 'destinationUrl', 'targetAudience', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'title', 'message', 'category', 'destinationUrl',
+          'targetAudience', 'targetUserIds', 'targetMembershipGroup',
+          'status', 'scheduledAt', 'sentAt', 'cancelledAt',
+          'deliveryStats', 'lastError', 'createdByUid', 'createdByEmail',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 240
+        && isValidPushCategory(data.category)
+        && data.destinationUrl is string && data.destinationUrl.size() >= 1 && data.destinationUrl.size() <= 200
+        && data.destinationUrl.matches('^/([^/].*)?$')
+        && data.targetAudience in ['all_opted_in', 'specific_users', 'membership_group']
+        && (!('targetUserIds' in data) || (data.targetUserIds is list && data.targetUserIds.size() <= 200))
+        && (!('targetMembershipGroup' in data) || data.targetMembershipGroup in ['all', 'approved', 'inactive', 'pending', 'rejected'])
+        && data.status in ['draft', 'scheduled', 'sending', 'sent', 'partially_sent', 'failed', 'cancelled']
+        && (!('scheduledAt' in data) || (data.scheduledAt is string && data.scheduledAt.size() <= 64))
+        && (!('sentAt' in data) || (data.sentAt is string && data.sentAt.size() <= 64))
+        && (!('cancelledAt' in data) || (data.cancelledAt is string && data.cancelledAt.size() <= 64))
+        && (!('deliveryStats' in data) || data.deliveryStats is map)
+        && (!('lastError' in data) || (data.lastError is string && data.lastError.size() <= 400))
+        && (!('createdByUid' in data) || (data.createdByUid is string && data.createdByUid.size() <= 128))
+        && (!('createdByEmail' in data) || (data.createdByEmail is string && data.createdByEmail.size() <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPushDeliveryLog(data) {
+      return data.keys().hasAll(['id', 'campaignId', 'userId', 'subscriptionId', 'endpointHash', 'status', 'attemptedAt'])
+        && data.keys().hasOnly(['id', 'campaignId', 'userId', 'subscriptionId', 'endpointHash', 'status', 'httpStatus', 'error', 'attemptedAt'])
+        && isValidLongId(data.id)
+        && isValidId(data.campaignId)
+        && isValidId(data.userId)
+        && isValidId(data.subscriptionId)
+        && data.endpointHash is string && data.endpointHash.size() == 64 && data.endpointHash.matches('^[0-9a-f]{64}$')
+        && data.status in ['sent', 'failed', 'expired', 'skipped_preference']
+        && (!('httpStatus' in data) || (data.httpStatus is int && data.httpStatus >= 100 && data.httpStatus <= 599))
+        && (!('error' in data) || (data.error is string && data.error.size() <= 300))
+        && data.attemptedAt is timestamp;
+    }
+
     // Users collection (PII & membershipStatus protected)
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -865,6 +964,76 @@ service cloud.firestore {
       allow create: if isValidId(settingId) && isAdmin() && isValidAdminEmailSettings(incoming()) && incoming().updatedAt == request.time;
       allow update: if isValidId(settingId) && isAdmin() && isValidAdminEmailSettings(incoming()) && incoming().id == existing().id && incoming().updatedAt == request.time;
       allow delete: if isValidId(settingId) && isAdmin();
+    }
+
+    // Private per-device Web Push subscriptions (NEVER publicly readable)
+    match /pushSubscriptions/{subscriptionId} {
+      allow get: if isValidId(subscriptionId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(subscriptionId)
+        && isSignedIn()
+        && isValidPushSubscription(incoming())
+        && incoming().id == subscriptionId
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(subscriptionId)
+        && isSignedIn()
+        && isValidPushSubscription(incoming())
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (existing().userId == request.auth.uid || isAdmin());
+      allow delete: if isValidId(subscriptionId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // Per-user Web Push category preferences
+    match /pushPreferences/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && (isOwner(userId) || isAdmin())
+        && isValidPushPreferences(incoming())
+        && incoming().userId == userId
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && (isOwner(userId) || isAdmin())
+        && isValidPushPreferences(incoming())
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // Admin-only Web Push campaigns (create, edit, schedule, send, cancel, history)
+    match /pushNotifications/{campaignId} {
+      allow get: if isValidId(campaignId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(campaignId)
+        && isAdmin()
+        && isValidPushCampaign(incoming())
+        && incoming().id == campaignId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(campaignId)
+        && isAdmin()
+        && isValidPushCampaign(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(campaignId) && isAdmin();
+    }
+
+    // Admin-only Web Push delivery logs (deduplication & audit trail)
+    match /pushDeliveryLogs/{logId} {
+      allow get: if isValidLongId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isValidLongId(logId)
+        && isAdmin()
+        && isValidPushDeliveryLog(incoming())
+        && incoming().id == logId
+        && incoming().attemptedAt == request.time;
+      allow delete: if isValidLongId(logId) && isAdmin();
     }
   }
 }

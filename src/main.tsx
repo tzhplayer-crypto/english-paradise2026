@@ -10,8 +10,10 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
     const isPreviewHost =
       host.endsWith('.run.app') && (host.startsWith('ais-dev-') || host.startsWith('ais-pre-'));
     if (isPreviewHost) return;
-    navigator.serviceWorker.register('/service-worker.js', { scope: '/' }).catch((err) => {
-      console.warn('Service worker registration skipped:', err);
-    });
+    navigator.serviceWorker
+      .register('/service-worker.js', { scope: '/', updateViaCache: 'none' })
+      .catch((err) => {
+        console.warn('Service worker registration skipped:', err);
+      });
   });
 }

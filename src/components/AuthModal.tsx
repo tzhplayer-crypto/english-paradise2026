@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { BRAND_NAME } from '../constants/branding';
+import { BrandLogo } from './BrandLogo';
 import { getAuthErrorMessage } from '../firebase';
 
 export function AuthModal() {
@@ -65,9 +66,17 @@ export function AuthModal() {
           <X className="w-5 h-5" />
         </button>
 
-        <p className="text-xs font-semibold text-[var(--theme-accent)] mb-2">
-          Student & Instructor Access
-        </p>
+        <div className="flex items-center gap-3 mb-3 pr-10">
+          <BrandLogo className="w-10 h-10 rounded-xl object-contain shrink-0" width={40} height={40} />
+          <div>
+            <p className="text-xs font-semibold text-[var(--theme-accent)]">
+              Student & Instructor Access
+            </p>
+            <span className="text-xs font-medium text-[var(--theme-text-secondary)]">
+              {BRAND_NAME}
+            </span>
+          </div>
+        </div>
         <h2 className="font-display text-2xl font-semibold text-[var(--theme-text-primary)] mb-2">
           {mode === 'login' ? `Sign in to ${BRAND_NAME}` : 'Create Student Account'}
         </h2>

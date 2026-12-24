@@ -11,7 +11,8 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { BRAND_LOGO_DARK, BRAND_LOGO_LIGHT, BRAND_NAME } from '../constants/branding';
+import { BRAND_NAME } from '../constants/branding';
+import { BrandLogo } from './BrandLogo';
 import { DEFAULT_NAV_ITEMS } from '../data/defaultSeed';
 import type { AppRoute, NavItemConfig, SkillModule } from '../types';
 
@@ -186,20 +187,7 @@ export function Navbar() {
           onClick={() => go({ name: 'home' })}
           className="flex items-center gap-2.5 font-display text-xl font-bold tracking-tight text-[var(--theme-text-primary)] whitespace-nowrap shrink-0 hover:opacity-85 transition-opacity"
         >
-          <img
-            src={BRAND_LOGO_LIGHT}
-            alt=""
-            width={36}
-            height={36}
-            className="w-9 h-9 rounded-lg object-contain shrink-0 dark:hidden"
-          />
-          <img
-            src={BRAND_LOGO_DARK}
-            alt=""
-            width={36}
-            height={36}
-            className="w-9 h-9 rounded-lg object-contain shrink-0 hidden dark:block"
-          />
+          <BrandLogo className="w-9 h-9 rounded-lg object-contain shrink-0" />
           <span>{siteSettings.brandName || BRAND_NAME}</span>
         </button>
 

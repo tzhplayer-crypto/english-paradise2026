@@ -1,17 +1,28 @@
 /* eslint-disable no-restricted-globals */
 /**
- * English Paradise — Minimal Safe Service Worker (PWA Foundation)
+ * English Paradise — Service Worker (PWA Foundation + Web Push Notifications)
  *
  * Design rules:
- * - Never cache API requests (/api/*, /uploads/*).
- * - Never cache authentication requests (/__/auth/*, /__/firebase/*, Google/Firebase auth domains).
- * - Never cache payment requests or sensitive user data.
- * - Never interfere with Firebase Authentication or Cloudflare Worker routing.
- * - Pass all network requests straight through so deployments never serve stale assets.
- * - Lifecycle handlers and push/notificationclick hooks are scaffolded for future Web Push support.
+ * - Zero caching: NEVER call event.respondWith(), caches.open(), cache.put(), cache.add(), or cache.addAll().
+ * - Never intercept API requests (/api/*, /uploads/*), authentication, payments, or Firestore traffic.
+ * - Full standards-compliant Web Push presentation, same-origin safe notification click routing,
+ *   and graceful subscription change notification.
  */
 
 const LEGACY_CACHE_PREFIXES = ['eclub4u-', 'english-paradise-'];
+const DEFAULT_NOTIFICATION_ICON = '/icons/icon-192x192.png?v=ep20261224';
+
+function sanitizeRelativeUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return '/';
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 200) return '/';
+  if (!trimmed.startsWith('/')) return '/';
+  if (trimmed.startsWith('//')) return '/';
+  if (trimmed.indexOf('\\') !== -1) return '/';
+  if (/[\u0000-\u001F\u007F]/.test(trimmed)) return '/';
+  if (/^\/[a-z]+:/i.test(trimmed)) return '/';
+  return trimmed;
+}
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -38,42 +49,132 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (!request || request.method !== 'GET') return;
-  // Do not call event.respondWith() so Firebase Auth, API routing, payments, and deployments remain untouched.
+  // Pass through untouched so Firebase Auth, API routing, payments, and deployments stay fresh.
 });
 
-// Future Web Push notification hook (backend subscription & delivery not yet implemented).
-self.addEventListener('push', () => {
-  // Reserved for future Web Push payload handling.
-});
+// Web Push display handler (background & foreground safe)
+self.addEventListener('push', (event) => {
+  let payload = {};
+  if (event.data) {
+    try {
+      payload = event.data.json() || {};
+    } catch {
+      try {
+        payload = { body: event.data.text() };
+      } catch {
+        payload = {};
+      }
+    }
+  }
 
-// Future notification click handler.
-self.addEventListener('notificationclick', (event) => {
-  event.notification.close();
-  const targetUrl =
-    (event.notification && event.notification.data && event.notification.data.url) || '/';
+  const title =
+    typeof payload.title === 'string' && payload.title.trim()
+      ? payload.title.trim().slice(0, 80)
+      : 'English Paradise';
+  const body =
+    typeof payload.body === 'string' && payload.body.trim()
+      ? payload.body.trim().slice(0, 240)
+      : 'You have a new update on English Paradise.';
+  const url = sanitizeRelativeUrl(payload.url || '/');
+  const category =
+    typeof payload.category === 'string' ? payload.category.slice(0, 40) : 'admin_announcement';
+  const campaignId =
+    typeof payload.campaignId === 'string' ? payload.campaignId.slice(0, 128) : '';
+  const tag =
+    typeof payload.tag === 'string' && payload.tag.trim()
+      ? payload.tag.trim().slice(0, 128)
+      : campaignId || 'english-paradise-notification';
+
+  const options = {
+    body,
+    icon: DEFAULT_NOTIFICATION_ICON,
+    badge: DEFAULT_NOTIFICATION_ICON,
+    tag,
+    renotify: false,
+    timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : Date.now(),
+    data: {
+      url,
+      category,
+      campaignId,
+    },
+  };
 
   event.waitUntil(
     (async () => {
-      const clientsList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      // Notify any visible app tabs so foreground UI can stay aware without forcing a reload
+      const openClients = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+      for (const client of openClients) {
+        try {
+          client.postMessage({
+            type: 'PUSH_NOTIFICATION_RECEIVED',
+            payload: { title, body, url, category, campaignId, tag },
+          });
+        } catch {
+          // Ignore individual client messaging errors
+        }
+      }
+      await self.registration.showNotification(title, options);
+    })()
+  );
+});
+
+// Notification click handler with strict same-origin relative URL validation
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const rawUrl =
+    (event.notification && event.notification.data && event.notification.data.url) || '/';
+  const targetPath = sanitizeRelativeUrl(rawUrl);
+  const absoluteTarget = new URL(targetPath, self.location.origin).href;
+
+  event.waitUntil(
+    (async () => {
+      const clientsList = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
       for (const client of clientsList) {
-        if ('focus' in client) {
-          try {
-            const clientUrl = new URL(client.url);
-            if (clientUrl.origin === self.location.origin) {
-              if ('navigate' in client) {
-                await client.navigate(targetUrl);
-              }
-              return client.focus();
-            }
-          } catch {
-            // Fall through to opening a new window.
+        try {
+          const clientUrl = new URL(client.url);
+          if (clientUrl.origin === self.location.origin && 'focus' in client) {
+            await client.focus();
+            client.postMessage({
+              type: 'PUSH_NOTIFICATION_CLICK',
+              url: targetPath,
+            });
+            return client;
           }
+        } catch {
+          // Continue searching or open a new window
         }
       }
       if (self.clients.openWindow) {
-        return self.clients.openWindow(targetUrl);
+        return self.clients.openWindow(absoluteTarget);
       }
       return undefined;
+    })()
+  );
+});
+
+// Notify open clients when browser rotates push subscription keys
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(
+    (async () => {
+      const clientsList = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+      for (const client of clientsList) {
+        try {
+          client.postMessage({
+            type: 'PUSH_SUBSCRIPTION_CHANGE',
+          });
+        } catch {
+          // Ignore client messaging error
+        }
+      }
     })()
   );
 });

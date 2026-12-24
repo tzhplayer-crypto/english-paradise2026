@@ -1,6 +1,7 @@
+import { useEffect } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AppProvider, useApp } from './context/AppContext';
-import { Navbar } from './components/Navbar';
+import { Navbar, resolveNavTarget } from './components/Navbar';
 import { Footer } from './components/Footer';
 import { AuthModal } from './components/AuthModal';
 import { PaymentSubmissionModal } from './components/PaymentSubmissionModal';
@@ -15,7 +16,25 @@ import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { VisualWebsiteEditor } from './editor/VisualWebsiteEditor';
 
 function AppShell() {
-  const { route, sitePages, isAdmin } = useApp();
+  const { route, sitePages, isAdmin, navigate } = useApp();
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; url?: string } | undefined;
+      if (!data || data.type !== 'PUSH_NOTIFICATION_CLICK' || typeof data.url !== 'string') {
+        return;
+      }
+      const target = data.url.trim();
+      if (!target.startsWith('/') || target.startsWith('//') || target.includes('\\')) {
+        navigate({ name: 'home' });
+        return;
+      }
+      resolveNavTarget(target, navigate);
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+  }, [navigate]);
 
   if (route.name === 'editor') {
     if (!isAdmin) {

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   AlertTriangle,
   Archive,
+  Bell,
   Check,
   Compass,
   CreditCard,
@@ -33,6 +34,8 @@ import {
 } from 'lucide-react';
 import { sanitizeId, timestampToMillis, useApp } from '../context/AppContext';
 import { LessonVideoPlayer } from '../components/LessonVideoPlayer';
+import { BrandLogo } from '../components/BrandLogo';
+import { AdminPushNotificationsPanel } from '../components/admin/AdminPushNotificationsPanel';
 import { SectionManagerPanel } from '../components/admin/SectionManagerPanel';
 import { NavigationManagerPanel } from '../components/admin/NavigationManagerPanel';
 import { ThemeCustomizerPanel } from '../components/admin/ThemeCustomizerPanel';
@@ -75,6 +78,7 @@ type AdminTab =
   | 'editor'
   | 'requests'
   | 'announcements'
+  | 'push'
   | 'lessons'
   | 'writing'
   | 'media'
@@ -342,6 +346,9 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
     return (
       <main className="max-w-[560px] mx-auto px-4 sm:px-6 py-12 sm:py-20">
         <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-6 sm:p-8 text-center space-y-4">
+          <div className="flex justify-center">
+            <BrandLogo className="w-12 h-12 rounded-xl object-contain" width={48} height={48} />
+          </div>
           <p className="text-xs font-semibold text-[var(--theme-accent)]">Protected Management Console</p>
           <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[var(--theme-text-primary)]">
             Administrator Sign-In
@@ -474,6 +481,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
       adminOnly: true,
     },
     { id: 'announcements', label: 'Announcements', icon: <Megaphone className="w-4 h-4" />, adminOnly: true },
+    { id: 'push', label: 'Push Notifications', icon: <Bell className="w-4 h-4" />, adminOnly: true },
     { id: 'lessons', label: 'Lessons & Levels', icon: <Database className="w-4 h-4" />, adminOnly: true },
     { id: 'writing', label: `Writing Review (${pendingReviews})`, icon: <PenTool className="w-4 h-4" /> },
     { id: 'media', label: 'Media Library', icon: <FolderOpen className="w-4 h-4" />, adminOnly: true },
@@ -486,16 +494,19 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
     <main className="max-w-[1360px] mx-auto px-4 sm:px-6 py-6 sm:py-10 space-y-6 sm:space-y-8">
       {/* Top Admin Header with Dedicated EDIT WEBSITE Button */}
       <div className="bg-[#0F2342] dark:bg-[#111C33] dark:border dark:border-[var(--theme-border)] text-white rounded-2xl p-5 sm:p-8 flex flex-col lg:flex-row lg:items-center justify-between gap-5 sm:gap-6">
-        <div>
-          <p className="text-xs font-semibold text-amber-400 mb-1">
-            {isAdmin ? 'Administrator & Visual CMS' : 'Teacher Review Console'}
-          </p>
-          <h1 className="font-display text-2xl sm:text-3xl font-semibold">
-            English Paradise Management Dashboard
-          </h1>
-          <p className="text-sm text-slate-300 mt-1">
-            Customize navigation, add or edit website sections, manage themes, verify payments, and review student writing without writing code.
-          </p>
+        <div className="flex items-start gap-4">
+          <BrandLogo className="w-11 h-11 rounded-xl object-contain shrink-0 mt-0.5" width={44} height={44} />
+          <div>
+            <p className="text-xs font-semibold text-amber-400 mb-1">
+              {isAdmin ? 'Administrator & Visual CMS' : 'Teacher Review Console'}
+            </p>
+            <h1 className="font-display text-2xl sm:text-3xl font-semibold">
+              English Paradise Management Dashboard
+            </h1>
+            <p className="text-sm text-slate-300 mt-1">
+              Customize navigation, add or edit website sections, manage themes, verify payments, and review student writing without writing code.
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-3 shrink-0">
@@ -2545,6 +2556,14 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
             const count = await sendAnnouncement(payload);
             showToast(`Notification delivered to ${count} recipient record(s).`);
           }}
+        />
+      )}
+
+      {/* TAB: WEB PUSH NOTIFICATIONS */}
+      {tab === 'push' && isAdmin && (
+        <AdminPushNotificationsPanel
+          users={allUsers}
+          onToast={showToast}
         />
       )}
 

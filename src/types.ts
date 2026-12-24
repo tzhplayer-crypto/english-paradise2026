@@ -669,3 +669,103 @@ export type AppRoute =
   | { name: 'admin'; tab?: string }
   | { name: 'editor'; pageId?: string }
   | { name: 'custom-page'; slug: string };
+
+export type PushNotificationCategory =
+  | 'new_lesson'
+  | 'daily_reminder'
+  | 'membership_update'
+  | 'admin_announcement'
+  | 'platform_update';
+
+export type PushCategoryPreferences = Record<PushNotificationCategory, boolean>;
+
+export interface PushPreferences {
+  userId: string;
+  enabled: boolean;
+  categories: PushCategoryPreferences;
+  updatedAt?: unknown;
+}
+
+export type PushPlatform =
+  | 'android'
+  | 'ios'
+  | 'ipados'
+  | 'windows'
+  | 'macos'
+  | 'linux'
+  | 'unknown';
+
+export type PushCampaignTargetAudience =
+  | 'all_opted_in'
+  | 'specific_users'
+  | 'membership_group';
+
+export type PushMembershipGroup =
+  | 'all'
+  | 'approved'
+  | 'inactive'
+  | 'pending'
+  | 'rejected';
+
+export type PushCampaignStatus =
+  | 'draft'
+  | 'scheduled'
+  | 'sending'
+  | 'sent'
+  | 'partially_sent'
+  | 'failed'
+  | 'cancelled';
+
+export interface PushDeliveryStats {
+  targetedCount: number;
+  sentCount: number;
+  skippedPreferenceCount: number;
+  failedCount: number;
+  expiredCleanedCount: number;
+}
+
+export interface PushCampaign {
+  id: string;
+  title: string;
+  message: string;
+  category: PushNotificationCategory;
+  destinationUrl: string;
+  targetAudience: PushCampaignTargetAudience;
+  targetUserIds?: string[];
+  targetMembershipGroup?: PushMembershipGroup;
+  status: PushCampaignStatus;
+  scheduledAt?: string;
+  sentAt?: string;
+  cancelledAt?: string;
+  deliveryStats?: PushDeliveryStats;
+  lastError?: string;
+  createdByUid?: string;
+  createdByEmail?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PushPublicConfig {
+  configured: boolean;
+  vapidPublicKey: string;
+  vapidPublicKeyConfigured: boolean;
+  vapidPrivateKeyConfigured: boolean;
+  vapidSubjectConfigured: boolean;
+  cronServiceAccountConfigured: boolean;
+  missingSecrets: string[];
+  reason?: string;
+}
+
+export interface AdminPushStatus {
+  configured: boolean;
+  vapidPublicKeyConfigured: boolean;
+  vapidPrivateKeyConfigured: boolean;
+  vapidSubjectConfigured: boolean;
+  cronServiceAccountConfigured: boolean;
+  missingSecrets: string[];
+  totalSubscriptions: number;
+  activeSubscriptions: number;
+  uniqueSubscribers: number;
+  setupInstructions: string[];
+}
+

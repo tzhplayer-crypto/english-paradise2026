@@ -1,5 +1,6 @@
 import { useApp } from '../context/AppContext';
-import { BRAND_LOGO_DARK, BRAND_NAME } from '../constants/branding';
+import { BRAND_NAME } from '../constants/branding';
+import { BrandLogo } from './BrandLogo';
 import { DEFAULT_NAV_ITEMS } from '../data/defaultSeed';
 import { resolveNavTarget } from './Navbar';
 
@@ -20,13 +21,7 @@ export function Footer() {
       <div className="max-w-[1200px] mx-auto px-4 sm:px-6 py-12 sm:py-16 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-8 sm:gap-10">
         <div className="sm:col-span-2 lg:col-span-1 min-w-0">
           <div className="flex items-center gap-2.5 font-display text-xl font-bold text-white mb-3">
-            <img
-              src={BRAND_LOGO_DARK}
-              alt=""
-              width={36}
-              height={36}
-              className="w-9 h-9 rounded-lg object-contain shrink-0"
-            />
+            <BrandLogo className="w-9 h-9 rounded-lg object-contain shrink-0" />
             <span>{siteSettings.brandName || BRAND_NAME}</span>
           </div>
           <p className="text-sm text-slate-300 leading-relaxed break-words">

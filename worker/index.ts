@@ -1,4 +1,7 @@
 import { Hono, type Context } from 'hono';
+import type { ExecutionContext, ScheduledController } from '@cloudflare/workers-types';
+import { handleScheduledPush, registerPushRoutes } from './pushRoutes.ts';
+import { getVapidConfigStatus } from './webPush.ts';
 import {
   formatBackendMediaUrl,
   HttpError,
@@ -638,6 +641,16 @@ app.get('/api/health', async (c) => {
     cfo: getCfoStatus(c.env, autoState.enabled),
     geminiOcr: getGeminiOcrConfigStatus(c.env),
     firebaseServiceAccountConfigured: hasServiceAccountSecret(c.env),
+    webPush: (() => {
+      const wp = getVapidConfigStatus(c.env);
+      return {
+        configured: wp.configured,
+        vapidPublicKeyConfigured: wp.vapidPublicKeyConfigured,
+        vapidPrivateKeyConfigured: wp.vapidPrivateKeyConfigured,
+        vapidSubjectConfigured: wp.vapidSubjectConfigured,
+        cronServiceAccountConfigured: wp.cronServiceAccountConfigured,
+      };
+    })(),
     emailConfigured: gmailDiagnostics.readyToSend,
     gmailConfigured: gmailDiagnostics.readyToRead,
     gmailSendConfigured: gmailDiagnostics.readyToSend,
@@ -4574,9 +4587,18 @@ app.get('/api/private/writing-attachments/:filename', requireAuth, async (c) => 
   }
 });
 
+registerPushRoutes(app);
+
 app.onError((err, c) => errorResponse(c, err, 'Request failed.'));
 app.notFound((c) => c.json({ error: 'API route not found.' }, 404));
 
-export default app;
-
-
+export default {
+  fetch: app.fetch,
+  scheduled: async (
+    _controller: ScheduledController,
+    env: WorkerEnv,
+    ctx: ExecutionContext
+  ) => {
+    ctx.waitUntil(handleScheduledPush(env));
+  },
+};

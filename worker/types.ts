@@ -63,6 +63,11 @@ export interface WorkerEnv {
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
   R2_BUCKET_NAME?: string;
+
+  // Web Push VAPID credentials (Secrets — private key MUST stay exclusively in Worker secrets)
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_PRIVATE_KEY?: string;
+  VAPID_SUBJECT?: string;
 }
 
 export class HttpError extends Error {

@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { timestampToMillis, useApp } from '../../context/AppContext';
 import { resolveNavTarget } from '../Navbar';
+import { PushNotificationSettings } from '../PushNotificationSettings';
 import type { NotificationType } from '../../types';
 
 const TYPE_META: Record<NotificationType, { label: string; icon: typeof Bell }> = {
@@ -119,6 +120,9 @@ export function NotificationsPanel() {
           </div>
         )
       )}
+
+      {/* Web Push Opt-In & Category Preferences */}
+      <PushNotificationSettings />
 
       {/* Header & Controls */}
       <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-5 sm:p-6 space-y-5">

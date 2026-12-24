@@ -393,6 +393,102 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "notificationId", "isRead", "updatedAt"]
+    },
+    "PushSubscription": {
+      "title": "PushSubscription",
+      "description": "Private per-device Web Push subscription tied to an authenticated user",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "endpoint": { "type": "string", "minLength": 12, "maxLength": 2048 },
+        "endpointHash": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "keys": {
+          "type": "object",
+          "properties": {
+            "p256dh": { "type": "string", "minLength": 16, "maxLength": 256 },
+            "auth": { "type": "string", "minLength": 8, "maxLength": 128 }
+          },
+          "required": ["p256dh", "auth"]
+        },
+        "platform": { "type": "string", "enum": ["android", "ios", "ipados", "windows", "macos", "linux", "unknown"] },
+        "browser": { "type": "string", "maxLength": 64 },
+        "deviceLabel": { "type": "string", "maxLength": 120 },
+        "isStandalone": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "failureCount": { "type": "number" },
+        "lastSuccessAt": { "type": "string", "maxLength": 64 },
+        "lastErrorAt": { "type": "string", "maxLength": 64 },
+        "lastErrorCode": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "endpoint", "endpointHash", "keys", "enabled", "createdAt", "updatedAt"]
+    },
+    "PushPreferences": {
+      "title": "PushPreferences",
+      "description": "Per-user Web Push notification category preferences (excluding expiration reminders)",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "enabled": { "type": "boolean" },
+        "categories": {
+          "type": "object",
+          "properties": {
+            "new_lesson": { "type": "boolean" },
+            "daily_reminder": { "type": "boolean" },
+            "membership_update": { "type": "boolean" },
+            "admin_announcement": { "type": "boolean" },
+            "platform_update": { "type": "boolean" }
+          },
+          "required": ["new_lesson", "daily_reminder", "membership_update", "admin_announcement", "platform_update"]
+        },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "enabled", "categories", "updatedAt"]
+    },
+    "PushCampaign": {
+      "title": "PushCampaign",
+      "description": "Admin-managed immediate or scheduled Web Push notification campaign",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "category": { "type": "string", "enum": ["new_lesson", "daily_reminder", "membership_update", "admin_announcement", "platform_update"] },
+        "destinationUrl": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "targetAudience": { "type": "string", "enum": ["all_opted_in", "specific_users", "membership_group"] },
+        "targetUserIds": { "type": "array", "items": { "type": "string" } },
+        "targetMembershipGroup": { "type": "string", "enum": ["all", "approved", "inactive", "pending", "rejected"] },
+        "status": { "type": "string", "enum": ["draft", "scheduled", "sending", "sent", "partially_sent", "failed", "cancelled"] },
+        "scheduledAt": { "type": "string", "maxLength": 64 },
+        "sentAt": { "type": "string", "maxLength": 64 },
+        "cancelledAt": { "type": "string", "maxLength": 64 },
+        "deliveryStats": { "type": "object" },
+        "lastError": { "type": "string", "maxLength": 400 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByEmail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "message", "category", "destinationUrl", "targetAudience", "status", "createdAt", "updatedAt"]
+    },
+    "PushDeliveryLog": {
+      "title": "PushDeliveryLog",
+      "description": "Admin-only per-campaign per-subscription delivery record for deduplication and auditing",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "campaignId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "subscriptionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "endpointHash": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "status": { "type": "string", "enum": ["sent", "failed", "expired", "skipped_preference"] },
+        "httpStatus": { "type": "number" },
+        "error": { "type": "string", "maxLength": 300 },
+        "attemptedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "campaignId", "userId", "subscriptionId", "endpointHash", "status", "attemptedAt"]
     }
   },
   "firestore": {
@@ -471,6 +567,22 @@
     "/adminSettings/{settingId}": {
       "schema": { "$ref": "#/entities/AdminEmailSettings" },
       "description": "Private administrator-only notification settings"
+    },
+    "/pushSubscriptions/{subscriptionId}": {
+      "schema": { "$ref": "#/entities/PushSubscription" },
+      "description": "Private per-device Web Push subscriptions accessible only to owning user or admin"
+    },
+    "/pushPreferences/{userId}": {
+      "schema": { "$ref": "#/entities/PushPreferences" },
+      "description": "Per-user Web Push notification category preferences"
+    },
+    "/pushNotifications/{campaignId}": {
+      "schema": { "$ref": "#/entities/PushCampaign" },
+      "description": "Admin-only Web Push campaigns for immediate and scheduled delivery"
+    },
+    "/pushDeliveryLogs/{logId}": {
+      "schema": { "$ref": "#/entities/PushDeliveryLog" },
+      "description": "Admin-only Web Push delivery logs and duplicate-send protection records"
     }
   }
 }
