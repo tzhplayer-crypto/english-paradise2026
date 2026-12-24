@@ -514,7 +514,7 @@ function isValidFirestoreId(raw: string): boolean {
 
 function buildWorksheetText(lesson: Lesson): string {
   const lines: string[] = [
-    `ECLUB4U — LESSON WORKSHEET & STUDY GUIDE`,
+    `ENGLISH PARADISE — LESSON WORKSHEET & STUDY GUIDE`,
     `============================================================`,
     `Title: ${lesson.title}`,
     `Module: ${lesson.module.toUpperCase()} | Level: ${lesson.levelName}`,
@@ -5014,7 +5014,7 @@ if (!IS_VERCEL) {
   createServerApp()
     .then((app) => {
       app.listen(PORT, '0.0.0.0', () => {
-        console.log(`EClub4U server running on http://localhost:${PORT}`);
+        console.log(`English Paradise server running on http://localhost:${PORT}`);
       });
     })
     .catch((err) => {

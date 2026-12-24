@@ -121,10 +121,10 @@ export async function sendTestNotificationEmail(
 
   return sendEmailViaGmailApi(env, {
     to: cleanRecipient,
-    subject: 'English4U – New Lifetime Membership Payment Request (Test Email)',
+    subject: 'English Paradise – New Lifetime Membership Payment Request (Test Email)',
     html: `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0f172a; max-width: 600px; margin: 0 auto; padding: 20px;">
-        <h2 style="color: #0F2342; margin-top: 0;">English4U Payment Email Notification Test</h2>
+        <h2 style="color: #0F2342; margin-top: 0;">English Paradise Payment Email Notification Test</h2>
         <p style="font-size: 14px; color: #334155;">
           This is a live verification test sent via your connected Admin Gmail API by <strong>${escapeHtml(triggeredByEmail)}</strong> at <code>${escapeHtml(nowIso)}</code>.
         </p>
@@ -137,7 +137,7 @@ export async function sendTestNotificationEmail(
       </div>
     `,
     text: [
-      'English4U Payment Email Notification Test',
+      'English Paradise Payment Email Notification Test',
       `Triggered by: ${triggeredByEmail}`,
       `Timestamp: ${nowIso}`,
       `Admin Dashboard: ${adminDashboardUrl}`,

@@ -1,4 +1,5 @@
 import React from 'react';
+import { BRAND_NAME } from '../constants/branding';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -61,7 +62,7 @@ export class ErrorBoundary extends React.Component<
               }}
               className="px-5 py-2.5 text-sm font-medium rounded-lg hover:opacity-90 transition-opacity"
             >
-              Reload EClub4U
+              Reload {BRAND_NAME}
             </button>
           </div>
         </div>

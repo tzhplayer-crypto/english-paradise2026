@@ -300,7 +300,7 @@ function EditableElementView({
           {hasImage ? (
             <img
               src={src}
-              alt={element.alt || 'EClub4U visual'}
+              alt={element.alt || 'English Paradise visual'}
               referrerPolicy="no-referrer"
               onError={() => setImgError(true)}
               style={{
@@ -346,7 +346,7 @@ function EditableElementView({
           <div className={editorHooks ? 'pointer-events-none' : ''}>
             <LessonVideoPlayer
               url={element.src}
-              title={element.alt || 'EClub4U video'}
+              title={element.alt || 'English Paradise video'}
               borderRadius={s.borderRadius ?? 12}
               width={s.width}
             />

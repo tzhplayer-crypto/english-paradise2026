@@ -1,4 +1,5 @@
 import { useApp } from '../context/AppContext';
+import { BRAND_LOGO_DARK, BRAND_NAME } from '../constants/branding';
 import { DEFAULT_NAV_ITEMS } from '../data/defaultSeed';
 import { resolveNavTarget } from './Navbar';
 
@@ -18,8 +19,15 @@ export function Footer() {
     <footer className="bg-[#0F2342] dark:bg-[#070D1B] text-slate-300 border-t border-slate-800 dark:border-[var(--theme-border)]">
       <div className="max-w-[1200px] mx-auto px-4 sm:px-6 py-12 sm:py-16 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-8 sm:gap-10">
         <div className="sm:col-span-2 lg:col-span-1 min-w-0">
-          <div className="font-display text-xl font-bold text-white mb-3">
-            {siteSettings.brandName || 'EClub4U'}
+          <div className="flex items-center gap-2.5 font-display text-xl font-bold text-white mb-3">
+            <img
+              src={BRAND_LOGO_DARK}
+              alt=""
+              width={36}
+              height={36}
+              className="w-9 h-9 rounded-lg object-contain shrink-0"
+            />
+            <span>{siteSettings.brandName || BRAND_NAME}</span>
           </div>
           <p className="text-sm text-slate-300 leading-relaxed break-words">
             {siteSettings.footerSummary}
@@ -126,7 +134,7 @@ export function Footer() {
 
       <div className="border-t border-slate-800/80">
         <div className="max-w-[1200px] mx-auto px-4 sm:px-6 py-5 flex flex-col sm:flex-row items-center justify-between gap-3 sm:gap-4 text-xs text-slate-400 text-center sm:text-left">
-          <p>© {new Date().getFullYear()} {siteSettings.brandName || 'EClub4U'}. All rights reserved.</p>
+          <p>© {new Date().getFullYear()} {siteSettings.brandName || BRAND_NAME}. All rights reserved.</p>
           <p>CEFR A1–C2 Online English Learning Platform</p>
         </div>
       </div>

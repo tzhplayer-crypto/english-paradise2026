@@ -422,7 +422,7 @@ export function ModulePage({
               </div>
               <div className="p-4 rounded-xl bg-[var(--theme-page-bg)] border border-[var(--theme-border)] max-w-md mx-auto text-xs text-[var(--theme-text-secondary)] leading-relaxed">
                 Paid video lessons, audio workshops, worksheets, and interactive quizzes require an
-                approved EClub4U membership plan.
+                approved English Paradise membership plan.
               </div>
               <div className="flex flex-wrap items-center justify-center gap-3">
                 <button

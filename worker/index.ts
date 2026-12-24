@@ -339,7 +339,7 @@ function mergeLessonsById(defaults: Lesson[], remote: Lesson[]): Lesson[] {
 
 function buildWorksheetText(lesson: Lesson): string {
   const lines: string[] = [
-    'ECLUB4U â€” LESSON WORKSHEET & STUDY GUIDE',
+    'ENGLISH PARADISE — LESSON WORKSHEET & STUDY GUIDE',
     '============================================================',
     `Title: ${lesson.title}`,
     `Module: ${lesson.module.toUpperCase()} | Level: ${lesson.levelName}`,

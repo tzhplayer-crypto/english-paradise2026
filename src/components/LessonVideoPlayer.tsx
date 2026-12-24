@@ -215,7 +215,7 @@ export function LessonVideoPlayer({
           key={parsed.embedUrl}
           ref={iframeRef}
           src={parsed.embedUrl}
-          title={title || oembedTitle || 'EClub4U lesson video'}
+          title={title || oembedTitle || 'English Paradise lesson video'}
           className="w-full h-full border-0 block"
           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
           allowFullScreen

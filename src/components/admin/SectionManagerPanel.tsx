@@ -59,7 +59,7 @@ const SECTION_PRESETS: {
   },
   {
     type: 'why_choose',
-    label: 'Why Choose EClub4U Highlights',
+    label: 'Why Choose English Paradise Highlights',
     desc: 'Numbered highlight cards explaining teaching standards.',
   },
   {
@@ -193,7 +193,7 @@ function buildSectionPreset(type: PageSectionType, customName: string): PageSect
         {
           id: `${id}_item1`,
           title: type === 'faq' ? 'How do I start learning?' : 'Feature Highlight 1',
-          description: 'Replace this description with details tailored for EClub4U learners.',
+          description: 'Replace this description with details tailored for English Paradise learners.',
           ...(type !== 'faq' ? { subtitle: 'Core Benefit' } : {}),
           ...(type === 'custom_grid'
             ? { imageUrl: GENERATED_IMAGES.listening, href: '/listening' }

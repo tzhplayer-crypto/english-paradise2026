@@ -18,10 +18,10 @@ export function AboutPage() {
   return (
     <main className="max-w-[900px] mx-auto px-4 sm:px-6 py-10 sm:py-14 space-y-6">
       <h1 className="font-display text-3xl sm:text-4xl font-semibold text-[var(--theme-text-primary)]">
-        About EClub4U
+        About English Paradise
       </h1>
       <p className="text-base text-[var(--theme-text-secondary)] leading-relaxed">
-        EClub4U delivers structured CEFR A1–C2 education with real teacher-reviewed writing assignments.
+        English Paradise delivers structured CEFR A1–C2 education with real teacher-reviewed writing assignments.
       </p>
     </main>
   );
@@ -110,7 +110,7 @@ export function ContactPage() {
                 <CheckCircle2 className="w-10 h-10 text-emerald-700 dark:text-emerald-400 mx-auto" />
                 <h2 className="text-xl font-semibold text-[var(--theme-text-primary)]">Message Received</h2>
                 <p className="text-sm text-[var(--theme-text-secondary)] max-w-md mx-auto">
-                  Thank you for writing to EClub4U. Our admissions coordinator will respond within one business day.
+                  Thank you for writing to English Paradise. Our admissions coordinator will respond within one business day.
                 </p>
                 <button
                   type="button"

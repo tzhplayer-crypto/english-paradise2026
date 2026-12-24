@@ -23,6 +23,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { isProfileExpired } from '../utils/membershipExpiry';
+import { BRAND_NAME } from '../constants/branding';
 import { resolveApiUrl } from '../utils/apiClient';
 import {
   auth,
@@ -505,6 +506,10 @@ function stripUndefined<T>(value: T): T {
   return value;
 }
 
+function replaceLegacyBrandName(text: string): string {
+  return text.replace(/\b(?:English Hub|EClub\s*4U|English\s*4U)\b/gi, BRAND_NAME);
+}
+
 function normalizePageBrandingAndSections(page: SitePage): SitePage {
   if (page.id !== 'home' && page.id !== 'about') return stripUndefined(page);
   const sections = page.sections
@@ -512,11 +517,11 @@ function normalizePageBrandingAndSections(page: SitePage): SitePage {
     .map((sec) => {
       const nextSec: PageSection = {
         ...sec,
-        name: sec.name.replace(/English Hub/g, 'EClub4U'),
+        name: replaceLegacyBrandName(sec.name),
         elements: sec.elements.map((el) => {
           const nextEl = { ...el };
           if (typeof el.content === 'string') {
-            let nextContent = el.content.replace(/English Hub/g, 'EClub4U');
+            let nextContent = replaceLegacyBrandName(el.content);
             if (
               sec.type === 'membership' &&
               /don['’]?t\s+know\s+how\s+to\s+buy\s+membership\s+plans/i.test(nextContent)
@@ -538,7 +543,7 @@ function normalizePageBrandingAndSections(page: SitePage): SitePage {
             nextEl.href = '/listening';
           }
           if (typeof el.alt === 'string') {
-            nextEl.alt = el.alt.replace(/English Hub/g, 'EClub4U');
+            nextEl.alt = replaceLegacyBrandName(el.alt);
           }
           return nextEl;
         }),
@@ -546,7 +551,8 @@ function normalizePageBrandingAndSections(page: SitePage): SitePage {
       if (Array.isArray(sec.items)) {
         nextSec.items = sec.items.map((item) => ({
           ...item,
-          description: item.description.replace(/English Hub/g, 'EClub4U'),
+          title: replaceLegacyBrandName(item.title),
+          description: replaceLegacyBrandName(item.description),
         }));
       }
       return nextSec;
@@ -556,7 +562,7 @@ function normalizePageBrandingAndSections(page: SitePage): SitePage {
     sections,
   };
   if (typeof page.description === 'string') {
-    result.description = page.description.replace(/English Hub/g, 'EClub4U');
+    result.description = replaceLegacyBrandName(page.description);
   }
   return stripUndefined(result);
 }
@@ -916,8 +922,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (stSnap && stSnap.exists()) {
         const remoteSettings = stSnap.data() as SiteSettings;
         const resolvedBrand =
-          !remoteSettings.brandName || remoteSettings.brandName === 'English Hub'
-            ? 'EClub4U'
+          !remoteSettings.brandName ||
+          /^(?:English Hub|EClub\s*4U|English\s*4U)$/i.test(remoteSettings.brandName.trim())
+            ? BRAND_NAME
             : remoteSettings.brandName;
         const resolvedContactEmail =
           !remoteSettings.contactEmail ||
@@ -1454,7 +1461,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         title: course.title.slice(0, 160),
         levelId: sanitizeId(course.levelId),
         levelName: course.levelName.slice(0, 80),
-        instructorName: (course.instructorName || 'EClub4U Faculty').slice(0, 120),
+        instructorName: (course.instructorName || `${BRAND_NAME} Faculty`).slice(0, 120),
         durationLabel: (course.durationLabel || '4 Weeks').slice(0, 60),
         lessonCount: Number(course.lessonCount || 10),
         thumbnailUrl: (course.thumbnailUrl || '').slice(0, 500),

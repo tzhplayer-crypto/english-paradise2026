@@ -135,7 +135,7 @@ function createDefaultElement(type: CanvasElementType): CanvasElement {
         id,
         type: 'image',
         src: GENERATED_IMAGES.hero,
-        alt: 'EClub4U educational feature',
+        alt: 'English Paradise educational feature',
         styles: {
           width: '100%',
           height: '320px',
@@ -1164,7 +1164,7 @@ export function VisualWebsiteEditor({ initialPageId }: { initialPageId?: string 
                       { type: 'categories', label: '5 Learning Modules Grid' },
                       { type: 'popular_lessons', label: 'Popular Lessons Block' },
                       { type: 'levels', label: 'Learning Levels Showcase' },
-                      { type: 'why_choose', label: 'Why Choose EClub4U' },
+                      { type: 'why_choose', label: 'Why Choose English Paradise' },
                       { type: 'membership', label: 'Lifetime Membership Section' },
                       { type: 'testimonials', label: 'Student Testimonials' },
                       { type: 'faq', label: 'FAQ Accordion' },

@@ -495,7 +495,7 @@ export function renderGmailOAuthCallbackHtml(success: boolean, errorMessage?: st
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>EClub4U Gmail Authorization</title>
+    <title>English Paradise Gmail Authorization</title>
   </head>
   <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:24px;display:flex;align-items:center;justify-content:center;min-height:100vh;box-sizing:border-box;">
     <div style="max-width:460px;width:100%;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:24px;box-shadow:0 10px 25px rgba(15,23,42,0.06);">
@@ -823,7 +823,7 @@ export async function listPaymentNotificationMessages(
   const parts: string[] = [];
 
   const customQ = (options?.query || '').replace(/[\r\n\0]+/g, ' ').trim().slice(0, 200);
-  parts.push(customQ || 'subject:("Membership Payment Request" OR "EClub4U" OR "English4U")');
+  parts.push(customQ || 'subject:("Membership Payment Request" OR "English Paradise" OR "EClub4U" OR "English4U")');
 
   const txFilter = (options?.transactionId || '').replace(/[\r\n\0"]+/g, '').trim().slice(0, 120);
   if (txFilter) parts.push(`"${txFilter}"`);

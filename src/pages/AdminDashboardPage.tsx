@@ -347,7 +347,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
             Administrator Sign-In
           </h1>
           <p className="text-sm text-[var(--theme-text-secondary)] leading-relaxed">
-            Sign in with the authorized Google administrator account to manage EClub4U navigation, sections, lessons, and membership verifications.
+            Sign in with the authorized Google administrator account to manage English Paradise navigation, sections, lessons, and membership verifications.
           </p>
           {authError && (
             <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/45 border border-rose-200 dark:border-rose-800/70 text-xs text-rose-700 dark:text-rose-200">
@@ -491,7 +491,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
             {isAdmin ? 'Administrator & Visual CMS' : 'Teacher Review Console'}
           </p>
           <h1 className="font-display text-2xl sm:text-3xl font-semibold">
-            EClub4U Management Dashboard
+            English Paradise Management Dashboard
           </h1>
           <p className="text-sm text-slate-300 mt-1">
             Customize navigation, add or edit website sections, manage themes, verify payments, and review student writing without writing code.
@@ -4082,7 +4082,7 @@ function AdminIntegrationsStatusPanel() {
             Integration Configuration Status
           </h2>
           <p className="text-xs text-[var(--theme-text-secondary)] mt-0.5">
-            All external services below are optional—EClub4U startup, preview, lessons, and payment verification work without any third-party secrets configured.
+            All external services below are optional—English Paradise startup, preview, lessons, and payment verification work without any third-party secrets configured.
           </p>
         </div>
         <button

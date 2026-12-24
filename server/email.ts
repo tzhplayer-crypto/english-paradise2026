@@ -292,14 +292,14 @@ export async function sendPaymentNotificationEmail(
 
   const isLifetime = payload.planId === 'plan_lifetime';
   const subject = isLifetime
-    ? 'English4U – New Lifetime Membership Payment Request'
-    : `English4U – New ${stripHeaderControls(payload.planName)} Payment Request`;
+    ? 'English Paradise – New Lifetime Membership Payment Request'
+    : `English Paradise – New ${stripHeaderControls(payload.planName)} Payment Request`;
 
   const amountLabel = `${Number(payload.amount).toLocaleString()} ${payload.currency}`;
   const reviewUrl = payload.adminDashboardUrl;
 
   const textLines = [
-    'English4U / EClub4U — New Membership Payment Request',
+    'English Paradise — New Membership Payment Request',
     '====================================================',
     `Status: PENDING ADMIN VERIFICATION (Not yet approved)`,
     '',
@@ -417,14 +417,14 @@ export async function sendTestNotificationEmail(
 ): Promise<EmailSendResult> {
   const sampleBuffer = Buffer.from(SAMPLE_TEST_PNG_BASE64, 'base64');
   const nowIso = new Date().toISOString();
-  const subject = 'English4U – New Lifetime Membership Payment Request (Test Email)';
+  const subject = 'English Paradise – New Lifetime Membership Payment Request (Test Email)';
 
   return sendViaGmail({
     to: recipientEmail,
     subject,
     html: `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #0f172a; max-width: 600px; margin: 0 auto; padding: 20px;">
-        <h2 style="color: #0F2342; margin-top: 0;">English4U Payment Email Notification Test</h2>
+        <h2 style="color: #0F2342; margin-top: 0;">English Paradise Payment Email Notification Test</h2>
         <p style="font-size: 14px; color: #334155;">
           This is a live verification test sent via your connected Admin Gmail API by <strong>${escapeHtml(triggeredByEmail)}</strong> at <code>${escapeHtml(nowIso)}</code>.
         </p>
@@ -437,7 +437,7 @@ export async function sendTestNotificationEmail(
       </div>
     `,
     text: [
-      'English4U Payment Email Notification Test',
+      'English Paradise Payment Email Notification Test',
       `Triggered by: ${triggeredByEmail}`,
       `Timestamp: ${nowIso}`,
       `Admin Dashboard: ${adminDashboardUrl}`,

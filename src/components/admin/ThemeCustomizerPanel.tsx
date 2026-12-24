@@ -244,7 +244,7 @@ export function ThemeCustomizerPanel({
             }}
             className="px-3.5 py-2 border-b flex items-center justify-between text-[11px] font-semibold"
           >
-            <span style={{ color: activePalette.textPrimary }}>EClub4U Preview</span>
+            <span style={{ color: activePalette.textPrimary }}>English Paradise Preview</span>
             <span
               style={{
                 backgroundColor: activePalette.hoverBg,

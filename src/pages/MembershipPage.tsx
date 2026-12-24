@@ -54,7 +54,7 @@ export function MembershipPage() {
           Flexible One-Time Study Plans
         </p>
         <h1 className="font-display text-[clamp(1.85rem,4vw,2.75rem)] leading-tight font-semibold text-[var(--theme-text-primary)]">
-          Choose Your EClub4U Membership
+          Choose Your English Paradise Membership
         </h1>
         <p className="text-sm sm:text-base text-[var(--theme-text-secondary)] leading-relaxed">
           Start with a focused 30-day plan, unlock all five skills for 180 days, or get permanent

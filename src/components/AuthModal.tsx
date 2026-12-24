@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { BRAND_NAME } from '../constants/branding';
 import { getAuthErrorMessage } from '../firebase';
 
 export function AuthModal() {
@@ -68,7 +69,7 @@ export function AuthModal() {
           Student & Instructor Access
         </p>
         <h2 className="font-display text-2xl font-semibold text-[var(--theme-text-primary)] mb-2">
-          {mode === 'login' ? 'Sign in to EClub4U' : 'Create Student Account'}
+          {mode === 'login' ? `Sign in to ${BRAND_NAME}` : 'Create Student Account'}
         </h2>
         <p className="text-sm text-[var(--theme-text-secondary)] mb-5 leading-relaxed">
           Register or sign in to submit payment verification and unlock Lifetime Membership lessons.

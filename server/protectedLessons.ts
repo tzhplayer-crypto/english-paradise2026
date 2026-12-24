@@ -333,7 +333,7 @@ export const PROTECTED_DEFAULT_LESSONS: Lesson[] = [
         'Introduce yourself to a new study partner, ask where they are joining from, and ask one open-ended follow-up question about their weekend or goals.',
       pronunciationFocus: 'Link "What about you?" smoothly as "wha-da-bou-tyou" with rising warmth on "you".',
       sampleConversation: [
-        { speaker: 'Maya', line: 'Hi, I am Maya. Is this your first workshop at EClub4U?' },
+        { speaker: 'Maya', line: 'Hi, I am Maya. Is this your first workshop at English Paradise?' },
         { speaker: 'Kenji', line: 'Yes, it is! I just moved here from Osaka last month.' },
         { speaker: 'Maya', line: 'Welcome! How are you finding the neighborhood so far?' },
       ],

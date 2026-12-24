@@ -11,6 +11,7 @@ import type {
   SkillModule,
   ThemePalette,
 } from '../types.ts';
+import { BRAND_NAME } from '../constants/branding.ts';
 
 export const ALL_SKILL_MODULES: SkillModule[] = [
   'listening',
@@ -647,7 +648,7 @@ export const DEFAULT_THEME_CONFIG: SiteThemeConfig = {
 
 export const DEFAULT_SITE_SETTINGS: SiteSettings = {
   id: 'global',
-  brandName: 'EClub4U',
+  brandName: BRAND_NAME,
   footerSummary:
     'Structured online English education combining real-world listening, analytical reading, confident speaking, teacher-reviewed writing, and precision grammar.',
   contactEmail: 'admissions@eclub4u.com',
@@ -670,7 +671,7 @@ export const DEFAULT_SITE_PAGES: SitePage[] = [
     id: 'home',
     slug: 'home',
     title: 'Home',
-    description: 'Main public landing experience for EClub4U',
+    description: 'Main public landing experience for English Paradise',
     isPublished: true,
     isSystemPage: true,
     sections: [
@@ -974,7 +975,7 @@ export const DEFAULT_SITE_PAGES: SitePage[] = [
       {
         id: 'sec_why_choose',
         type: 'why_choose',
-        name: 'Why Choose EClub4U',
+        name: 'Why Choose English Paradise',
         visible: true,
         styles: {
           backgroundColor: '#FAFBFD',
@@ -988,7 +989,7 @@ export const DEFAULT_SITE_PAGES: SitePage[] = [
             id: 'el_why_title',
             type: 'heading',
             role: 'section_title',
-            content: 'Why Learners Choose EClub4U',
+            content: 'Why Learners Choose English Paradise',
             styles: {
               fontFamily: 'Fraunces',
               fontSize: 34,
@@ -1116,7 +1117,7 @@ export const DEFAULT_SITE_PAGES: SitePage[] = [
             subtitle: 'Product Analyst, Tokyo',
             meta: 'IELTS Writing 6.0 → 7.5 in 9 Weeks',
             description:
-              'Before joining EClub4U, I memorized essay templates that sounded stiff. Weekly rubric feedback on coherence and paragraph topic sentences helped me reach IELTS 7.5 on my first retake.',
+              'Before joining English Paradise, I memorized essay templates that sounded stiff. Weekly rubric feedback on coherence and paragraph topic sentences helped me reach IELTS 7.5 on my first retake.',
           },
           {
             id: 't2',
@@ -1179,7 +1180,7 @@ export const DEFAULT_SITE_PAGES: SitePage[] = [
           },
           {
             id: 'faq3',
-            title: 'How do EClub4U membership plans work?',
+            title: 'How do English Paradise membership plans work?',
             description:
               'Choose from our 30-day Core Skills Pass (4,000 MMK), 6-Month Fluency Plan (7,500 MMK), or Lifetime Membership (10,000 MMK one-time). After submitting payment verification, admin approval unlocks your chosen plan immediately.',
           },
@@ -1218,7 +1219,7 @@ export const DEFAULT_SITE_PAGES: SitePage[] = [
             id: 'el_about_kicker',
             type: 'text',
             role: 'kicker',
-            content: 'About EClub4U',
+            content: 'About English Paradise',
             styles: {
               fontFamily: 'Plus Jakarta Sans',
               fontSize: 13,
@@ -1246,7 +1247,7 @@ export const DEFAULT_SITE_PAGES: SitePage[] = [
             type: 'text',
             role: 'body',
             content:
-              'EClub4U combines structured CEFR-aligned lessons with practical workplace and academic tasks. Instead of gamified repetition without context, every module pairs authentic listening and reading input with active speaking prompts, precision grammar drills, and human-reviewed writing practice.',
+              'English Paradise combines structured CEFR-aligned lessons with practical workplace and academic tasks. Instead of gamified repetition without context, every module pairs authentic listening and reading input with active speaking prompts, precision grammar drills, and human-reviewed writing practice.',
             styles: {
               fontFamily: 'Plus Jakarta Sans',
               fontSize: 16,
@@ -1261,7 +1262,7 @@ export const DEFAULT_SITE_PAGES: SitePage[] = [
             type: 'image',
             role: 'feature_image',
             src: GENERATED_IMAGES.speaking,
-            alt: 'EClub4U seminar and conversation coaching session',
+            alt: 'English Paradise seminar and conversation coaching session',
             styles: {
               width: '100%',
               height: '380px',

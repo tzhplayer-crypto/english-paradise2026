@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { BRAND_LOGO_DARK, BRAND_LOGO_LIGHT, BRAND_NAME } from '../constants/branding';
 import { DEFAULT_NAV_ITEMS } from '../data/defaultSeed';
 import type { AppRoute, NavItemConfig, SkillModule } from '../types';
 
@@ -179,13 +180,27 @@ export function Navbar() {
       className="sticky top-0 z-40 border-b border-[var(--theme-border)] bg-[var(--theme-nav-bg)]/95 backdrop-blur transition-colors duration-150"
     >
       <div className="max-w-[1280px] mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-3 sm:gap-6">
-        {/* Zone 1: Brand Wordmark */}
+        {/* Zone 1: Brand Logo & Wordmark */}
         <button
           type="button"
           onClick={() => go({ name: 'home' })}
-          className="font-display text-xl font-bold tracking-tight text-[var(--theme-text-primary)] whitespace-nowrap shrink-0 hover:opacity-85 transition-opacity"
+          className="flex items-center gap-2.5 font-display text-xl font-bold tracking-tight text-[var(--theme-text-primary)] whitespace-nowrap shrink-0 hover:opacity-85 transition-opacity"
         >
-          {siteSettings.brandName || 'EClub4U'}
+          <img
+            src={BRAND_LOGO_LIGHT}
+            alt=""
+            width={36}
+            height={36}
+            className="w-9 h-9 rounded-lg object-contain shrink-0 dark:hidden"
+          />
+          <img
+            src={BRAND_LOGO_DARK}
+            alt=""
+            width={36}
+            height={36}
+            className="w-9 h-9 rounded-lg object-contain shrink-0 hidden dark:block"
+          />
+          <span>{siteSettings.brandName || BRAND_NAME}</span>
         </button>
 
         {/* Zone 2: Dynamic Navigation Managed in Admin Dashboard */}
