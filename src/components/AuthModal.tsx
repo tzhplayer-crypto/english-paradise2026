@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { getAuthErrorMessage } from '../firebase';
 
 export function AuthModal() {
   const { authModalOpen, setAuthModalOpen, signIn, signInWithEmail, registerWithEmail } = useApp();
@@ -19,7 +20,7 @@ export function AuthModal() {
     try {
       await signIn();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to complete Google sign-in.');
+      setError(getAuthErrorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -45,14 +46,7 @@ export function AuthModal() {
         await signInWithEmail(email, password);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('operation-not-allowed') || msg.includes('OPERATION_NOT_ALLOWED')) {
-        setError(
-          'Email/Password sign-in is not enabled in Firebase Authentication yet. Please use "Continue with Google" below, or enable Email/Password in Firebase Console -> Authentication -> Sign-in method.'
-        );
-      } else {
-        setError(msg || 'Authentication failed. Check your credentials.');
-      }
+      setError(getAuthErrorMessage(err));
     } finally {
       setBusy(false);
     }

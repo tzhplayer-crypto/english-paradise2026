@@ -13,6 +13,7 @@ on:
       - 'firebase-applet-config.json'
       - 'package.json'
       - 'bun.lock'
+      - 'worker/frontendProxy.ts'
       - 'wrangler.frontend.jsonc'
       - '.github/workflows/deploy-frontend-worker.yml'
 
@@ -59,8 +60,8 @@ jobs:
               console.error('Expected wrangler.frontend.jsonc name to be english-paradise, got:', cfg.name);
               process.exit(1);
             }
-            if (cfg.main) {
-              console.error('Frontend config must not define a Worker script entrypoint (main).');
+            if (cfg.main && cfg.main !== 'worker/frontendProxy.ts') {
+              console.error('Frontend config main must be omitted or worker/frontendProxy.ts, got:', cfg.main);
               process.exit(1);
             }
             if (cfg.durable_objects) {
@@ -71,7 +72,7 @@ jobs:
               console.error('Frontend config must serve ./dist with single-page-application routing.');
               process.exit(1);
             }
-            console.log('Verified wrangler.frontend.jsonc targets english-paradise (static assets only).');
+            console.log('Verified wrangler.frontend.jsonc targets english-paradise (static assets + /__/auth proxy only).');
           "
 
       - name: Setup Node.js 24
@@ -86,6 +87,9 @@ jobs:
 
       - name: Install dependencies (frozen lockfile)
         run: bun install --frozen-lockfile
+
+      - name: Type-check frontend auth proxy Worker
+        run: bun run lint:worker
 
       - name: Build frontend production bundle (dist)
         env:

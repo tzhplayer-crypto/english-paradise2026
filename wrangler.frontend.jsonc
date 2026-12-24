@@ -1,15 +1,24 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "english-paradise",
+  "main": "worker/frontendProxy.ts",
   "compatibility_date": "2026-04-01",
   "observability": {
     "enabled": true
   },
-  // Pure static frontend Worker for English Paradise.
-  // Backend API requests are routed to `english-paradise-api` via VITE_API_BASE_URL.
-  // Do NOT add a Worker script entrypoint (`main`), Durable Objects, or backend API secrets here.
+  // Frontend Worker for English Paradise.
+  // Serves static assets from ./dist with SPA routing and proxies ONLY Firebase Auth's
+  // /__/auth/* and /__/firebase/init.json routes so Production can use first-party authDomain
+  // once https://english-paradise.tzhplayer6.workers.dev/__/auth/handler is allowlisted in Google Cloud.
+  // Backend API requests remain routed to `english-paradise-api` via VITE_API_BASE_URL.
+  // Do NOT add backend API routes, Durable Objects, or backend API secrets here.
   "assets": {
     "directory": "./dist",
-    "not_found_handling": "single-page-application"
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/__/auth/*",
+      "/__/firebase/init.json"
+    ]
   }
 }

@@ -46,11 +46,10 @@ import {
   type UploadScope,
 } from '../utils/mediaUpload';
 import { parseVideoSource } from '../utils/youtube';
-import { getApiBaseUrl, isBackendProtectedApiUrl, resolveApiUrl } from '../utils/apiClient';
+import { isBackendProtectedApiUrl, resolveApiUrl } from '../utils/apiClient';
 import { auth } from '../firebase';
 import { resolveEffectiveExpiryMs } from '../utils/membershipExpiry';
 import type {
-  AdminEmailDiagnostics,
   AdminIntegrationsStatus,
   AppNotification,
   ExerciseQuestion,
@@ -129,7 +128,6 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
   const [syncing, setSyncing] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState('');
-  const [gmailQueryError, setGmailQueryError] = useState('');
   const [toast, setToast] = useState('');
   const [toastTone, setToastTone] = useState<'success' | 'error'>('success');
 
@@ -144,29 +142,6 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
       setTab((prev) => (prev === 'writing' ? 'overview' : prev));
     }
   }, [isAdmin, initialTab]);
-
-  React.useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const gmailStatus = params.get('gmail');
-    const gmailErr = params.get('gmail_error');
-    if (gmailStatus === 'connected') {
-      setTab('integrations');
-      setGmailQueryError('');
-      setToast('Gmail API read & send permissions connected.');
-      params.delete('gmail');
-      const nextUrl =
-        window.location.pathname + (params.toString() ? `?${params.toString()}` : '');
-      window.history.replaceState({}, '', nextUrl);
-    } else if (gmailErr) {
-      setTab('integrations');
-      setGmailQueryError(gmailErr);
-      params.delete('gmail_error');
-      const nextUrl =
-        window.location.pathname + (params.toString() ? `?${params.toString()}` : '');
-      window.history.replaceState({}, '', nextUrl);
-    }
-  }, []);
 
   // Level Form
   const [levelForm, setLevelForm] = useState<LearningLevel>({
@@ -632,15 +607,14 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
             </button>
           </div>
 
-          <AdminIntegrationsStatusPanel onToast={showToast} initialGmailError={gmailQueryError} />
+          <AdminIntegrationsStatusPanel />
         </div>
       )}
 
       {/* TAB: ADMIN INTEGRATIONS */}
       {tab === 'integrations' && isAdmin && (
         <div className="space-y-6">
-          <AdminIntegrationsStatusPanel onToast={showToast} initialGmailError={gmailQueryError} />
-          <AdminEmailNotificationSettings onToast={showToast} />
+          <AdminIntegrationsStatusPanel />
         </div>
       )}
 
@@ -912,19 +886,12 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                           </div>
                         )}
                         {!s.telegramNotificationStatus && s.emailNotificationStatus === 'failed' && (
-                          <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 text-[11px] text-rose-800 dark:text-rose-200 flex flex-wrap items-center justify-between gap-2">
+                          <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 text-[11px] text-rose-800 dark:text-rose-200">
                             <span className="min-w-0 break-words">
                               <strong>Gmail Delivery Failed:</strong>{' '}
                               {s.emailNotificationError ||
                                 'Email could not be delivered via Gmail API.'}
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => setTab('integrations')}
-                              className="px-2.5 py-1 rounded bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-700 text-rose-800 dark:text-rose-200 font-semibold hover:opacity-90 shrink-0"
-                            >
-                              Check Gmail Integrations
-                            </button>
                           </div>
                         )}
 
@@ -2411,9 +2378,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
             />
           </div>
 
-          <AdminIntegrationsStatusPanel onToast={showToast} initialGmailError={gmailQueryError} />
-
-          <AdminEmailNotificationSettings onToast={showToast} />
+          <AdminIntegrationsStatusPanel />
 
           <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-4 sm:p-6 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2566,7 +2531,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
           </div>
 
           <div className="xl:col-span-12">
-            <AdminIntegrationsStatusPanel onToast={showToast} initialGmailError={gmailQueryError} />
+            <AdminIntegrationsStatusPanel />
           </div>
         </div>
       )}
@@ -4065,475 +4030,19 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
   );
 }
 
-function AdminEmailNotificationSettings({ onToast }: { onToast: (msg: string) => void }) {
-  const { firebaseUser, isAdmin } = useApp();
-  const [loading, setLoading] = useState(true);
-  const [notificationEmail, setNotificationEmail] = useState('');
-  const [enabled, setEnabled] = useState(true);
-  const [diagnostics, setDiagnostics] = useState<AdminEmailDiagnostics | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
-  const [statusFeedback, setStatusFeedback] = useState<{
-    ok: boolean;
-    message: string;
-    missingEnvVars?: string[];
-    setupSteps?: string[];
-  } | null>(null);
-
-  const loadSettings = React.useCallback(async () => {
-    if (!firebaseUser || !isAdmin) return;
-    setLoading(true);
-    try {
-      const token = await firebaseUser.getIdToken();
-      const res = await fetch(resolveApiUrl('/api/admin/email-settings'), {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.error || 'Unable to load admin email settings.');
-      }
-      const diag = data as AdminEmailDiagnostics;
-      setDiagnostics(diag);
-      setNotificationEmail(diag.adminNotificationEmail || '');
-      setEnabled(diag.enabled !== false);
-    } catch (err) {
-      setStatusFeedback({
-        ok: false,
-        message: err instanceof Error ? err.message : 'Unable to load admin email settings.',
-      });
-    } finally {
-      setLoading(false);
-    }
-  }, [firebaseUser, isAdmin]);
-
-  React.useEffect(() => {
-    loadSettings();
-  }, [loadSettings]);
-
-  if (!isAdmin || !firebaseUser) return null;
-
-  const handleSave = async () => {
-    setStatusFeedback(null);
-    setSaving(true);
-    try {
-      const token = await firebaseUser.getIdToken();
-      const res = await fetch(resolveApiUrl('/api/admin/email-settings'), {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          notificationEmail: notificationEmail.trim(),
-          enabled,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.error || 'Unable to save admin notification email.');
-      }
-      const diag = data as AdminEmailDiagnostics;
-      setDiagnostics(diag);
-      setNotificationEmail(diag.adminNotificationEmail || notificationEmail.trim());
-      setEnabled(diag.enabled !== false);
-      onToast(`Saved Admin Gmail recipient: ${diag.adminNotificationEmail}`);
-    } catch (err) {
-      setStatusFeedback({
-        ok: false,
-        message: err instanceof Error ? err.message : 'Unable to save notification email settings.',
-      });
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleSendTestEmail = async () => {
-    setStatusFeedback(null);
-    setTesting(true);
-    try {
-      const token = await firebaseUser.getIdToken();
-      const res = await fetch(resolveApiUrl('/api/admin/email-settings/test'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          notificationEmail: notificationEmail.trim(),
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.ok) {
-        setStatusFeedback({
-          ok: false,
-          message:
-            data?.error ||
-            'Unable to send test notification email. Check email service configuration below.',
-          missingEnvVars: Array.isArray(data?.missingEnvVars) ? data.missingEnvVars : undefined,
-          setupSteps: Array.isArray(data?.setupSteps) ? data.setupSteps : undefined,
-        });
-        return;
-      }
-      setStatusFeedback({
-        ok: true,
-        message: `Test notification email with sample payment screenshot sent via Gmail API to ${data.recipient || notificationEmail.trim()}${data.emailId ? ` (Gmail Message ID: ${data.emailId})` : ''}. Check your Gmail inbox.`,
-      });
-    } catch (err) {
-      setStatusFeedback({
-        ok: false,
-        message: err instanceof Error ? err.message : 'Unable to send test notification email.',
-      });
-    } finally {
-      setTesting(false);
-    }
-  };
-
-  return (
-    <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-4 sm:p-6 space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-semibold text-[var(--theme-text-primary)]">
-            Admin Gmail Payment Notification Settings
-          </h2>
-          <p className="text-xs text-[var(--theme-text-secondary)] mt-0.5">
-            Receive student membership payment details and attached transfer screenshots directly in your Admin Gmail inbox via Gmail API (processed in memory with zero disk, R2, or Firebase storage).
-          </p>
-        </div>
-        {diagnostics && (
-          <span
-            className={`px-2.5 py-1 rounded-lg text-xs font-semibold border shrink-0 ${
-              diagnostics.gmailSendConfigured
-                ? 'bg-emerald-50 dark:bg-emerald-950/45 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70'
-                : 'bg-amber-50 dark:bg-amber-950/45 text-amber-800 dark:text-amber-200 border-amber-200 dark:border-amber-800/70'
-            }`}
-          >
-            {diagnostics.gmailSendConfigured
-              ? 'Gmail API Send Ready'
-              : diagnostics.gmailReconnectRequired
-                ? 'Reconnect Gmail Required'
-                : 'Gmail OAuth Required'}
-          </span>
-        )}
-      </div>
-
-      {loading ? (
-        <div className="text-xs text-[var(--theme-text-secondary)] py-2">
-          Checking Gmail API delivery configuration...
-        </div>
-      ) : (
-        <div className="p-4 sm:p-5 rounded-xl bg-[var(--theme-hover-bg)] border border-[var(--theme-border)] space-y-4 text-xs">
-          {diagnostics && !diagnostics.gmailSendConfigured && (
-            <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/45 border border-amber-200 dark:border-amber-800/70 text-amber-950 dark:text-amber-100 space-y-1.5">
-              <div className="font-semibold flex items-center gap-1.5">
-                <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
-                <span>
-                  {diagnostics.gmailReconnectRequired
-                    ? 'Gmail reconnection required — missing gmail.send permission'
-                    : `Direct Gmail delivery is not active yet — ${diagnostics.missingEnvVars.join(', ') || 'Connect Gmail in Integrations'}`}
-                </span>
-              </div>
-              {diagnostics.setupSteps.length > 0 && (
-                <ul className="list-disc pl-5 space-y-1 text-[11px] leading-relaxed">
-                  {diagnostics.setupSteps.map((step, idx) => (
-                    <li key={idx}>{step}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-            <div>
-              <label
-                htmlFor="admin-notif-email"
-                className="block font-semibold text-[var(--theme-text-primary)] mb-1"
-              >
-                Admin Notification Gmail Address
-              </label>
-              <input
-                id="admin-notif-email"
-                type="email"
-                value={notificationEmail}
-                onChange={(e) => setNotificationEmail(e.target.value)}
-                placeholder="tzhplayer6@gmail.com"
-                className="w-full min-h-[42px] px-3 py-2 border border-[var(--theme-border)] rounded-lg bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] text-sm"
-              />
-            </div>
-
-            <div className="flex flex-col justify-between gap-2">
-              <span className="block font-semibold text-[var(--theme-text-primary)]">
-                Delivery Preferences
-              </span>
-              <label className="min-h-[42px] px-3 py-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-card-bg)] inline-flex items-center gap-2.5 cursor-pointer text-[var(--theme-text-primary)] font-semibold">
-                <input
-                  type="checkbox"
-                  checked={enabled}
-                  onChange={(e) => setEnabled(e.target.checked)}
-                  className="rounded"
-                />
-                <span>Send Gmail alerts with screenshot attachments for new payments</span>
-              </label>
-            </div>
-          </div>
-
-          {diagnostics && (
-            <div className="text-[11px] text-[var(--theme-text-secondary)] flex flex-wrap gap-x-4 gap-y-1">
-              <span>
-                Gmail Sender Account:{' '}
-                <span className="font-mono-tabular text-[var(--theme-text-primary)]">
-                  {diagnostics.connectedEmail || diagnostics.fromEmail}
-                </span>
-              </span>
-              <span>
-                gmail.send Permission:{' '}
-                <span
-                  className={`font-semibold ${
-                    diagnostics.gmailSendScopeGranted
-                      ? 'text-emerald-700 dark:text-emerald-300'
-                      : 'text-amber-700 dark:text-amber-300'
-                  }`}
-                >
-                  {diagnostics.gmailSendScopeGranted ? 'Granted' : 'Missing'}
-                </span>
-              </span>
-              <span>
-                Current Saved Recipient:{' '}
-                <span className="font-mono-tabular text-[var(--theme-text-primary)]">
-                  {diagnostics.adminNotificationEmail}
-                </span>
-              </span>
-            </div>
-          )}
-
-          {statusFeedback && (
-            <div
-              className={`p-3 rounded-lg border space-y-1.5 ${
-                statusFeedback.ok
-                  ? 'bg-emerald-50 dark:bg-emerald-950/45 border-emerald-200 dark:border-emerald-800/70 text-emerald-900 dark:text-emerald-100'
-                  : 'bg-rose-50 dark:bg-rose-950/45 border-rose-200 dark:border-rose-800/70 text-rose-900 dark:text-rose-100'
-              }`}
-            >
-              <div className="font-semibold">{statusFeedback.message}</div>
-              {statusFeedback.missingEnvVars && statusFeedback.missingEnvVars.length > 0 && (
-                <div className="text-[11px]">
-                  Missing: <span className="font-mono-tabular">{statusFeedback.missingEnvVars.join(', ')}</span>
-                </div>
-              )}
-              {statusFeedback.setupSteps && statusFeedback.setupSteps.length > 0 && (
-                <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
-                  {statusFeedback.setupSteps.map((step, i) => (
-                    <li key={i}>{step}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
-            <button
-              type="button"
-              disabled={testing || saving || !notificationEmail.trim()}
-              onClick={handleSendTestEmail}
-              className="min-h-[42px] px-4 py-2 border border-[var(--theme-border)] bg-[var(--theme-card-bg)] hover:bg-[var(--theme-page-bg)] text-[var(--theme-text-primary)] font-semibold rounded-lg inline-flex items-center gap-2 disabled:opacity-50"
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span>{testing ? 'Sending Test Email...' : 'Send Test Notification Email'}</span>
-            </button>
-            <button
-              type="button"
-              disabled={saving || testing || !notificationEmail.trim()}
-              onClick={handleSave}
-              className="min-h-[42px] px-5 py-2 bg-[var(--theme-button-bg)] hover:opacity-90 text-[var(--theme-button-text)] font-semibold rounded-lg inline-flex items-center gap-2 disabled:opacity-50"
-            >
-              <Mail className="w-3.5 h-3.5" />
-              <span>{saving ? 'Saving...' : 'Save Notification Email'}</span>
-            </button>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function AdminIntegrationsStatusPanel({
-  onToast,
-  initialGmailError = '',
-}: {
-  onToast: (msg: string) => void;
-  initialGmailError?: string;
-}) {
+function AdminIntegrationsStatusPanel() {
   const { firebaseUser, isAdmin } = useApp();
   const [loading, setLoading] = useState(true);
   const [statusData, setStatusData] = useState<AdminIntegrationsStatus | null>(null);
-  const [errorMsg, setErrorMsg] = useState(initialGmailError);
-  const [gmailCardError, setGmailCardError] = useState(initialGmailError);
-  const [oauthConnecting, setOauthConnecting] = useState(false);
-  const popupRef = React.useRef<Window | null>(null);
-  const popupPollTimerRef = React.useRef<number | null>(null);
+  const [errorMsg, setErrorMsg] = useState('');
 
-  React.useEffect(() => {
-    if (initialGmailError) {
-      setErrorMsg(initialGmailError);
-      setGmailCardError(initialGmailError);
-    }
-  }, [initialGmailError]);
-
-  React.useEffect(() => {
-    return () => {
-      if (popupPollTimerRef.current !== null) {
-        window.clearInterval(popupPollTimerRef.current);
-        popupPollTimerRef.current = null;
-      }
-    };
-  }, []);
-
-  const loadStatus = React.useCallback(
-    async (options?: { preserveError?: boolean }) => {
-      if (!firebaseUser || !isAdmin) return;
-      setLoading(true);
-      if (!options?.preserveError) {
-        setErrorMsg('');
-        setGmailCardError('');
-      }
-      try {
-        const token = await firebaseUser.getIdToken();
-        const res = await fetch(resolveApiUrl('/api/admin/integrations/status'), {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: 'no-store',
-        });
-        const contentType = (res.headers.get('content-type') || '').toLowerCase();
-        if (!contentType.includes('application/json')) {
-          throw new Error(
-            res.status === 404
-              ? 'Integration status endpoint returned 404. Please refresh or open the Development App URL.'
-              : `Unexpected response (HTTP ${res.status}) while checking integration status.`
-          );
-        }
-        const data = (await res.json().catch(() => ({}))) as Partial<AdminIntegrationsStatus> & {
-          error?: string;
-        };
-        if (!res.ok) {
-          throw new Error(data?.error || 'Unable to load integration status.');
-        }
-        const typedData = data as AdminIntegrationsStatus;
-        setStatusData(typedData);
-        if (typedData.gmail?.readyToSend && typedData.gmail?.readyToRead) {
-          setErrorMsg('');
-          setGmailCardError('');
-        } else if (typedData.gmail?.lastOAuthError?.error) {
-          const serverOAuthError = typedData.gmail.lastOAuthError.error;
-          setErrorMsg(serverOAuthError);
-          setGmailCardError(serverOAuthError);
-        }
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Unable to load integration status.');
-      } finally {
-        setLoading(false);
-      }
-    },
-    [firebaseUser, isAdmin]
-  );
-
-  React.useEffect(() => {
-    loadStatus({ preserveError: Boolean(initialGmailError) });
-  }, [loadStatus, initialGmailError]);
-
-  React.useEffect(() => {
-    const applyOAuthPayload = (
-      payload: { type?: string; provider?: string; error?: string } | null
-    ) => {
-      if (!payload || payload.provider !== 'gmail') return;
-      if (popupPollTimerRef.current !== null) {
-        window.clearInterval(popupPollTimerRef.current);
-        popupPollTimerRef.current = null;
-      }
-      if (payload.type === 'OAUTH_AUTH_SUCCESS') {
-        setOauthConnecting(false);
-        setErrorMsg('');
-        setGmailCardError('');
-        onToast('Gmail API read & send permissions connected.');
-        loadStatus();
-      } else if (payload.type === 'OAUTH_AUTH_ERROR') {
-        const msg = payload.error || 'Gmail OAuth authorization failed.';
-        setOauthConnecting(false);
-        setErrorMsg(msg);
-        setGmailCardError(msg);
-      }
-    };
-
-    const handleMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      if (popupRef.current && event.source && event.source !== popupRef.current) return;
-      applyOAuthPayload(event.data as { type?: string; provider?: string; error?: string } | null);
-    };
-
-    window.addEventListener('message', handleMessage);
-
-    let bc: BroadcastChannel | null = null;
-    try {
-      if (typeof BroadcastChannel !== 'undefined') {
-        bc = new BroadcastChannel('eclub4u_gmail_oauth');
-        bc.onmessage = (event) => {
-          applyOAuthPayload(
-            event.data as { type?: string; provider?: string; error?: string } | null
-          );
-        };
-      }
-    } catch {
-      bc = null;
-    }
-
-    return () => {
-      window.removeEventListener('message', handleMessage);
-      if (bc) {
-        try {
-          bc.close();
-        } catch {
-          // Ignore
-        }
-      }
-    };
-  }, [loadStatus, onToast]);
-
-  const handleConnectGmail = async () => {
-    if (!firebaseUser) return;
+  const loadStatus = React.useCallback(async () => {
+    if (!firebaseUser || !isAdmin) return;
+    setLoading(true);
     setErrorMsg('');
-    setGmailCardError('');
-
-    // Open popup synchronously inside user click gesture so Chrome Incognito & Edge never block it after async fetch
-    const width = 600;
-    const height = 720;
-    const left = Math.max(0, Math.round((window.screen?.width || 1200) / 2 - width / 2));
-    const top = Math.max(0, Math.round((window.screen?.height || 800) / 2 - height / 2));
-    const authWin = window.open(
-      'about:blank',
-      'eclub4u_gmail_oauth',
-      `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes`
-    );
-
-    if (!authWin) {
-      setOauthConnecting(false);
-      const blockedMsg =
-        'Popup blocked by your browser. Please allow popups for this site in Chrome/Incognito/Edge settings and click Reconnect Gmail again.';
-      setErrorMsg(blockedMsg);
-      setGmailCardError(blockedMsg);
-      return;
-    }
-
-    try {
-      authWin.document.title = 'Connecting Gmail — EClub4U';
-      authWin.document.body.innerHTML =
-        '<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#f8fafc;color:#0f172a;text-align:center;padding:24px;"><div><h2 style="margin:0 0 8px;font-size:18px;">Preparing Gmail Authorization...</h2><p style="margin:0;font-size:13px;color:#475569;">Please wait while we securely redirect you to Google.</p></div></div>';
-    } catch {
-      // Ignore cross-origin error if reusing an existing window handle
-    }
-
-    setOauthConnecting(true);
-    popupRef.current = authWin;
-
     try {
       const token = await firebaseUser.getIdToken();
-      const res = await fetch(resolveApiUrl('/api/admin/gmail/oauth/url'), {
+      const res = await fetch(resolveApiUrl('/api/admin/integrations/status'), {
         headers: { Authorization: `Bearer ${token}` },
         cache: 'no-store',
       });
@@ -4541,98 +4050,27 @@ function AdminIntegrationsStatusPanel({
       if (!contentType.includes('application/json')) {
         throw new Error(
           res.status === 404
-            ? 'Gmail OAuth endpoint returned 404. Please refresh or use the Development App URL.'
-            : `Unexpected non-JSON response (HTTP ${res.status}) while starting Gmail OAuth.`
+            ? 'Integration status endpoint returned 404. Please refresh or open the Development App URL.'
+            : `Unexpected response (HTTP ${res.status}) while checking integration status.`
         );
       }
-      const data = (await res.json().catch(() => ({}))) as {
-        url?: string;
-        startPath?: string;
+      const data = (await res.json().catch(() => ({}))) as Partial<AdminIntegrationsStatus> & {
         error?: string;
       };
-      const apiBaseUrl = getApiBaseUrl();
-      const hasCrossOriginApi = Boolean(apiBaseUrl);
-      const targetPathOrUrl = hasCrossOriginApi
-        ? data?.url || data?.startPath
-        : data?.startPath || data?.url;
-      if (!res.ok || !targetPathOrUrl) {
-        throw new Error(
-          data?.error || `Gmail OAuth initialization failed (HTTP ${res.status}).`
-        );
-      }
-
-      const resolutionBase = apiBaseUrl
-        ? new URL(apiBaseUrl, window.location.origin).toString()
-        : window.location.origin;
-      const expectedOrigin = new URL(resolutionBase).origin;
-      const resolved = new URL(targetPathOrUrl, resolutionBase);
-      if (
-        (resolved.protocol !== 'https:' && resolved.protocol !== 'http:') ||
-        resolved.origin !== expectedOrigin
-      ) {
-        throw new Error('Gmail OAuth URL did not match the expected API origin.');
-      }
-      const resolvedUrl = resolved.toString();
-      if (authWin.closed) {
-        throw new Error('The Gmail authorization window was closed before authorization could begin.');
-      }
-
-      try {
-        authWin.location.replace(resolvedUrl);
-      } catch {
-        authWin.location.href = resolvedUrl;
-      }
-
-      if (popupPollTimerRef.current !== null) {
-        window.clearInterval(popupPollTimerRef.current);
-      }
-      popupPollTimerRef.current = window.setInterval(() => {
-        if (authWin.closed) {
-          if (popupPollTimerRef.current !== null) {
-            window.clearInterval(popupPollTimerRef.current);
-            popupPollTimerRef.current = null;
-          }
-          popupRef.current = null;
-          setOauthConnecting(false);
-          loadStatus({ preserveError: true });
-        }
-      }, 600);
-    } catch (err) {
-      try {
-        if (!authWin.closed) authWin.close();
-      } catch {
-        // Ignore close errors
-      }
-      popupRef.current = null;
-      setOauthConnecting(false);
-      const msg = err instanceof Error ? err.message : 'Unable to start Gmail OAuth.';
-      setErrorMsg(msg);
-      setGmailCardError(msg);
-    }
-  };
-
-  const handleDisconnectGmail = async () => {
-    if (!firebaseUser) return;
-    try {
-      const token = await firebaseUser.getIdToken();
-      const res = await fetch(resolveApiUrl('/api/admin/gmail/oauth/disconnect'), {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
       if (!res.ok) {
-        const d = await res.json().catch(() => ({}));
-        throw new Error(d?.error || 'Unable to disconnect Gmail session.');
+        throw new Error(data?.error || 'Unable to load integration status.');
       }
-      setErrorMsg('');
-      setGmailCardError('');
-      onToast('Disconnected Gmail OAuth session.');
-      loadStatus();
+      setStatusData(data as AdminIntegrationsStatus);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to disconnect Gmail.';
-      setErrorMsg(msg);
-      setGmailCardError(msg);
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to load integration status.');
+    } finally {
+      setLoading(false);
     }
-  };
+  }, [firebaseUser, isAdmin]);
+
+  React.useEffect(() => {
+    loadStatus();
+  }, [loadStatus]);
 
   if (!isAdmin || !firebaseUser) return null;
 
@@ -4708,207 +4146,6 @@ function AdminIntegrationsStatusPanel({
               <div className="text-[11px] text-[var(--theme-text-secondary)]">
                 Optional later: <span className="font-mono-tabular">R2_ENABLED=true</span> with{' '}
                 <span className="font-mono-tabular">R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME</span>
-              </div>
-            )}
-          </div>
-
-          {/* 3. Direct Gmail Delivery (Resend Removed) */}
-          <div className="p-4 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-hover-bg)] space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 font-semibold text-[var(--theme-text-primary)]">
-                <Mail className="w-4 h-4 text-[var(--theme-accent)] shrink-0" />
-                <span>Direct Gmail Screenshot Delivery</span>
-              </div>
-              <span
-                className={`px-2 py-0.5 rounded-md font-semibold border ${
-                  statusData.resend.gmailSendConfigured
-                    ? 'bg-emerald-50 dark:bg-emerald-950/45 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70'
-                    : 'bg-amber-50 dark:bg-amber-950/45 text-amber-800 dark:text-amber-200 border-amber-200 dark:border-amber-800/70'
-                }`}
-              >
-                {statusData.resend.label}
-              </span>
-            </div>
-            <p className="text-[var(--theme-text-secondary)] leading-relaxed">
-              {statusData.resend.note}
-            </p>
-            <div className="text-[11px] text-[var(--theme-text-secondary)]">
-              Recipient:{' '}
-              <span className="font-mono-tabular text-[var(--theme-text-primary)]">
-                {statusData.resend.adminNotificationEmail}
-              </span>{' '}
-              · Resend dependency removed
-            </div>
-          </div>
-
-          {/* 4. Gmail API OAuth */}
-          <div className="p-4 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-hover-bg)] space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 font-semibold text-[var(--theme-text-primary)]">
-                <Link2 className="w-4 h-4 text-[var(--theme-accent)] shrink-0" />
-                <span>Gmail API OAuth (Read &amp; Send)</span>
-              </div>
-              <span
-                className={`px-2 py-0.5 rounded-md font-semibold border ${
-                  statusData.gmail.reconnectRequired
-                    ? 'bg-amber-50 dark:bg-amber-950/45 text-amber-800 dark:text-amber-200 border-amber-200 dark:border-amber-800/70'
-                    : statusData.gmail.readyToSend && statusData.gmail.readyToRead
-                      ? 'bg-emerald-50 dark:bg-emerald-950/45 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70'
-                      : statusData.gmail.status === 'ready_to_authorize'
-                        ? 'bg-blue-50 dark:bg-blue-950/45 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800/70'
-                        : 'bg-amber-50 dark:bg-amber-950/45 text-amber-800 dark:text-amber-200 border-amber-200 dark:border-amber-800/70'
-                }`}
-              >
-                {statusData.gmail.reconnectRequired
-                  ? 'Reconnect Required'
-                  : statusData.gmail.readyToSend && statusData.gmail.readyToRead
-                    ? 'Connected (Read & Send)'
-                    : statusData.gmail.status === 'ready_to_authorize'
-                      ? 'Ready to Connect'
-                      : 'Not Connected'}
-              </span>
-            </div>
-
-            <p className="text-[var(--theme-text-secondary)] leading-relaxed">
-              {statusData.gmail.note}
-            </p>
-
-            {statusData.gmail.reconnectRequired && (
-              <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/45 border border-amber-300 dark:border-amber-800/70 text-[11px] text-amber-950 dark:text-amber-100 flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
-                <span>
-                  Your current Gmail OAuth token lacks <span className="font-mono-tabular font-semibold">gmail.send</span> permission. Click <strong>Reconnect Gmail</strong> below so Google grants both <span className="font-mono-tabular">gmail.readonly</span> and <span className="font-mono-tabular">gmail.send</span>.
-                </span>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-lg p-2.5">
-              <div>
-                <span className="text-[var(--theme-text-secondary)]">Connected Account: </span>
-                <span className="font-semibold text-[var(--theme-text-primary)] break-all">
-                  {statusData.gmail.connectedEmail
-                    ? statusData.gmail.connectedEmail
-                    : statusData.gmail.oauthSessionConnected || statusData.gmail.refreshTokenEnvConfigured
-                      ? 'Authorized via server token'
-                      : 'Not connected yet'}
-                </span>
-              </div>
-              <div>
-                <span className="text-[var(--theme-text-secondary)]">Refresh Token: </span>
-                <span className="font-semibold text-[var(--theme-text-primary)]">
-                  {statusData.gmail.refreshTokenSavedServerSide
-                    ? 'Saved server-side'
-                    : statusData.gmail.refreshTokenEnvConfigured
-                      ? 'Set in server env'
-                      : 'Pending OAuth'}
-                </span>
-              </div>
-              <div>
-                <span className="text-[var(--theme-text-secondary)]">Read-Only Scope: </span>
-                <span
-                  className={`font-semibold ${
-                    statusData.gmail.readScopeGranted
-                      ? 'text-emerald-700 dark:text-emerald-300'
-                      : 'text-amber-700 dark:text-amber-300'
-                  }`}
-                >
-                  {statusData.gmail.readScopeGranted ? 'Granted' : 'Missing'}
-                </span>
-              </div>
-              <div>
-                <span className="text-[var(--theme-text-secondary)]">Send Scope (gmail.send): </span>
-                <span
-                  className={`font-semibold ${
-                    statusData.gmail.sendScopeGranted
-                      ? 'text-emerald-700 dark:text-emerald-300'
-                      : 'text-amber-700 dark:text-amber-300'
-                  }`}
-                >
-                  {statusData.gmail.sendScopeGranted
-                    ? 'Granted'
-                    : statusData.gmail.reconnectRequired
-                      ? 'Missing — Reconnect Required'
-                      : 'Pending OAuth'}
-                </span>
-              </div>
-              <div>
-                <span className="text-[var(--theme-text-secondary)]">GMAIL_CLIENT_ID: </span>
-                <span
-                  className={`font-semibold ${
-                    statusData.gmail.clientIdConfigured
-                      ? 'text-emerald-700 dark:text-emerald-300'
-                      : 'text-amber-700 dark:text-amber-300'
-                  }`}
-                >
-                  {statusData.gmail.clientIdConfigured ? 'Loaded' : 'Missing'}
-                </span>
-              </div>
-              <div>
-                <span className="text-[var(--theme-text-secondary)]">GMAIL_CLIENT_SECRET: </span>
-                <span
-                  className={`font-semibold ${
-                    statusData.gmail.clientSecretConfigured
-                      ? 'text-emerald-700 dark:text-emerald-300'
-                      : 'text-amber-700 dark:text-amber-300'
-                  }`}
-                >
-                  {statusData.gmail.clientSecretConfigured ? 'Loaded' : 'Missing'}
-                </span>
-              </div>
-            </div>
-
-            <div className="space-y-1 text-[11px] text-[var(--theme-text-secondary)] break-all">
-              <div>
-                Required Scopes:{' '}
-                <span className="font-mono-tabular text-[var(--theme-text-primary)]">
-                  {statusData.gmail.scope}
-                </span>
-              </div>
-              <div>
-                Callback URI:{' '}
-                <span className="font-mono-tabular text-[var(--theme-text-primary)]">
-                  {statusData.gmail.redirectUri}
-                </span>
-              </div>
-            </div>
-
-            {gmailCardError && (
-              <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/45 border border-rose-300 dark:border-rose-800/70 text-[11px] text-rose-900 dark:text-rose-100">
-                {gmailCardError}
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <button
-                type="button"
-                disabled={oauthConnecting || !statusData.gmail.credentialsConfigured}
-                onClick={handleConnectGmail}
-                className="px-3.5 py-2 rounded-lg bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5"
-              >
-                <Link2 className="w-3.5 h-3.5" />
-                <span>
-                  {oauthConnecting
-                    ? 'Authorizing Gmail...'
-                    : statusData.gmail.oauthSessionConnected || statusData.gmail.readyToRead
-                      ? 'Reconnect Gmail'
-                      : 'Connect Gmail'}
-                </span>
-              </button>
-
-              {statusData.gmail.oauthSessionConnected && (
-                <button
-                  type="button"
-                  onClick={handleDisconnectGmail}
-                  className="px-3 py-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-card-bg)] text-[var(--theme-text-primary)] font-semibold hover:opacity-90"
-                >
-                  Disconnect Gmail
-                </button>
-              )}
-            </div>
-
-            {!statusData.gmail.credentialsConfigured && (
-              <div className="text-[11px] text-amber-800 dark:text-amber-200">
-                Backend environment has not received GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET yet. Apply both secrets in Settings &gt; Secrets and restart/refresh.
               </div>
             )}
           </div>

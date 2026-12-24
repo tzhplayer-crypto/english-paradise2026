@@ -12,6 +12,7 @@ import {
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 import bundledFirebaseConfig from '../firebase-applet-config.json';
+import { isAiStudioPreviewHost } from './utils/apiClient';
 
 function pickFirebaseValue(envValue: string | undefined, fallback: string): string {
   const trimmed = (envValue || '').trim();
@@ -31,12 +32,17 @@ function pickFirebaseValue(envValue: string | undefined, fallback: string): stri
   return trimmed;
 }
 
+const isPreviewRuntime =
+  typeof window !== 'undefined' && isAiStudioPreviewHost(window.location.hostname);
+
 const firebaseConfig = {
   apiKey: pickFirebaseValue(import.meta.env.VITE_FIREBASE_API_KEY, bundledFirebaseConfig.apiKey),
-  authDomain: pickFirebaseValue(
-    import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
-    bundledFirebaseConfig.authDomain
-  ),
+  authDomain: isPreviewRuntime
+    ? bundledFirebaseConfig.authDomain
+    : pickFirebaseValue(
+        import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+        bundledFirebaseConfig.authDomain
+      ),
   projectId: pickFirebaseValue(
     import.meta.env.VITE_FIREBASE_PROJECT_ID,
     bundledFirebaseConfig.projectId
@@ -128,6 +134,58 @@ export async function testConnection(): Promise<void> {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Please check your Firebase configuration.');
     }
+  }
+}
+
+export function getAuthErrorMessage(error: unknown): string {
+  const code =
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : '';
+  const rawMessage = error instanceof Error ? error.message : String(error || '');
+
+  switch (code) {
+    case 'auth/network-request-failed':
+      return 'Could not reach Google sign-in services from your current network (timeout or ISP block). Please check your connection, try a different network, or sign in with email and password.';
+    case 'auth/popup-blocked':
+      return 'Your browser blocked the Google sign-in window. Please allow popups for this site and click "Continue with Google" again.';
+    case 'auth/popup-closed-by-user':
+      return 'The Google sign-in window was closed before finishing. Please try again.';
+    case 'auth/cancelled-popup-request':
+      return 'Another sign-in window is already open. Please finish or close it first.';
+    case 'auth/unauthorized-domain':
+      return 'This website domain is not authorized for Google Sign-In yet. Please contact the administrator.';
+    case 'auth/web-storage-unsupported':
+      return 'Browser storage or cookies are blocked. Please enable cookies/site data for this site and try again.';
+    case 'auth/internal-error':
+      return 'Google Sign-In could not complete (the authentication service may be unreachable or interrupted on this network). Please try again shortly or use email and password.';
+    case 'auth/operation-not-supported-in-this-environment':
+      return 'Google Sign-In is not supported in this browser environment. Please open the website in Chrome, Safari, or Edge.';
+    case 'auth/operation-not-allowed':
+      return 'This sign-in method is not enabled in Firebase Authentication yet. Please use "Continue with Google" or contact the administrator.';
+    case 'auth/too-many-requests':
+      return 'Too many sign-in attempts. Please wait a few minutes and try again.';
+    case 'auth/user-disabled':
+      return 'This account has been disabled. Please contact the administrator.';
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'Incorrect email address or password. Please check your credentials and try again.';
+    case 'auth/email-already-in-use':
+      return 'An account with this email already exists. Switch to Login or continue with Google.';
+    case 'auth/weak-password':
+      return 'Please choose a stronger password with at least 6 characters.';
+    default:
+      if (rawMessage.includes('operation-not-allowed') || rawMessage.includes('OPERATION_NOT_ALLOWED')) {
+        return 'Email/Password sign-in is not enabled in Firebase Authentication yet. Please use "Continue with Google" below, or enable Email/Password in Firebase Console -> Authentication -> Sign-in method.';
+      }
+      if (rawMessage.includes('network-request-failed')) {
+        return 'Could not reach Google sign-in services from your current network (timeout or ISP block). Please check your connection, try a different network, or sign in with email and password.';
+      }
+      return rawMessage || 'Unable to complete sign-in. Please try again.';
   }
 }
 
