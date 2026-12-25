@@ -572,8 +572,8 @@ export async function sendWebPushNotification(
       category: payload.category,
       campaignId: payload.campaignId || '',
       tag: payload.tag || payload.campaignId || `ep-${Date.now()}`,
-      icon: payload.icon || '/icons/icon-192x192.png?v=ep20261224',
-      badge: payload.badge || '/icons/icon-192x192.png?v=ep20261224',
+      icon: payload.icon || '/icons/icon-192x192.png?v=ep20261225',
+      badge: payload.badge || '/icons/icon-192x192.png?v=ep20261225',
       timestamp: payload.timestamp || Date.now(),
     });
     bodyBytes = await encryptWebPushPayload(

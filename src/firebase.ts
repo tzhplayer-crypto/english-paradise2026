@@ -1,9 +1,12 @@
 import { initializeApp } from 'firebase/app';
 import {
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
+  type User,
 } from 'firebase/auth';
 import {
   doc,
@@ -14,11 +17,18 @@ import { getStorage } from 'firebase/storage';
 import bundledFirebaseConfig from '../firebase-applet-config.json';
 import { isAiStudioPreviewHost } from './utils/apiClient';
 
-function pickFirebaseValue(envValue: string | undefined, fallback: string): string {
-  const trimmed = (envValue || '').trim();
-  if (!trimmed) return fallback;
-  const upper = trimmed.toUpperCase();
-  if (
+export const GOOGLE_AUTH_TIMEOUT_MS = 25_000;
+
+export type GoogleSignInMode = 'popup' | 'redirect';
+
+export interface GoogleSignInResult {
+  mode: GoogleSignInMode;
+  user: User | null;
+}
+
+function isPlaceholderFirebaseValue(value: string): boolean {
+  const upper = value.toUpperCase();
+  return (
     upper.startsWith('YOUR_') ||
     upper.includes('YOUR_PROJECT_ID') ||
     upper.includes('YOUR_FIREBASE_') ||
@@ -26,44 +36,97 @@ function pickFirebaseValue(envValue: string | undefined, fallback: string): stri
     upper.startsWith('REPLACE_') ||
     upper === 'CHANGEME' ||
     (upper.startsWith('<') && upper.endsWith('>'))
-  ) {
-    return fallback;
-  }
+  );
+}
+
+function pickFirebaseValue(envValue: string | undefined, fallback: string): string {
+  const trimmed = (envValue || '').trim();
+  if (!trimmed || isPlaceholderFirebaseValue(trimmed)) return fallback;
   return trimmed;
+}
+
+/**
+ * Validates and resolves the Firebase Auth domain:
+ * - Always keeps bundled firebaseapp.com on AI Studio preview hosts.
+ * - Keeps bundled firebaseapp.com when VITE_FIREBASE_AUTH_DOMAIN is unset/invalid
+ *   so live Google Sign-In never breaks before Console allowlisting is completed.
+ * - Accepts a valid bare hostname (e.g. english-paradise.tzhplayer6.workers.dev)
+ *   for first-party proxy deployments once allowlisted in Firebase & Google Cloud Console.
+ */
+export function resolveFirebaseAuthDomain(options: {
+  isPreviewRuntime: boolean;
+  envAuthDomain?: string;
+  fallbackAuthDomain: string;
+}): string {
+  if (options.isPreviewRuntime) return options.fallbackAuthDomain;
+  const raw = (options.envAuthDomain || '').trim();
+  if (!raw || isPlaceholderFirebaseValue(raw)) return options.fallbackAuthDomain;
+
+  const stripped = raw.replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase();
+  if (
+    !stripped ||
+    stripped.includes('/') ||
+    stripped.includes('?') ||
+    stripped.includes('#') ||
+    stripped.includes('@') ||
+    stripped.includes('*') ||
+    /\s/.test(stripped)
+  ) {
+    return options.fallbackAuthDomain;
+  }
+
+  const hostOnly = stripped.split(':')[0];
+  if (!/^[a-z0-9.-]+$/.test(hostOnly) || !hostOnly.includes('.')) {
+    return options.fallbackAuthDomain;
+  }
+  return stripped;
+}
+
+function readViteEnv(getter: () => string | undefined): string | undefined {
+  try {
+    return getter();
+  } catch {
+    return undefined;
+  }
 }
 
 const isPreviewRuntime =
   typeof window !== 'undefined' && isAiStudioPreviewHost(window.location.hostname);
 
 const firebaseConfig = {
-  apiKey: pickFirebaseValue(import.meta.env.VITE_FIREBASE_API_KEY, bundledFirebaseConfig.apiKey),
-  authDomain: isPreviewRuntime
-    ? bundledFirebaseConfig.authDomain
-    : pickFirebaseValue(
-        import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
-        bundledFirebaseConfig.authDomain
-      ),
+  apiKey: pickFirebaseValue(
+    readViteEnv(() => import.meta.env.VITE_FIREBASE_API_KEY),
+    bundledFirebaseConfig.apiKey
+  ),
+  authDomain: resolveFirebaseAuthDomain({
+    isPreviewRuntime,
+    envAuthDomain: readViteEnv(() => import.meta.env.VITE_FIREBASE_AUTH_DOMAIN),
+    fallbackAuthDomain: bundledFirebaseConfig.authDomain,
+  }),
   projectId: pickFirebaseValue(
-    import.meta.env.VITE_FIREBASE_PROJECT_ID,
+    readViteEnv(() => import.meta.env.VITE_FIREBASE_PROJECT_ID),
     bundledFirebaseConfig.projectId
   ),
   storageBucket: pickFirebaseValue(
-    import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+    readViteEnv(() => import.meta.env.VITE_FIREBASE_STORAGE_BUCKET),
     bundledFirebaseConfig.storageBucket
   ),
   messagingSenderId: pickFirebaseValue(
-    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+    readViteEnv(() => import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID),
     bundledFirebaseConfig.messagingSenderId
   ),
-  appId: pickFirebaseValue(import.meta.env.VITE_FIREBASE_APP_ID, bundledFirebaseConfig.appId),
+  appId: pickFirebaseValue(
+    readViteEnv(() => import.meta.env.VITE_FIREBASE_APP_ID),
+    bundledFirebaseConfig.appId
+  ),
   measurementId: pickFirebaseValue(
-    import.meta.env.VITE_FIREBASE_MEASUREMENT_ID,
+    readViteEnv(() => import.meta.env.VITE_FIREBASE_MEASUREMENT_ID),
     bundledFirebaseConfig.measurementId
   ),
 };
 
 const firestoreDatabaseId = pickFirebaseValue(
-  import.meta.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID,
+  readViteEnv(() => import.meta.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID),
   bundledFirebaseConfig.firestoreDatabaseId
 );
 
@@ -72,6 +135,7 @@ export const db = getFirestore(app, firestoreDatabaseId);
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 export const FIREBASE_STORAGE_BUCKET = firebaseConfig.storageBucket || '';
+export const FIREBASE_AUTH_DOMAIN = firebaseConfig.authDomain || '';
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -137,23 +201,65 @@ export async function testConnection(): Promise<void> {
   }
 }
 
-export function getAuthErrorMessage(error: unknown): string {
-  const code =
-    typeof error === 'object' &&
+export function shouldPreferRedirectAuth(userAgent?: string, isStandalone?: boolean): boolean {
+  const ua =
+    typeof userAgent === 'string'
+      ? userAgent
+      : typeof navigator !== 'undefined'
+        ? navigator.userAgent || ''
+        : '';
+  const standalone =
+    typeof isStandalone === 'boolean'
+      ? isStandalone
+      : typeof window !== 'undefined'
+        ? Boolean(
+            (window.navigator as Navigator & { standalone?: boolean }).standalone ||
+              window.matchMedia?.('(display-mode: standalone)').matches
+          )
+        : false;
+
+  const isIOS = /iPad|iPhone|iPod/i.test(ua);
+  const isEmbeddedWebView = /FBAN|FBAV|Instagram|Line\/|MicroMessenger|Telegram|Twitter/i.test(ua);
+  return (isIOS && standalone) || isEmbeddedWebView;
+}
+
+export function getAuthErrorCode(error: unknown): string {
+  return typeof error === 'object' &&
     error !== null &&
     'code' in error &&
     typeof (error as { code?: unknown }).code === 'string'
-      ? (error as { code: string }).code
-      : '';
+    ? (error as { code: string }).code
+    : '';
+}
+
+export function isRecoverableWithRedirectError(error: unknown): boolean {
+  const code = getAuthErrorCode(error);
+  return (
+    code === 'auth/popup-blocked' ||
+    code === 'auth/timeout' ||
+    code === 'auth/network-request-failed' ||
+    code === 'auth/internal-error' ||
+    code === 'auth/operation-not-supported-in-this-environment'
+  );
+}
+
+export function getAuthErrorMessage(error: unknown): string {
+  const code = getAuthErrorCode(error);
   const rawMessage = error instanceof Error ? error.message : String(error || '');
 
   switch (code) {
+    case 'auth/timeout':
+      return 'Google Sign-In took too long to respond on this network. Please retry, try "Use Redirect Sign-In", switch networks/VPN, or sign in with email and password.';
     case 'auth/network-request-failed':
-      return 'Could not reach Google sign-in services from your current network (timeout or ISP block). Please check your connection, try a different network, or sign in with email and password.';
+      return 'Could not reach Google sign-in services from your current network (timeout or ISP block). Try "Use Redirect Sign-In", switch networks, or sign in with email and password.';
     case 'auth/popup-blocked':
-      return 'Your browser blocked the Google sign-in window. Please allow popups for this site and click "Continue with Google" again.';
+      return 'Your browser blocked the Google sign-in window. Allow popups for this site or tap "Use Redirect Sign-In" below.';
     case 'auth/popup-closed-by-user':
       return 'The Google sign-in window was closed before finishing. Please try again.';
+    case 'auth/redirect-cancelled-by-user':
+      return 'Google redirect sign-in was cancelled before finishing. Please try again.';
+    case 'auth/redirect-operation-pending':
+      return 'A Google sign-in redirect is already in progress. Please wait a moment and try again.';
     case 'auth/cancelled-popup-request':
       return 'Another sign-in window is already open. Please finish or close it first.';
     case 'auth/unauthorized-domain':
@@ -161,9 +267,9 @@ export function getAuthErrorMessage(error: unknown): string {
     case 'auth/web-storage-unsupported':
       return 'Browser storage or cookies are blocked. Please enable cookies/site data for this site and try again.';
     case 'auth/internal-error':
-      return 'Google Sign-In could not complete (the authentication service may be unreachable or interrupted on this network). Please try again shortly or use email and password.';
+      return 'Google Sign-In could not complete (the authentication service may be unreachable or interrupted on this network). Try "Use Redirect Sign-In", retry shortly, or use email and password.';
     case 'auth/operation-not-supported-in-this-environment':
-      return 'Google Sign-In is not supported in this browser environment. Please open the website in Chrome, Safari, or Edge.';
+      return 'Google popup sign-in is not supported in this browser environment. Try "Use Redirect Sign-In" or open the website in Chrome, Safari, or Edge.';
     case 'auth/operation-not-allowed':
       return 'This sign-in method is not enabled in Firebase Authentication yet. Please use "Continue with Google" or contact the administrator.';
     case 'auth/too-many-requests':
@@ -183,14 +289,65 @@ export function getAuthErrorMessage(error: unknown): string {
         return 'Email/Password sign-in is not enabled in Firebase Authentication yet. Please use "Continue with Google" below, or enable Email/Password in Firebase Console -> Authentication -> Sign-in method.';
       }
       if (rawMessage.includes('network-request-failed')) {
-        return 'Could not reach Google sign-in services from your current network (timeout or ISP block). Please check your connection, try a different network, or sign in with email and password.';
+        return 'Could not reach Google sign-in services from your current network (timeout or ISP block). Try "Use Redirect Sign-In", switch networks, or sign in with email and password.';
       }
       return rawMessage || 'Unable to complete sign-in. Please try again.';
   }
 }
 
-export async function signInWithGoogle() {
-  return signInWithPopup(auth, googleProvider);
+let googleSignInInFlight: Promise<GoogleSignInResult> | null = null;
+
+export async function signInWithGoogle(options?: {
+  mode?: GoogleSignInMode;
+  timeoutMs?: number;
+}): Promise<GoogleSignInResult> {
+  if (googleSignInInFlight) {
+    return googleSignInInFlight;
+  }
+
+  const mode: GoogleSignInMode = options?.mode ?? 'popup';
+  const timeoutMs = options?.timeoutMs ?? GOOGLE_AUTH_TIMEOUT_MS;
+
+  const task = (async (): Promise<GoogleSignInResult> => {
+    if (mode === 'redirect') {
+      await signInWithRedirect(auth, googleProvider);
+      return { mode: 'redirect', user: null };
+    }
+
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutHandle = setTimeout(() => {
+        const timeoutErr = new Error('Google Sign-In timed out waiting for authentication response.') as Error & {
+          code: string;
+        };
+        timeoutErr.code = 'auth/timeout';
+        reject(timeoutErr);
+      }, timeoutMs);
+    });
+
+    try {
+      const credential = await Promise.race([
+        signInWithPopup(auth, googleProvider),
+        timeoutPromise,
+      ]);
+      return { mode: 'popup', user: credential.user };
+    } finally {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+      }
+    }
+  })();
+
+  googleSignInInFlight = task.finally(() => {
+    googleSignInInFlight = null;
+  });
+
+  return googleSignInInFlight;
+}
+
+export async function completeGoogleRedirectSignIn(): Promise<User | null> {
+  const result = await getRedirectResult(auth);
+  return result?.user ?? null;
 }
 
 export async function signOutUser() {

@@ -209,7 +209,7 @@ export function Navbar() {
           onClick={() => go({ name: 'home' })}
           className="flex items-center gap-2.5 font-display text-xl font-bold tracking-tight text-[var(--theme-text-primary)] whitespace-nowrap shrink-0 hover:opacity-85 transition-opacity"
         >
-          <BrandLogo className="w-9 h-9 rounded-lg object-contain shrink-0" />
+          <BrandLogo className="w-10 h-10 object-contain bg-transparent shrink-0" width={40} height={40} />
           <span>{siteSettings.brandName || BRAND_NAME}</span>
         </button>
 

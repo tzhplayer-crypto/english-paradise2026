@@ -94,7 +94,7 @@ const PUSH_SENT_DEDUPE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const MAX_TITLE_LEN = 80;
 const MAX_MESSAGE_LEN = 240;
 const MAX_DEST_URL_LEN = 200;
-const PUSH_ICON_URL = '/icons/icon-192x192.png?v=ep20261224';
+const PUSH_ICON_URL = '/icons/icon-192x192.png?v=ep20261225';
 
 async function fsListAllDocs<T>(
   env: WorkerEnv,

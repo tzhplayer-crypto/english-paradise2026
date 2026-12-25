@@ -347,7 +347,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
       <main className="max-w-[560px] mx-auto px-4 sm:px-6 py-12 sm:py-20">
         <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-6 sm:p-8 text-center space-y-4">
           <div className="flex justify-center">
-            <BrandLogo className="w-12 h-12 rounded-xl object-contain" width={48} height={48} />
+            <BrandLogo className="w-14 h-14 object-contain bg-transparent" width={56} height={56} />
           </div>
           <p className="text-xs font-semibold text-[var(--theme-accent)]">Protected Management Console</p>
           <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[var(--theme-text-primary)]">
@@ -357,14 +357,35 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
             Sign in with the authorized Google administrator account to manage English Paradise navigation, sections, lessons, and membership verifications.
           </p>
           {authError && (
-            <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/45 border border-rose-200 dark:border-rose-800/70 text-xs text-rose-700 dark:text-rose-200">
-              {authError}
+            <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/45 border border-rose-200 dark:border-rose-800/70 text-xs text-rose-700 dark:text-rose-200 space-y-2">
+              <p>{authError}</p>
+              <button
+                type="button"
+                disabled={signingIn}
+                onClick={async () => {
+                  setSigningIn(true);
+                  setAuthError('');
+                  try {
+                    await signIn('redirect');
+                  } catch (err) {
+                    setAuthError(
+                      err instanceof Error ? err.message : 'Unable to start Google redirect sign-in.'
+                    );
+                  } finally {
+                    setSigningIn(false);
+                  }
+                }}
+                className="px-3 py-1.5 rounded-md bg-[#0F2342] dark:bg-amber-600 text-white text-[11px] font-semibold hover:opacity-90 disabled:opacity-60"
+              >
+                Use Redirect Sign-In
+              </button>
             </div>
           )}
           <button
             type="button"
             disabled={signingIn}
             onClick={async () => {
+              if (signingIn) return;
               setSigningIn(true);
               setAuthError('');
               try {
@@ -495,7 +516,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
       {/* Top Admin Header with Dedicated EDIT WEBSITE Button */}
       <div className="bg-[#0F2342] dark:bg-[#111C33] dark:border dark:border-[var(--theme-border)] text-white rounded-2xl p-5 sm:p-8 flex flex-col lg:flex-row lg:items-center justify-between gap-5 sm:gap-6">
         <div className="flex items-start gap-4">
-          <BrandLogo className="w-11 h-11 rounded-xl object-contain shrink-0 mt-0.5" width={44} height={44} />
+          <BrandLogo surface="dark" className="w-12 h-12 object-contain bg-transparent shrink-0 mt-0.5" width={48} height={48} />
           <div>
             <p className="text-xs font-semibold text-amber-400 mb-1">
               {isAdmin ? 'Administrator & Visual CMS' : 'Teacher Review Console'}

@@ -24,3 +24,14 @@
 
 /assets/branding/*
   Cache-Control: public, max-age=3600, must-revalidate
+
+/assets/aistudio/*
+  Cache-Control: public, max-age=3600, must-revalidate
+
+/__/auth/*
+  Cache-Control: no-store, no-cache, must-revalidate
+  Pragma: no-cache
+
+/__/firebase/init.json
+  Cache-Control: no-store, no-cache, must-revalidate
+  Pragma: no-cache

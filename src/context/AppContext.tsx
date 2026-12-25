@@ -27,12 +27,17 @@ import { BRAND_NAME } from '../constants/branding';
 import { resolveApiUrl } from '../utils/apiClient';
 import {
   auth,
+  completeGoogleRedirectSignIn,
   db,
+  getAuthErrorCode,
+  getAuthErrorMessage,
   handleFirestoreError,
   OperationType,
+  shouldPreferRedirectAuth,
   signInWithGoogle,
   signOutUser,
   testConnection,
+  type GoogleSignInMode,
 } from '../firebase';
 import {
   ALL_SKILL_MODULES,
@@ -107,11 +112,13 @@ interface AppContextValue {
   isTeacher: boolean;
   authModalOpen: boolean;
   setAuthModalOpen: (open: boolean) => void;
+  redirectAuthError: string | null;
+  clearRedirectAuthError: () => void;
   paymentModalOpen: boolean;
   setPaymentModalOpen: (open: boolean) => void;
   selectedPaymentPlanId: string | null;
   openPaymentModal: (plan?: MembershipPlan) => void;
-  signIn: () => Promise<void>;
+  signIn: (mode?: GoogleSignInMode) => Promise<void>;
   signInWithEmail: (email: string, password: string) => Promise<void>;
   registerWithEmail: (displayName: string, email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
@@ -644,6 +651,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [isAdminGrant, setIsAdminGrant] = useState(false);
   const [isTeacherGrant, setIsTeacherGrant] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [redirectAuthError, setRedirectAuthError] = useState<string | null>(null);
+  const clearRedirectAuthError = useCallback(() => setRedirectAuthError(null), []);
   const [paymentModalOpen, setPaymentModalOpen] = useState(false);
   const [selectedPaymentPlanId, setSelectedPaymentPlanId] = useState<string | null>(null);
 
@@ -1301,9 +1310,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [authReady, refreshUserAndAdminData]);
 
-  const signIn = useCallback(async () => {
-    await signInWithGoogle();
-    setAuthModalOpen(false);
+  useEffect(() => {
+    let active = true;
+    completeGoogleRedirectSignIn()
+      .then((redirectUser) => {
+        if (!active || !redirectUser) return;
+        setRedirectAuthError(null);
+        setAuthModalOpen(false);
+      })
+      .catch((error) => {
+        if (!active) return;
+        const code = getAuthErrorCode(error);
+        if (code === 'auth/no-auth-event') return;
+        console.warn('Google redirect sign-in returned an error:', error);
+        setRedirectAuthError(getAuthErrorMessage(error));
+        setAuthModalOpen(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const signIn = useCallback(async (mode?: GoogleSignInMode) => {
+    setRedirectAuthError(null);
+    const resolvedMode: GoogleSignInMode =
+      mode ?? (shouldPreferRedirectAuth() ? 'redirect' : 'popup');
+    const result = await signInWithGoogle({ mode: resolvedMode });
+    if (result.mode === 'popup' && result.user) {
+      setAuthModalOpen(false);
+    }
   }, []);
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
@@ -3111,6 +3146,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     isTeacher,
     authModalOpen,
     setAuthModalOpen,
+    redirectAuthError,
+    clearRedirectAuthError,
     paymentModalOpen,
     setPaymentModalOpen,
     selectedPaymentPlanId,

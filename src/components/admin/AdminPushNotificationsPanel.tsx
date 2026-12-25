@@ -673,7 +673,7 @@ export function AdminPushNotificationsPanel({
           <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-page-bg)] p-4 shadow-sm space-y-3">
             <div className="flex items-start gap-3">
               <img
-                src="/icons/icon-192x192.png?v=ep20261224"
+                src="/icons/icon-192x192.png?v=ep20261225"
                 alt="English Paradise notification icon"
                 className="w-10 h-10 rounded-lg border border-[var(--theme-border)] object-contain shrink-0 bg-white"
               />

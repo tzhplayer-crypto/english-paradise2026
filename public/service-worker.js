@@ -10,7 +10,7 @@
  */
 
 const LEGACY_CACHE_PREFIXES = ['eclub4u-', 'english-paradise-'];
-const DEFAULT_NOTIFICATION_ICON = '/icons/icon-192x192.png?v=ep20261224';
+const DEFAULT_NOTIFICATION_ICON = '/icons/icon-192x192.png?v=ep20261225';
 
 function sanitizeRelativeUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return '/';

@@ -21,7 +21,7 @@ export function Footer() {
       <div className="max-w-[1200px] mx-auto px-4 sm:px-6 py-12 sm:py-16 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-8 sm:gap-10">
         <div className="sm:col-span-2 lg:col-span-1 min-w-0">
           <div className="flex items-center gap-2.5 font-display text-xl font-bold text-white mb-3">
-            <BrandLogo className="w-9 h-9 rounded-lg object-contain shrink-0" />
+            <BrandLogo surface="dark" className="w-10 h-10 object-contain bg-transparent shrink-0" width={40} height={40} />
             <span>{siteSettings.brandName || BRAND_NAME}</span>
           </div>
           <p className="text-sm text-slate-300 leading-relaxed break-words">
