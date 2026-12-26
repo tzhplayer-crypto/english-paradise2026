@@ -25,6 +25,13 @@ import {
 import { isProfileExpired } from '../utils/membershipExpiry';
 import { BRAND_NAME } from '../constants/branding';
 import { resolveApiUrl } from '../utils/apiClient';
+import { checkForAppUpdate } from '../utils/appUpdater';
+import {
+  advanceStartupState,
+  createInitialStartupState,
+  setStartupError,
+  type StartupProgressState,
+} from '../utils/startupProgress';
 import {
   auth,
   completeGoogleRedirectSignIn,
@@ -56,9 +63,17 @@ import {
   DEFAULT_STARTER_PLAN,
   DEFAULT_THEME_CONFIG,
 } from '../data/defaultSeed';
+import {
+  BURMESE_CMS_DOC_ID,
+  createEmptyBurmeseStore,
+  isBurmeseCmsDoc,
+  parseBurmeseCmsDoc,
+  serializeBurmeseStoreToSitePage,
+} from '../i18n/burmeseCms';
 import type {
   AppNotification,
   AppRoute,
+  BurmeseContentStore,
   ContactMessage,
   Course,
   LearningLevel,
@@ -124,6 +139,9 @@ interface AppContextValue {
   signOut: () => Promise<void>;
   loadingPublic: boolean;
   publicDataError: string | null;
+  startupProgress: StartupProgressState;
+  retryStartup: () => void;
+  continueOfflineStartup: () => void;
   levels: LearningLevel[];
   courses: Course[];
   lessonPreviews: LessonPreview[];
@@ -131,6 +149,7 @@ interface AppContextValue {
   fetchProtectedLesson: (lessonId: string) => Promise<Lesson>;
   downloadLessonWorksheet: (lessonId: string, filenameHint?: string) => Promise<void>;
   sitePages: SitePage[];
+  burmeseContent: BurmeseContentStore;
   mediaItems: MediaItem[];
   membershipPlans: MembershipPlan[];
   lifetimePlan: MembershipPlan;
@@ -151,6 +170,7 @@ interface AppContextValue {
   refreshUserAndAdminData: () => Promise<void>;
   syncDefaultsToDatabase: () => Promise<void>;
   saveSitePage: (page: SitePage) => Promise<void>;
+  saveBurmeseContent: (store: BurmeseContentStore) => Promise<void>;
   deleteSitePage: (pageId: string) => Promise<void>;
   saveCourse: (course: Course) => Promise<void>;
   deleteCourse: (courseId: string) => Promise<void>;
@@ -229,13 +249,16 @@ interface AppContextValue {
   requestLifetimeMembership: (plan: MembershipPlan, paymentReference?: string) => Promise<void>;
   submitLifetimePayment: (payload: {
     plan: MembershipPlan;
-    fullName: string;
-    email: string;
+    fullName?: string;
+    email?: string;
     transactionId?: string;
-    paymentDate: string;
+    paymentDate?: string;
     screenshotFile?: File;
     screenshotUrl?: string;
     paymentMethod?: string;
+    preferredLanguage?: 'en' | 'my';
+    idempotencyKey?: string;
+    onProgress?: (stage: 'uploading' | 'submitting' | 'confirming') => void;
   }) => Promise<PaymentSubmissionResult>;
   retryPaymentNotificationEmail: (
     subscriptionId: string,
@@ -658,11 +681,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const [loadingPublic, setLoadingPublic] = useState(true);
   const [publicDataError, setPublicDataError] = useState<string | null>(null);
+  const [startupProgress, setStartupProgress] = useState<StartupProgressState>(() => {
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    return advanceStartupState(createInitialStartupState(isOffline), ['app_shell', 'firebase_init'], {
+      offline: isOffline,
+    });
+  });
+  const startupVersionDoneRef = useRef(false);
+  const [startupRetryTick, setStartupRetryTick] = useState(0);
   const [levels, setLevels] = useState<LearningLevel[]>(DEFAULT_LEVELS);
   const [courses, setCourses] = useState<Course[]>(DEFAULT_COURSES);
   const [lessonPreviews, setLessonPreviews] = useState<LessonPreview[]>(DEFAULT_LESSON_PREVIEWS);
   const [lessons, setLessons] = useState<Lesson[]>([]);
   const [sitePages, setSitePages] = useState<SitePage[]>(DEFAULT_SITE_PAGES);
+  const [burmeseContent, setBurmeseContent] = useState<BurmeseContentStore>(() =>
+    createEmptyBurmeseStore()
+  );
   const [mediaItems, setMediaItems] = useState<MediaItem[]>(DEFAULT_MEDIA_ITEMS);
   const [membershipPlans, setMembershipPlans] = useState<MembershipPlan[]>(DEFAULT_MEMBERSHIP_PLANS);
   const [siteSettings, setSiteSettings] = useState<SiteSettings>(() => {
@@ -911,12 +945,64 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    testConnection();
-  }, []);
+    let active = true;
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+    const runStartupChecks = async () => {
+      try {
+        const result = await checkForAppUpdate();
+        if (!active) return;
+        startupVersionDoneRef.current = true;
+        if (result.status === 'updating') {
+          // Reloading into the latest build; keep splash screen visible and do not report 100%
+          return;
+        }
+        setStartupProgress((prev) =>
+          advanceStartupState(prev, 'version_check', {
+            offline: result.status === 'offline' || isOffline,
+          })
+        );
+      } catch {
+        if (!active) return;
+        startupVersionDoneRef.current = true;
+        setStartupProgress((prev) => advanceStartupState(prev, 'version_check', { offline: isOffline }));
+      }
+    };
+
+    void runStartupChecks();
+    void testConnection();
+
+    // Watchdog prevents infinite splash loading if auth/network hangs indefinitely
+    const watchdog = window.setTimeout(() => {
+      if (!active) return;
+      setStartupProgress((prev) => {
+        if (prev.isReady || prev.error) return prev;
+        const nowOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+        if (nowOffline) {
+          return advanceStartupState(
+            prev,
+            ['version_check', 'auth_restored', 'config_loaded', 'catalog_loaded', 'ready'],
+            { offline: true, clearError: true }
+          );
+        }
+        return setStartupError(
+          prev,
+          'Startup is taking longer than expected. Please check your connection and tap Retry.',
+          false
+        );
+      });
+    }, 15_000);
+
+    return () => {
+      active = false;
+      window.clearTimeout(watchdog);
+    };
+  }, [startupRetryTick]);
 
   const refreshPublicData = useCallback(async () => {
     setLoadingPublic(true);
     setPublicDataError(null);
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
     try {
       const onlyPublished = !isAdmin;
 
@@ -939,14 +1025,33 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         ? query(collection(db, 'membershipPlans'), where('isPublished', '==', true), limit(20))
         : query(collection(db, 'membershipPlans'), limit(20));
 
-      const [lvSnap, cSnap, catSnap, pgSnap, mdSnap, plSnap, stSnap] = await Promise.all([
+      // Split into two real startup milestones: config/plans (10%) and catalog/pages/media (20%)
+      const configPromise = Promise.all([
+        getDocs(plansQ),
+        getDoc(doc(db, 'siteSettings', 'global')).catch(() => null),
+      ]).then((res) => {
+        setStartupProgress((prev) =>
+          advanceStartupState(prev, 'config_loaded', { offline: isOffline })
+        );
+        return res;
+      });
+
+      const catalogPromise = Promise.all([
         getDocs(levelsQ),
         getDocs(coursesQ),
         getDocs(catalogQ).catch(() => null),
         getDocs(pagesQ),
         getDocs(mediaQ),
-        getDocs(plansQ),
-        getDoc(doc(db, 'siteSettings', 'global')).catch(() => null),
+      ]).then((res) => {
+        setStartupProgress((prev) =>
+          advanceStartupState(prev, 'catalog_loaded', { offline: isOffline })
+        );
+        return res;
+      });
+
+      const [[plSnap, stSnap], [lvSnap, cSnap, catSnap, pgSnap, mdSnap]] = await Promise.all([
+        configPromise,
+        catalogPromise,
       ]);
 
       const remoteLevels = lvSnap.docs.map((d) => d.data() as LearningLevel);
@@ -961,7 +1066,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setLessonPreviews(
         mergeById(DEFAULT_LESSON_PREVIEWS, remoteCatalog).sort((a, b) => a.order - b.order)
       );
-      const normalizedRemotePages = remotePages.map(normalizePageBrandingAndSections);
+      const burmeseCmsDoc = remotePages.find(isBurmeseCmsDoc);
+      setBurmeseContent(burmeseCmsDoc ? parseBurmeseCmsDoc(burmeseCmsDoc) : createEmptyBurmeseStore());
+      const normalizedRemotePages = remotePages
+        .filter((p) => !isBurmeseCmsDoc(p))
+        .map(normalizePageBrandingAndSections);
       setSitePages(mergeById(DEFAULT_SITE_PAGES, normalizedRemotePages));
       setMediaItems(mergeById(DEFAULT_MEDIA_ITEMS, remoteMedia));
       setMembershipPlans(normalizeMembershipPlans(remotePlans, onlyPublished));
@@ -993,9 +1102,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     } catch (error) {
       console.warn('Public data load fallback active:', error);
-      setPublicDataError(
-        error instanceof Error ? error.message : 'Unable to load latest content from database.'
-      );
+      const message =
+        error instanceof Error ? error.message : 'Unable to load latest content from database.';
+      setPublicDataError(message);
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setStartupProgress((prev) =>
+          prev.isReady
+            ? prev
+            : advanceStartupState(prev, ['config_loaded', 'catalog_loaded'], { offline: true })
+        );
+      } else {
+        setStartupProgress((prev) =>
+          prev.isReady
+            ? prev
+            : setStartupError(
+                prev,
+                'Could not load the latest English Paradise content. Please check your connection and try again.',
+                false
+              )
+        );
+      }
     } finally {
       setLoadingPublic(false);
     }
@@ -1004,6 +1130,81 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     refreshPublicData();
   }, [refreshPublicData]);
+
+  useEffect(() => {
+    if (!authReady) return;
+    setStartupProgress((prev) =>
+      advanceStartupState(prev, 'auth_restored', {
+        offline: typeof navigator !== 'undefined' && navigator.onLine === false,
+      })
+    );
+  }, [authReady]);
+
+  useEffect(() => {
+    const c = startupProgress.completed;
+    if (
+      startupProgress.error ||
+      startupProgress.isReady ||
+      !c.app_shell ||
+      !c.version_check ||
+      !c.firebase_init ||
+      !c.auth_restored ||
+      !c.config_loaded ||
+      !c.catalog_loaded
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const finishReady = () => {
+      if (cancelled) return;
+      setStartupProgress((prev) => advanceStartupState(prev, 'ready'));
+    };
+
+    if (typeof document !== 'undefined' && 'fonts' in document && document.fonts?.ready) {
+      const cap = window.setTimeout(finishReady, 1_500);
+      document.fonts.ready
+        .catch(() => {})
+        .finally(() => {
+          window.clearTimeout(cap);
+          finishReady();
+        });
+      return () => {
+        cancelled = true;
+        window.clearTimeout(cap);
+      };
+    }
+
+    finishReady();
+    return () => {
+      cancelled = true;
+    };
+  }, [startupProgress.completed, startupProgress.error, startupProgress.isReady]);
+
+  const retryStartup = useCallback(() => {
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    startupVersionDoneRef.current = false;
+    setPublicDataError(null);
+    setStartupProgress((prev) =>
+      advanceStartupState(
+        createInitialStartupState(isOffline),
+        authReady ? ['app_shell', 'firebase_init', 'auth_restored'] : ['app_shell', 'firebase_init'],
+        { offline: isOffline, clearError: true }
+      )
+    );
+    setStartupRetryTick((n) => n + 1);
+    void refreshPublicData();
+  }, [authReady, refreshPublicData]);
+
+  const continueOfflineStartup = useCallback(() => {
+    setStartupProgress((prev) =>
+      advanceStartupState(
+        prev,
+        ['version_check', 'auth_restored', 'config_loaded', 'catalog_loaded', 'ready'],
+        { offline: true, clearError: true }
+      )
+    );
+  }, []);
 
   const fetchProtectedLesson = useCallback(
     async (lessonId: string): Promise<Lesson> => {
@@ -1512,6 +1713,36 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [firebaseUser]
+  );
+
+  const saveBurmeseContent = useCallback(
+    async (nextStore: BurmeseContentStore) => {
+      if (!isAdmin) {
+        throw new Error('Administrator permission is required to save Burmese content.');
+      }
+      const pathStr = `sitePages/${BURMESE_CMS_DOC_ID}`;
+      try {
+        const serialized = serializeBurmeseStoreToSitePage(nextStore, firebaseUser?.uid || 'admin');
+        const payload = stripUndefined({
+          ...serialized,
+          id: BURMESE_CMS_DOC_ID,
+          isPublished: true,
+          isSystemPage: true,
+          updatedBy: firebaseUser?.uid || 'admin',
+          updatedAt: serverTimestamp(),
+        });
+        await setDoc(doc(db, 'sitePages', BURMESE_CMS_DOC_ID), payload);
+        setBurmeseContent({
+          ...nextStore,
+          updatedAt: new Date().toISOString(),
+          updatedBy: firebaseUser?.uid || 'admin',
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, pathStr);
+        throw error;
+      }
+    },
+    [firebaseUser, isAdmin]
   );
 
   const deleteSitePage = useCallback(async (pageId: string) => {
@@ -2495,13 +2726,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const submitLifetimePayment = useCallback(
     async (payload: {
       plan: MembershipPlan;
-      fullName: string;
-      email: string;
+      fullName?: string;
+      email?: string;
       transactionId?: string;
-      paymentDate: string;
+      paymentDate?: string;
       screenshotFile?: File;
       screenshotUrl?: string;
       paymentMethod?: string;
+      preferredLanguage?: 'en' | 'my';
+      idempotencyKey?: string;
+      onProgress?: (stage: 'uploading' | 'submitting' | 'confirming') => void;
     }): Promise<PaymentSubmissionResult> => {
       if (!firebaseUser) {
         setAuthModalOpen(true);
@@ -2514,27 +2748,56 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const amount = Math.max(0, Number(payload.plan.priceAmount ?? 10000));
       const currency = (payload.plan.currency || 'MMK').slice(0, 16);
       const cleanTx = (payload.transactionId || '').trim().slice(0, 200);
+      const cleanPaymentDate = (payload.paymentDate || '').trim().slice(0, 40);
+      const cleanIdempotencyKey = (payload.idempotencyKey || '').trim().slice(0, 80);
+      const authenticatedFullName = (
+        firebaseUser.displayName ||
+        userProfile?.displayName ||
+        payload.fullName ||
+        ''
+      )
+        .trim()
+        .slice(0, 120);
+      const authenticatedEmail = (
+        firebaseUser.email ||
+        userProfile?.email ||
+        payload.email ||
+        ''
+      )
+        .trim()
+        .slice(0, 200);
 
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 35_000);
+      const timeoutId = window.setTimeout(() => controller.abort(), 65_000);
       let res: Response;
       try {
+        payload.onProgress?.(payload.screenshotFile ? 'uploading' : 'submitting');
         if (payload.screenshotFile) {
           const fd = new FormData();
-          fd.append('fullName', payload.fullName.trim().slice(0, 120));
-          fd.append('email', payload.email.trim().slice(0, 200));
+          if (authenticatedFullName) {
+            fd.append('fullName', authenticatedFullName);
+          }
+          if (authenticatedEmail) {
+            fd.append('email', authenticatedEmail);
+          }
           if (cleanTx) {
             fd.append('transactionId', cleanTx);
           }
-          fd.append('paymentDate', payload.paymentDate.trim().slice(0, 40));
+          if (cleanPaymentDate) {
+            fd.append('paymentDate', cleanPaymentDate);
+          }
           if (payload.paymentMethod) {
             fd.append('paymentMethod', payload.paymentMethod.trim().slice(0, 120));
           }
+          if (cleanIdempotencyKey) {
+            fd.append('idempotencyKey', cleanIdempotencyKey);
+          }
           fd.append('planId', planId);
-          fd.append('planName', planName);
-          fd.append('amount', String(amount));
-          fd.append('currency', currency);
+          if (payload.preferredLanguage === 'en' || payload.preferredLanguage === 'my') {
+            fd.append('preferredLanguage', payload.preferredLanguage);
+          }
           fd.append('screenshot', payload.screenshotFile);
+          payload.onProgress?.('submitting');
           res = await fetch(resolveApiUrl('/api/payments/submit'), {
             method: 'POST',
             headers: {
@@ -2544,6 +2807,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             signal: controller.signal,
           });
         } else {
+          payload.onProgress?.('submitting');
           res = await fetch(resolveApiUrl('/api/payments/submit'), {
             method: 'POST',
             headers: {
@@ -2551,24 +2815,78 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               Authorization: `Bearer ${token}`,
             },
             body: JSON.stringify({
-              fullName: payload.fullName.trim().slice(0, 120),
-              email: payload.email.trim().slice(0, 200),
+              ...(authenticatedFullName ? { fullName: authenticatedFullName } : {}),
+              ...(authenticatedEmail ? { email: authenticatedEmail } : {}),
               ...(cleanTx ? { transactionId: cleanTx } : {}),
-              paymentDate: payload.paymentDate.trim().slice(0, 40),
+              ...(cleanPaymentDate ? { paymentDate: cleanPaymentDate } : {}),
               screenshotUrl: (payload.screenshotUrl || '').trim().slice(0, 500),
               paymentMethod: (payload.paymentMethod || '').trim().slice(0, 120),
+              ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
+              ...(payload.preferredLanguage === 'en' || payload.preferredLanguage === 'my'
+                ? { preferredLanguage: payload.preferredLanguage }
+                : {}),
               planId,
-              planName,
-              amount,
-              currency,
             }),
             signal: controller.signal,
           });
         }
       } catch (fetchErr) {
         if (fetchErr instanceof DOMException && fetchErr.name === 'AbortError') {
+          payload.onProgress?.('confirming');
+          const statusController = new AbortController();
+          const statusTimeout = window.setTimeout(() => statusController.abort(), 8_000);
+          try {
+            const statusRes = await fetch(resolveApiUrl('/api/membership/status'), {
+              method: 'GET',
+              headers: {
+                Authorization: `Bearer ${token}`,
+              },
+              signal: statusController.signal,
+            });
+            if (statusRes.ok) {
+              const statusData = await statusRes.json().catch(() => ({}));
+              const recoveredSubId =
+                typeof statusData?.pendingSubscriptionId === 'string'
+                  ? statusData.pendingSubscriptionId.trim()
+                  : '';
+              if (recoveredSubId) {
+                setUserProfile((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        membershipStatus:
+                          (statusData.membershipStatus as MembershipStatus) || 'pending',
+                        pendingSubscriptionId: recoveredSubId,
+                      }
+                    : prev
+                );
+                void refreshUserAndAdminData().catch(() => {});
+                return {
+                  subscriptionId: recoveredSubId,
+                  membershipStatus:
+                    (statusData.membershipStatus as MembershipStatus) || 'pending',
+                  planId,
+                  planName,
+                  paymentOcrStatus: 'processing',
+                  paymentOcrApproved: false,
+                  idempotentReplay: true,
+                  telegramNotificationStatus: 'pending',
+                  telegramNotificationSent: false,
+                  emailNotificationStatus: 'pending',
+                  emailNotificationSent: false,
+                };
+              }
+            }
+          } catch {
+            // Fall through to safe timeout error without claiming failure or success
+          } finally {
+            window.clearTimeout(statusTimeout);
+          }
+
           throw new Error(
-            'Payment submission timed out waiting for the server. Please check your pending status before retrying.'
+            payload.preferredLanguage === 'my'
+              ? 'ဆာဗာမှ ပြန်ကြားချက် ရယူရန် မျှော်မှန်းထားသည်ထက် ကြာမြင့်နေပါသည်။ တောင်းဆိုချက် ထပ်မံမပို့မီ သင်၏ ငွေပေးချေမှု အခြေအနေကို အရင်စစ်ဆေးပေးပါ။'
+              : 'The request took longer than expected to respond. Please check your pending payment status before retrying so you do not submit a duplicate request.'
           );
         }
         throw new Error(
@@ -2580,6 +2898,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         window.clearTimeout(timeoutId);
       }
 
+      payload.onProgress?.('confirming');
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.subscriptionId) {
         throw new Error(
@@ -2593,6 +2912,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         (data.membershipStatus as MembershipStatus) || (ocrApproved ? 'approved' : 'pending');
       const resolvedStorageMode =
         data.screenshotStorageMode === 'imagekit' ? 'imagekit' : 'telegram-group';
+      const resolvedTgStatus: 'pending' | 'sent' | 'failed' =
+        data.telegramNotificationStatus === 'sent'
+          ? 'sent'
+          : data.telegramNotificationStatus === 'failed'
+            ? 'failed'
+            : 'pending';
+      const tgSent = resolvedTgStatus === 'sent' || Boolean(data.telegramNotificationSent);
+      const finalName =
+        typeof data.customerName === 'string' && data.customerName.trim()
+          ? data.customerName.trim()
+          : authenticatedFullName;
+      const finalEmail =
+        typeof data.customerEmail === 'string' && data.customerEmail.trim()
+          ? data.customerEmail.trim()
+          : authenticatedEmail;
 
       setUserProfile((prev) =>
         prev
@@ -2605,12 +2939,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       );
       setMyPurchaseRequests((prev) => {
         if (prev.some((r) => r.id === newSubId)) return prev;
+        const resolvedPaymentDate =
+          typeof data.paymentDate === 'string' && data.paymentDate.trim()
+            ? data.paymentDate.trim()
+            : cleanPaymentDate || new Date().toISOString().slice(0, 10);
         const optimistic: MembershipSubscription = {
           id: newSubId,
           userId: firebaseUser.uid,
-          userEmail: payload.email.trim().slice(0, 200),
-          userName: payload.fullName.trim().slice(0, 120),
-          fullName: payload.fullName.trim().slice(0, 120),
+          userEmail: finalEmail,
+          userName: finalName,
+          fullName: finalName,
           planId: String(data.planId || planId),
           planName: String(data.planName || planName),
           billingType: 'one_time',
@@ -2622,7 +2960,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           currency,
           paymentVerified: ocrApproved,
           ...(cleanTx ? { paymentReference: cleanTx, transactionId: cleanTx } : {}),
-          paymentDate: payload.paymentDate.trim().slice(0, 40),
+          paymentDate: resolvedPaymentDate,
           paymentMethod: payload.paymentMethod?.trim().slice(0, 120),
           screenshotStorageMode: resolvedStorageMode,
           ...(resolvedStorageMode === 'imagekit'
@@ -2630,8 +2968,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             : {}),
           screenshotFilename: payload.screenshotFile?.name,
           screenshotAttached:
-            resolvedStorageMode === 'imagekit' || Boolean(data.telegramNotificationSent),
-          telegramNotificationStatus: data.telegramNotificationStatus === 'sent' ? 'sent' : 'failed',
+            resolvedStorageMode === 'imagekit' || tgSent,
+          telegramNotificationStatus: resolvedTgStatus,
           telegramMessageId: typeof data.telegramMessageId === 'string' ? data.telegramMessageId : undefined,
           telegramNotificationError: typeof data.telegramError === 'string' ? data.telegramError : undefined,
           ...(typeof data.paymentOcrStatus === 'string' && data.paymentOcrStatus !== 'disabled'
@@ -2645,26 +2983,33 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         };
         return [optimistic, ...prev];
       });
-      await refreshUserAndAdminData().catch(() => {});
-      const tgSent = Boolean(data.telegramNotificationSent);
-      const tgStatus: 'sent' | 'failed' = data.telegramNotificationStatus === 'sent' ? 'sent' : 'failed';
+
+      // Refresh user/admin collections non-blocking so confirmation renders immediately
+      void refreshUserAndAdminData().catch(() => {});
+
       return {
         subscriptionId: newSubId,
         membershipStatus: nextStatus,
         planId: String(data.planId || planId),
         planName: String(data.planName || planName),
-        telegramNotificationStatus: tgStatus,
+        paymentOcrStatus:
+          typeof data.paymentOcrStatus === 'string'
+            ? (data.paymentOcrStatus as PaymentSubmissionResult['paymentOcrStatus'])
+            : undefined,
+        paymentOcrApproved: ocrApproved,
+        idempotentReplay: Boolean(data.idempotentReplay),
+        telegramNotificationStatus: resolvedTgStatus,
         telegramNotificationSent: tgSent,
         telegramMessageId: typeof data.telegramMessageId === 'string' ? data.telegramMessageId : undefined,
         telegramError: typeof data.telegramError === 'string' ? data.telegramError : undefined,
-        emailNotificationStatus: tgStatus,
+        emailNotificationStatus: resolvedTgStatus,
         emailNotificationSent: tgSent,
         emailError: typeof data.telegramError === 'string' ? data.telegramError : undefined,
         missingEnvVars: Array.isArray(data.missingEnvVars) ? data.missingEnvVars : undefined,
         setupSteps: Array.isArray(data.setupSteps) ? data.setupSteps : undefined,
       };
     },
-    [firebaseUser, refreshUserAndAdminData]
+    [firebaseUser, refreshUserAndAdminData, userProfile?.displayName, userProfile?.email]
   );
 
   const retryPaymentNotificationEmail = useCallback(
@@ -2813,10 +3158,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       await submitLifetimePayment({
         plan,
-        fullName: userProfile.displayName,
-        email: userProfile.email,
+        fullName: firebaseUser.displayName || userProfile.displayName,
+        email: firebaseUser.email || userProfile.email,
         transactionId: (paymentReference || '').trim() || undefined,
-        paymentDate: new Date().toISOString().slice(0, 10),
       });
     },
     [firebaseUser, submitLifetimePayment, userProfile]
@@ -3158,6 +3502,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     signOut,
     loadingPublic,
     publicDataError,
+    startupProgress,
+    retryStartup,
+    continueOfflineStartup,
     levels,
     courses,
     lessonPreviews,
@@ -3165,6 +3512,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     fetchProtectedLesson,
     downloadLessonWorksheet,
     sitePages,
+    burmeseContent,
     mediaItems,
     membershipPlans,
     lifetimePlan,
@@ -3185,6 +3533,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     refreshUserAndAdminData,
     syncDefaultsToDatabase,
     saveSitePage,
+    saveBurmeseContent,
     deleteSitePage,
     saveCourse,
     deleteCourse,

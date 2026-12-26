@@ -13,6 +13,7 @@ import {
   FolderOpen,
   GraduationCap,
   HardDrive,
+  Languages,
   Layers,
   LayoutTemplate,
   Link2,
@@ -33,10 +34,12 @@ import {
   X,
 } from 'lucide-react';
 import { sanitizeId, timestampToMillis, useApp } from '../context/AppContext';
+import { useLanguage } from '../context/LanguageContext';
 import { LessonVideoPlayer } from '../components/LessonVideoPlayer';
 import { BrandLogo } from '../components/BrandLogo';
 import { AdminPushNotificationsPanel } from '../components/admin/AdminPushNotificationsPanel';
 import { SectionManagerPanel } from '../components/admin/SectionManagerPanel';
+import { BilingualContentEditorPanel } from '../components/admin/BilingualContentEditorPanel';
 import { NavigationManagerPanel } from '../components/admin/NavigationManagerPanel';
 import { ThemeCustomizerPanel } from '../components/admin/ThemeCustomizerPanel';
 import { ALL_SKILL_MODULES, GENERATED_IMAGES } from '../data/defaultSeed';
@@ -74,6 +77,7 @@ type AdminTab =
   | 'overview'
   | 'integrations'
   | 'sections'
+  | 'bilingual'
   | 'navigation'
   | 'editor'
   | 'requests'
@@ -87,6 +91,7 @@ type AdminTab =
   | 'settings';
 
 export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
+  const { t } = useLanguage();
   const {
     authReady,
     firebaseUser,
@@ -336,7 +341,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
     return (
       <main className="max-w-[560px] mx-auto px-4 sm:px-6 py-16 text-center">
         <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-8 text-sm text-[var(--theme-text-secondary)]">
-          Verifying administrator session...
+          {t('admin.verifyingSession')}
         </div>
       </main>
     );
@@ -349,12 +354,12 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
           <div className="flex justify-center">
             <BrandLogo className="w-14 h-14 object-contain bg-transparent" width={56} height={56} />
           </div>
-          <p className="text-xs font-semibold text-[var(--theme-accent)]">Protected Management Console</p>
+          <p className="text-xs font-semibold text-[var(--theme-accent)]">{t('admin.protectedConsole')}</p>
           <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[var(--theme-text-primary)]">
-            Administrator Sign-In
+            {t('admin.signInTitle')}
           </h1>
           <p className="text-sm text-[var(--theme-text-secondary)] leading-relaxed">
-            Sign in with the authorized Google administrator account to manage English Paradise navigation, sections, lessons, and membership verifications.
+            {t('admin.signInDesc')}
           </p>
           {authError && (
             <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/45 border border-rose-200 dark:border-rose-800/70 text-xs text-rose-700 dark:text-rose-200 space-y-2">
@@ -377,7 +382,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                 }}
                 className="px-3 py-1.5 rounded-md bg-[#0F2342] dark:bg-amber-600 text-white text-[11px] font-semibold hover:opacity-90 disabled:opacity-60"
               >
-                Use Redirect Sign-In
+                {t('admin.useRedirect')}
               </button>
             </div>
           )}
@@ -400,7 +405,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
             }}
             className="w-full py-3 px-5 bg-[var(--theme-button-bg)] hover:opacity-90 text-[var(--theme-button-text)] text-sm font-semibold rounded-lg disabled:opacity-60 transition-opacity"
           >
-            {signingIn ? 'Opening Google Sign-In...' : 'Sign In with Google'}
+            {signingIn ? t('admin.openingGoogle') : t('admin.signInBtn')}
           </button>
         </div>
       </main>
@@ -411,10 +416,10 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
     return (
       <main className="max-w-[640px] mx-auto px-4 sm:px-6 py-12 sm:py-20 text-center space-y-4">
         <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[var(--theme-text-primary)]">
-          Access Restricted
+          {t('admin.accessRestrictedTitle')}
         </h1>
         <p className="text-sm text-[var(--theme-text-secondary)]">
-          Your account ({firebaseUser.email}) is a standard student account and does not have administrator permissions.
+          {t('admin.accessRestrictedDesc', { email: firebaseUser.email || '' })}
         </p>
         <div className="flex flex-wrap items-center justify-center gap-3">
           <button
@@ -422,14 +427,14 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
             onClick={() => navigate({ name: 'portal' })}
             className="px-5 py-2.5 bg-[var(--theme-button-bg)] hover:opacity-90 text-[var(--theme-button-text)] text-sm font-semibold rounded-lg"
           >
-            Open Student Portal
+            {t('admin.openPortal')}
           </button>
           <button
             type="button"
             onClick={() => navigate({ name: 'home' })}
             className="px-5 py-2.5 border border-[var(--theme-border)] text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] text-sm font-semibold rounded-lg"
           >
-            Return Home
+            {t('admin.returnHome')}
           </button>
         </div>
       </main>
@@ -490,25 +495,26 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
   const totalSections = sitePages.reduce((sum, pg) => sum + pg.sections.length, 0);
 
   const tabs: { id: AdminTab; label: string; icon: React.ReactNode; adminOnly?: boolean }[] = [
-    { id: 'overview', label: 'Overview', icon: <Layers className="w-4 h-4" />, adminOnly: true },
-    { id: 'integrations', label: 'Integrations', icon: <Link2 className="w-4 h-4" />, adminOnly: true },
-    { id: 'sections', label: 'Website Sections', icon: <LayoutTemplate className="w-4 h-4" />, adminOnly: true },
-    { id: 'navigation', label: 'Navigation Menu', icon: <Compass className="w-4 h-4" />, adminOnly: true },
-    { id: 'editor', label: 'Theme & Editor', icon: <Palette className="w-4 h-4" />, adminOnly: true },
+    { id: 'overview', label: t('admin.tab.overview'), icon: <Layers className="w-4 h-4" />, adminOnly: true },
+    { id: 'integrations', label: t('admin.tab.integrations'), icon: <Link2 className="w-4 h-4" />, adminOnly: true },
+    { id: 'sections', label: t('admin.tab.sections'), icon: <LayoutTemplate className="w-4 h-4" />, adminOnly: true },
+    { id: 'bilingual', label: 'English / မြန်မာ Content', icon: <Languages className="w-4 h-4" />, adminOnly: true },
+    { id: 'navigation', label: t('admin.tab.navigation'), icon: <Compass className="w-4 h-4" />, adminOnly: true },
+    { id: 'editor', label: t('admin.tab.editor'), icon: <Palette className="w-4 h-4" />, adminOnly: true },
     {
       id: 'requests',
-      label: `Membership Requests (${pendingPurchases})`,
+      label: `${t('admin.tab.requests')} (${pendingPurchases})`,
       icon: <CreditCard className="w-4 h-4" />,
       adminOnly: true,
     },
-    { id: 'announcements', label: 'Announcements', icon: <Megaphone className="w-4 h-4" />, adminOnly: true },
-    { id: 'push', label: 'Push Notifications', icon: <Bell className="w-4 h-4" />, adminOnly: true },
-    { id: 'lessons', label: 'Lessons & Levels', icon: <Database className="w-4 h-4" />, adminOnly: true },
-    { id: 'writing', label: `Writing Review (${pendingReviews})`, icon: <PenTool className="w-4 h-4" /> },
-    { id: 'media', label: 'Media Library', icon: <FolderOpen className="w-4 h-4" />, adminOnly: true },
-    { id: 'students', label: 'Users & Roles', icon: <Users className="w-4 h-4" />, adminOnly: true },
-    { id: 'memberships', label: `Plan & Inbox (${unreadMessages})`, icon: <Mail className="w-4 h-4" />, adminOnly: true },
-    { id: 'settings', label: 'Site Settings', icon: <Settings className="w-4 h-4" />, adminOnly: true },
+    { id: 'announcements', label: t('admin.tab.announcements'), icon: <Megaphone className="w-4 h-4" />, adminOnly: true },
+    { id: 'push', label: t('admin.tab.push'), icon: <Bell className="w-4 h-4" />, adminOnly: true },
+    { id: 'lessons', label: t('admin.tab.lessons'), icon: <Database className="w-4 h-4" />, adminOnly: true },
+    { id: 'writing', label: `${t('admin.tab.writing')} (${pendingReviews})`, icon: <PenTool className="w-4 h-4" /> },
+    { id: 'media', label: t('admin.tab.media'), icon: <FolderOpen className="w-4 h-4" />, adminOnly: true },
+    { id: 'students', label: t('admin.tab.students'), icon: <Users className="w-4 h-4" />, adminOnly: true },
+    { id: 'memberships', label: `${t('admin.tab.memberships')} (${unreadMessages})`, icon: <Mail className="w-4 h-4" />, adminOnly: true },
+    { id: 'settings', label: t('admin.tab.settings'), icon: <Settings className="w-4 h-4" />, adminOnly: true },
   ];
 
   return (
@@ -519,13 +525,13 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
           <BrandLogo surface="dark" className="w-12 h-12 object-contain bg-transparent shrink-0 mt-0.5" width={48} height={48} />
           <div>
             <p className="text-xs font-semibold text-amber-400 mb-1">
-              {isAdmin ? 'Administrator & Visual CMS' : 'Teacher Review Console'}
+              {isAdmin ? t('admin.consoleSubtitleAdmin') : t('admin.consoleSubtitleTeacher')}
             </p>
             <h1 className="font-display text-2xl sm:text-3xl font-semibold">
-              English Paradise Management Dashboard
+              {t('admin.dashboardTitle')}
             </h1>
             <p className="text-sm text-slate-300 mt-1">
-              Customize navigation, add or edit website sections, manage themes, verify payments, and review student writing without writing code.
+              {t('admin.dashboardDesc')}
             </p>
           </div>
         </div>
@@ -538,7 +544,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
               className="px-6 py-3.5 bg-amber-600 hover:bg-amber-500 text-white text-sm font-bold rounded-xl inline-flex items-center gap-2.5 shadow-lg transition-colors whitespace-nowrap"
             >
               <Edit3 className="w-4 h-4" />
-              <span>EDIT WEBSITE</span>
+              <span>{t('nav.editWebsite')}</span>
             </button>
           )}
         </div>
@@ -652,6 +658,9 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
 
       {/* TAB: WEBSITE SECTIONS MANAGER */}
       {tab === 'sections' && isAdmin && <SectionManagerPanel onToast={showToast} />}
+
+      {/* TAB: BILINGUAL ENGLISH / BURMESE CONTENT EDITOR */}
+      {tab === 'bilingual' && isAdmin && <BilingualContentEditorPanel onToast={showToast} />}
 
       {/* TAB: NAVIGATION MENU MANAGER */}
       {tab === 'navigation' && isAdmin && <NavigationManagerPanel onToast={showToast} />}

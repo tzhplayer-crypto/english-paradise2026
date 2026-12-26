@@ -108,6 +108,9 @@ import {
 import {
   cleanDecisionField,
   getEffectiveCfoAutoApprovalState,
+  isTransactionAlreadyProcessed,
+  markTransactionProcessed,
+  normalizeTransactionId,
   processCfoAutoDecision,
   setSyncedCfoAutoApprovalEnabled,
   verifyCfoDecisionSignature,
@@ -308,6 +311,10 @@ const retryEmailRateMap = new Map<string, { count: number; resetAt: number }>();
 const inFlightSubmitUids = new Set<string>();
 const inFlightTelegramIds = new Set<string>();
 const inFlightAdminScreenshotIds = new Set<string>();
+const paymentIdempotencyCache = new Map<
+  string,
+  { payload: Record<string, unknown>; expiresAt: number }
+>();
 
 function safeDecodeSegment(raw: string): string | null {
   try {
@@ -1016,6 +1023,30 @@ export async function createServerApp(): Promise<express.Express> {
         inFlightSubmitUids.add(caller.uid);
         lockedUid = caller.uid;
 
+        const body = (req.body || {}) as Record<string, unknown>;
+        const transactionId = String(body.transactionId || '').trim().slice(0, 200);
+        const rawPaymentDate = String(body.paymentDate || '').trim().slice(0, 40);
+        const paymentMethod = String(body.paymentMethod || '').trim().slice(0, 120);
+        const rawIdempotencyKey = String(body.idempotencyKey || '').trim();
+        const idempotencyKey = /^[a-zA-Z0-9_-]{8,80}$/.test(rawIdempotencyKey)
+          ? rawIdempotencyKey
+          : '';
+        const idempotencyCacheKey = idempotencyKey
+          ? `${caller.uid}:${idempotencyKey}`
+          : '';
+        const requestedPlanId = isValidFirestoreId(String(body.planId || ''))
+          ? String(body.planId)
+          : 'plan_lifetime';
+
+        if (idempotencyCacheKey) {
+          const cached = paymentIdempotencyCache.get(idempotencyCacheKey);
+          if (cached && cached.expiresAt > Date.now()) {
+            res.status(200).json({ ...cached.payload, idempotentReplay: true });
+            return;
+          }
+          if (cached) paymentIdempotencyCache.delete(idempotencyCacheKey);
+        }
+
         const membership = await resolveCallerMembership(caller);
 
         if (membership.hasLessonAccess && membership.profile?.lifetimeAccess && !membership.isAdmin) {
@@ -1038,26 +1069,42 @@ export async function createServerApp(): Promise<express.Express> {
           }
         }
 
-        const body = (req.body || {}) as Record<string, unknown>;
-        const fullName = String(body.fullName || '').trim().slice(0, 120);
-        const email = String(body.email || caller.email || '').trim().slice(0, 200);
-        const transactionId = String(body.transactionId || '').trim().slice(0, 200);
-        const paymentDate = String(body.paymentDate || '').trim().slice(0, 40);
-        const paymentMethod = String(body.paymentMethod || '').trim().slice(0, 120);
-        const requestedPlanId = isValidFirestoreId(String(body.planId || ''))
-          ? String(body.planId)
-          : 'plan_lifetime';
+        // Authoritative customer identity strictly from verified Firebase Auth caller + Firestore profile.
+        // Client-submitted fullName/email values are intentionally ignored for security.
+        const authoritativeEmail = (caller.email || membership.profile?.email || '')
+          .trim()
+          .slice(0, 200);
+        const emailLocalPart = authoritativeEmail.includes('@')
+          ? authoritativeEmail.split('@')[0]
+          : '';
+        const tokenName = (caller.name || '').trim();
+        const profileName = (membership.profile?.displayName || '').trim();
+        const hasRealTokenName = Boolean(
+          tokenName && tokenName !== 'Student' && tokenName !== emailLocalPart
+        );
+        const authoritativeName = (
+          (hasRealTokenName ? tokenName : '') ||
+          profileName
+        ).slice(0, 120);
 
-        if (!fullName || !email || !paymentDate) {
+        if (!authoritativeName) {
           res.status(400).json({
-            error: 'Full name, email, and payment date are required.',
+            error:
+              'Your account name is missing. Please update your full name in Student Profile before submitting payment.',
           });
           return;
         }
-        if (!isValidEmailAddress(email)) {
-          res.status(400).json({ error: 'Please provide a valid email address.' });
+        if (!authoritativeEmail || !isValidEmailAddress(authoritativeEmail)) {
+          res.status(400).json({
+            error:
+              'Your account email address is missing or invalid. Please update your account email before submitting payment.',
+          });
           return;
         }
+        // paymentDate is optional from clients; generate YYYY-MM-DD internally on the server for legacy storage.
+        const paymentDate = rawPaymentDate || new Date().toISOString().slice(0, 10);
+        const fullName = authoritativeName;
+        const email = authoritativeEmail;
 
         // Validate uploaded screenshot strictly in memory (JPG, JPEG, PNG, WebP up to 5 MB with magic-byte check)
         if (!req.file) {
@@ -1102,15 +1149,26 @@ export async function createServerApp(): Promise<express.Express> {
         }
         const paymentFirestoreToken = serviceAccountToken || caller.idToken;
 
-        // Prevent duplicate submissions (by pending status, duplicate screenshot hash, or duplicate transaction ID)
+        // Prevent duplicate submissions & look up authoritative plan in parallel
         const normalizedTx = transactionId.toLowerCase();
-        const existingSubs = await fsQueryDocsByField<MembershipSubscription>(
-          'membershipSubscriptions',
-          'userId',
-          caller.uid,
-          paymentFirestoreToken,
-          50
-        ).catch(() => []);
+        let duplicateCheckFailed = false;
+        const [existingSubs, resolvedPlan] = await Promise.all([
+          fsQueryDocsByField<MembershipSubscription>(
+            'membershipSubscriptions',
+            'userId',
+            caller.uid,
+            paymentFirestoreToken,
+            50
+          ).catch(() => {
+            duplicateCheckFailed = true;
+            return [] as MembershipSubscription[];
+          }),
+          fsGetDoc<MembershipPlan>(
+            'membershipPlans',
+            requestedPlanId,
+            paymentFirestoreToken
+          ).catch(() => null),
+        ]);
 
         if (!membership.isAdmin) {
           const existingPending = existingSubs.find(
@@ -1150,18 +1208,6 @@ export async function createServerApp(): Promise<express.Express> {
             error: 'This payment screenshot has already been submitted for verification.',
           });
           return;
-        }
-
-        // Authoritative plan lookup: prefer persisted Firestore plan doc, fallback to default plan catalog
-        let resolvedPlan: MembershipPlan | null = null;
-        try {
-          resolvedPlan = await fsGetDoc<MembershipPlan>(
-            'membershipPlans',
-            requestedPlanId,
-            paymentFirestoreToken
-          );
-        } catch {
-          resolvedPlan = null;
         }
         const fallbackPlan =
           DEFAULT_MEMBERSHIP_PLANS.find((p) => p.id === requestedPlanId) || null;
@@ -1578,53 +1624,7 @@ export async function createServerApp(): Promise<express.Express> {
             let ocrImageBytes: Buffer | null = null;
             let ocrMimeType = validatedImage.mimeType;
 
-            if (imagekitUploadStatus === 'stored' && uploadedIkFilePath) {
-              try {
-                const retrieved = await downloadPrivateImageKitFile(uploadedIkFilePath, {
-                  maxBytes: MAX_PAYMENT_SCREENSHOT_BYTES,
-                  timeoutMs: 15_000,
-                });
-                ocrImageBytes = retrieved.bytes;
-                if (
-                  retrieved.contentType === 'image/jpeg' ||
-                  retrieved.contentType === 'image/png' ||
-                  retrieved.contentType === 'image/webp'
-                ) {
-                  ocrMimeType = retrieved.contentType;
-                }
-              } catch (retrieveErr) {
-                const safeRetrieveErr = sanitizeImageKitError(retrieveErr);
-                console.warn('[payments/submit] Private ImageKit retrieval for OCR failed', {
-                  subscriptionId: subId,
-                  reason: safeRetrieveErr,
-                });
-                paymentOcrStatus = 'failed';
-                paymentOcrReason = `Private screenshot retrieval failed: ${safeRetrieveErr}. Manual review required.`;
-                await fsCommit(
-                  [
-                    {
-                      collection: 'membershipSubscriptions',
-                      docId: subId,
-                      fields: {
-                        paymentOcrStatus: 'failed',
-                        paymentOcrProvider: 'gemini',
-                        paymentOcrError: paymentOcrReason.slice(0, 390),
-                        paymentOcrProcessedAt: new Date().toISOString(),
-                      },
-                      updateMaskPaths: [
-                        'paymentOcrStatus',
-                        'paymentOcrProvider',
-                        'paymentOcrError',
-                        'paymentOcrProcessedAt',
-                      ],
-                      serverTimestampFields: ['updatedAt'],
-                      mustExist: true,
-                    },
-                  ],
-                  paymentFirestoreToken
-                ).catch(() => {});
-              }
-            } else if (imagekitUploadStatus === 'failed') {
+            if (imagekitUploadStatus === 'failed') {
               paymentOcrStatus = 'failed';
               paymentOcrReason =
                 'Private ImageKit screenshot upload failed. Manual review required.';
@@ -1652,6 +1652,7 @@ export async function createServerApp(): Promise<express.Express> {
                 paymentFirestoreToken
               ).catch(() => {});
             } else {
+              // Reuse validated in-memory bytes directly (no redundant ImageKit re-download)
               ocrImageBytes = validatedImage.buffer;
             }
 
@@ -1676,6 +1677,66 @@ export async function createServerApp(): Promise<express.Express> {
                   };
                 } else {
                   try {
+                    if (duplicateCheckFailed) {
+                      throw new Error(
+                        'Duplicate check could not be completed. Manual review required.'
+                      );
+                    }
+
+                    const effectiveTxId = normalizeTransactionId(
+                      transactionId || ocrResult.transactionId || ''
+                    );
+
+                    if (ocrResult.transactionId && !transactionId) {
+                      const ocrTxLower = ocrResult.transactionId.trim().toLowerCase();
+                      if (
+                        existingSubs.some(
+                          (item) =>
+                            item.id !== subId &&
+                            item.status !== 'rejected' &&
+                            String(item.transactionId || item.paymentReference || '')
+                              .trim()
+                              .toLowerCase() === ocrTxLower
+                        )
+                      ) {
+                        throw new Error(
+                          'Duplicate transaction ID detected from receipt OCR. Manual review required.'
+                        );
+                      }
+
+                      const globalMatches = await fsQueryDocsByField<MembershipSubscription>(
+                        'membershipSubscriptions',
+                        'transactionId',
+                        ocrResult.transactionId.trim(),
+                        serviceAccountToken,
+                        5
+                      ).catch(() => null);
+                      if (globalMatches === null) {
+                        throw new Error(
+                          'Global duplicate transaction check unavailable. Manual review required.'
+                        );
+                      }
+                      if (
+                        globalMatches.some(
+                          (item) => item.id !== subId && item.status !== 'rejected'
+                        )
+                      ) {
+                        throw new Error(
+                          'Duplicate transaction ID detected from receipt OCR. Manual review required.'
+                        );
+                      }
+                    }
+
+                    if (
+                      effectiveTxId &&
+                      effectiveTxId.length >= 4 &&
+                      isTransactionAlreadyProcessed(effectiveTxId, subId)
+                    ) {
+                      throw new Error(
+                        'This transaction ID has already been processed or is currently being verified. Manual review required.'
+                      );
+                    }
+
                     const targetUser = await fsGetDoc<UserProfile>(
                       'users',
                       caller.uid,
@@ -1736,20 +1797,28 @@ export async function createServerApp(): Promise<express.Express> {
 
                     await fsCommit(approvalWrites, serviceAccountToken);
 
+                    if (effectiveTxId && effectiveTxId.length >= 4) {
+                      markTransactionProcessed(effectiveTxId, subId);
+                    }
+
                     ocrAutoApproved = true;
                     paymentOcrStatus = 'completed';
                     paymentOcrReason = ocrResult.reason;
                   } catch (approvalErr) {
+                    const errMsg =
+                      approvalErr instanceof Error ? approvalErr.message.slice(0, 200) : 'Unknown';
                     console.warn(
                       '[payments/submit] Gemini auto-approval failed; manual review required',
-                      approvalErr instanceof Error ? approvalErr.message.slice(0, 200) : 'Unknown'
+                      errMsg
                     );
+                    const isManualReviewMsg = errMsg.toLowerCase().includes('manual review');
                     persistedResult = {
                       ...ocrResult,
                       status: 'manual_review',
                       approved: false,
-                      reason:
-                        'OCR matched, but automatic membership activation could not be completed. Manual review required.',
+                      reason: isManualReviewMsg
+                        ? errMsg
+                        : 'OCR matched, but automatic membership activation could not be completed. Manual review required.',
                     };
                   }
                 }
@@ -1963,7 +2032,7 @@ export async function createServerApp(): Promise<express.Express> {
           });
         }
 
-        res.status(201).json({
+        const responsePayload = {
           subscriptionId: subId,
           membershipStatus: keepApprovedForUpgrade || ocrAutoApproved ? 'approved' : 'pending',
           paymentOcrStatus,
@@ -1973,6 +2042,9 @@ export async function createServerApp(): Promise<express.Express> {
           ...(imagekitUploadStatus !== 'unconfigured' ? { imagekitStorageStatus: imagekitUploadStatus } : {}),
           planId,
           planName,
+          paymentDate,
+          customerName: authoritativeName,
+          customerEmail: authoritativeEmail,
           cfoNotificationStatus,
           ...(cfoErrorMsg && membership.isAdmin ? { cfoError: cfoErrorMsg } : {}),
           telegramNotificationStatus: telegramStatus,
@@ -1983,7 +2055,14 @@ export async function createServerApp(): Promise<express.Express> {
             : membership.isAdmin
               ? telegramErrorMsg
               : 'Your payment request has been saved as Pending Verification, but the screenshot could not be delivered to the verification team yet. Screenshots are processed in memory only—please retry sending the screenshot without submitting a duplicate request.',
-        });
+        };
+        if (idempotencyCacheKey) {
+          paymentIdempotencyCache.set(idempotencyCacheKey, {
+            payload: responsePayload,
+            expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+          });
+        }
+        res.status(201).json(responsePayload);
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 500;
         const message = err instanceof Error ? err.message : 'Unable to submit payment.';

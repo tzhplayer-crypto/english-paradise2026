@@ -1,16 +1,17 @@
 /* eslint-disable no-restricted-globals */
 /**
- * English Paradise — Service Worker (PWA Foundation + Web Push Notifications)
+ * English Paradise — Service Worker (Zero-Cache Auto-Update + Web Push Notifications)
  *
  * Design rules:
- * - Zero caching: NEVER call event.respondWith(), caches.open(), cache.put(), cache.add(), or cache.addAll().
- * - Never intercept API requests (/api/*, /uploads/*), authentication, payments, or Firestore traffic.
- * - Full standards-compliant Web Push presentation, same-origin safe notification click routing,
- *   and graceful subscription change notification.
+ * - Zero fetch caching: never intercepts API requests, Firebase Auth, payments, Firestore, HTML, JS, or CSS.
+ * - Cleans up ALL legacy/stale caches (including older AI Studio / Workbox / Vite-PWA caches) on activation
+ *   without touching authentication data, IndexedDB, localStorage, or unrelated user data.
+ * - Immediate activation (skipWaiting + clients.claim) with explicit SW_BUILD_VERSION messaging
+ *   so installed PWAs always transition cleanly to the latest deployed version.
  */
 
-const LEGACY_CACHE_PREFIXES = ['eclub4u-', 'english-paradise-'];
-const DEFAULT_NOTIFICATION_ICON = '/icons/icon-192x192.png?v=ep20261225';
+const SW_BUILD_VERSION = '__EP_SW_BUILD_VERSION__';
+const DEFAULT_NOTIFICATION_ICON = '/icons/icon-192x192.png?v=ep20261226';
 
 function sanitizeRelativeUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return '/';
@@ -35,21 +36,44 @@ self.addEventListener('activate', (event) => {
         const cacheNames = await caches.keys();
         await Promise.all(
           cacheNames
-            .filter((name) => LEGACY_CACHE_PREFIXES.some((prefix) => name.startsWith(prefix)))
+            .filter((name) => !name.startsWith('ep-keep-'))
             .map((name) => caches.delete(name))
         );
       }
       await self.clients.claim();
+      const openClients = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+      for (const client of openClients) {
+        try {
+          client.postMessage({
+            type: 'SW_ACTIVATED',
+            version: SW_BUILD_VERSION,
+          });
+        } catch {
+          // Ignore individual client messaging errors
+        }
+      }
     })()
   );
 });
 
-// Intentionally non-intercepting fetch handler:
-// All API, auth, payment, Firestore, and app asset requests go directly to the network.
-self.addEventListener('fetch', (event) => {
-  const { request } = event;
-  if (!request || request.method !== 'GET') return;
-  // Pass through untouched so Firebase Auth, API routing, payments, and deployments stay fresh.
+self.addEventListener('message', (event) => {
+  const data = event.data;
+  if (!data || typeof data !== 'object') return;
+
+  if (data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+    return;
+  }
+
+  if (data.type === 'GET_VERSION' && event.ports && event.ports[0]) {
+    event.ports[0].postMessage({
+      type: 'SW_VERSION',
+      version: SW_BUILD_VERSION,
+    });
+  }
 });
 
 // Web Push display handler (background & foreground safe)
@@ -101,7 +125,6 @@ self.addEventListener('push', (event) => {
 
   event.waitUntil(
     (async () => {
-      // Notify any visible app tabs so foreground UI can stay aware without forcing a reload
       const openClients = await self.clients.matchAll({
         type: 'window',
         includeUncontrolled: true,

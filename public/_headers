@@ -7,6 +7,10 @@
 /service-worker.js
   Cache-Control: no-cache, no-store, must-revalidate
 
+/version.json
+  Cache-Control: no-cache, no-store, must-revalidate
+  Pragma: no-cache
+
 /manifest.webmanifest
   Cache-Control: public, max-age=0, must-revalidate
 

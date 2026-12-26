@@ -94,7 +94,359 @@ const PUSH_SENT_DEDUPE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const MAX_TITLE_LEN = 80;
 const MAX_MESSAGE_LEN = 240;
 const MAX_DEST_URL_LEN = 200;
-const PUSH_ICON_URL = '/icons/icon-192x192.png?v=ep20261225';
+const PUSH_ICON_URL = '/icons/icon-192x192.png?v=ep20261226';
+
+export type NotificationLanguage = 'en' | 'my';
+
+export const RENEWAL_NOTIFICATION_MESSAGES: Record<
+  NotificationLanguage,
+  { title: string; body: string }
+> = {
+  en: {
+    title: 'Membership Renewed',
+    body: 'Your membership has been successfully renewed. Thank you for continuing to learn with English Paradise!',
+  },
+  my: {
+    title: 'Membership သက်တမ်းတိုးပြီးပါပြီ',
+    body: 'သင့် Membership သက်တမ်းတိုးခြင်း အောင်မြင်ပါပြီ။ English Paradise ကို ဆက်လက်အသုံးပြုပေးသည့်အတွက် ကျေးဇူးတင်ပါသည်။',
+  },
+};
+
+export function normalizeNotificationLanguage(raw: unknown): NotificationLanguage {
+  return raw === 'my' ? 'my' : 'en';
+}
+
+export async function getSavedUserLanguage(
+  env: WorkerEnv,
+  userId: string
+): Promise<NotificationLanguage> {
+  if (!userId || !isValidFirestoreId(userId)) return 'en';
+  const stored = await stateKvGet<string>(env, `user_lang:${userId}`).catch(() => null);
+  return normalizeNotificationLanguage(stored);
+}
+
+export async function setSavedUserLanguage(
+  env: WorkerEnv,
+  userId: string,
+  lang: unknown
+): Promise<NotificationLanguage> {
+  const normalized = normalizeNotificationLanguage(lang);
+  if (userId && isValidFirestoreId(userId)) {
+    await stateKvSet(env, `user_lang:${userId}`, normalized, null).catch(() => {});
+  }
+  return normalized;
+}
+
+export interface MembershipRenewalNotificationResult {
+  language: NotificationLanguage;
+  alreadySent: boolean;
+  inAppCreated: boolean;
+  inAppNotificationId: string;
+  pushSentCount: number;
+  pushTargetedCount: number;
+  pushFailedCount: number;
+  pushExpiredCount: number;
+  pushSkippedReason?: string;
+}
+
+/**
+ * Automatically send an idempotent membership renewal/extension notification
+ * via BOTH in-app Firestore `notifications` and the existing Web Push system
+ * (`pushSubscriptions`, `pushPreferences`, category `membership_update`).
+ *
+ * Call ONLY AFTER the membership approval/extension has successfully committed to Firestore.
+ */
+export async function sendMembershipRenewalNotification(
+  env: WorkerEnv,
+  options: {
+    subscriptionId: string;
+    userId: string;
+    actorEmailOrId?: string;
+    adminBearerToken?: string;
+    preferredLanguage?: NotificationLanguage;
+  }
+): Promise<MembershipRenewalNotificationResult> {
+  const { subscriptionId, userId, actorEmailOrId, adminBearerToken } = options;
+  const inAppNotificationId = `notif_renew_${subscriptionId}`;
+  const defaultResult: MembershipRenewalNotificationResult = {
+    language: 'en',
+    alreadySent: false,
+    inAppCreated: false,
+    inAppNotificationId,
+    pushSentCount: 0,
+    pushTargetedCount: 0,
+    pushFailedCount: 0,
+    pushExpiredCount: 0,
+  };
+
+  if (
+    !subscriptionId ||
+    !isValidFirestoreId(subscriptionId) ||
+    !userId ||
+    userId === 'guest' ||
+    !isValidFirestoreId(userId)
+  ) {
+    return { ...defaultResult, pushSkippedReason: 'invalid_target' };
+  }
+
+  const language = options.preferredLanguage
+    ? normalizeNotificationLanguage(options.preferredLanguage)
+    : await getSavedUserLanguage(env, userId);
+  const copy = RENEWAL_NOTIFICATION_MESSAGES[language];
+
+  const lockKey = `push:renewal_lock:${subscriptionId}`;
+  const acquired = await acquireInFlightLock(env, lockKey, 30_000).catch(() => false);
+  if (!acquired) {
+    return {
+      ...defaultResult,
+      language,
+      alreadySent: true,
+      pushSkippedReason: 'already_in_flight',
+    };
+  }
+
+  try {
+    const dedupeEventKey = `push:renewal_done:${subscriptionId}`;
+    const alreadyDone = await stateKvGet<boolean>(env, dedupeEventKey).catch(() => null);
+    if (alreadyDone) {
+      return {
+        ...defaultResult,
+        language,
+        alreadySent: true,
+        pushSkippedReason: 'duplicate_event',
+      };
+    }
+
+    const saToken = await mintServiceAccountFirestoreToken(env).catch(() => null);
+    const token = saToken || adminBearerToken || '';
+    if (!token) {
+      return {
+        ...defaultResult,
+        language,
+        pushSkippedReason: 'firestore_token_unavailable',
+      };
+    }
+
+    // Double-check Firestore for an existing deterministic notification doc (survives DO restarts)
+    const existingInApp = await fsGetDoc<{ id: string }>(
+      env,
+      'notifications',
+      inAppNotificationId,
+      token
+    ).catch(() => null);
+    if (existingInApp) {
+      await stateKvSet(env, dedupeEventKey, true, null).catch(() => {});
+      return {
+        ...defaultResult,
+        language,
+        alreadySent: true,
+        inAppCreated: false,
+        pushSkippedReason: 'duplicate_notification_doc',
+      };
+    }
+
+    // 1. Create in-app notification in `notifications` (matches firestore.rules isValidAppNotification)
+    let inAppCreated = false;
+    try {
+      await fsCommit(
+        env,
+        [
+          {
+            collection: 'notifications',
+            docId: inAppNotificationId,
+            fields: {
+              id: inAppNotificationId,
+              type: 'expiry',
+              title: copy.title,
+              message: copy.body,
+              targetType: 'user',
+              targetUserId: userId,
+              actionRoute: '/portal',
+              createdBy: (actorEmailOrId || 'system').slice(0, 128),
+            },
+            serverTimestampFields: ['createdAt'],
+          },
+        ],
+        token
+      );
+      inAppCreated = true;
+    } catch (err) {
+      console.warn('[push:renewal] in-app notification create failed', subscriptionId, err);
+    }
+
+    // 2. Deliver Web Push respecting VAPID configuration, user preferences, and active subscriptions
+    let pushSentCount = 0;
+    let pushTargetedCount = 0;
+    let pushFailedCount = 0;
+    let pushExpiredCount = 0;
+    let pushSkippedReason: string | undefined;
+
+    const vapid = getVapidConfigStatus(env);
+    if (!vapid.configured) {
+      pushSkippedReason = 'vapid_not_configured';
+    } else {
+      const pref = await fsGetDoc<PushPreferences>(
+        env,
+        'pushPreferences',
+        userId,
+        token
+      ).catch(() => null);
+      const globallyEnabled = pref ? pref.enabled !== false : true;
+      const categoryEnabled = pref?.categories
+        ? pref.categories.membership_update !== false
+        : true;
+
+      if (!globallyEnabled) {
+        pushSkippedReason = 'push_disabled_by_user';
+      } else if (!categoryEnabled) {
+        pushSkippedReason = 'category_disabled_by_user';
+      } else {
+        const userSubs = await fsQueryDocsByField<StoredPushSubscription>(
+          env,
+          'pushSubscriptions',
+          'userId',
+          userId,
+          token,
+          30
+        ).catch(() => [] as StoredPushSubscription[]);
+
+        const activeSubs = userSubs.filter(
+          (sub) => sub && sub.enabled && sub.endpoint && sub.keys?.p256dh && sub.keys?.auth
+        );
+        pushTargetedCount = activeSubs.length;
+
+        if (activeSubs.length === 0) {
+          pushSkippedReason = 'no_active_subscriptions';
+        } else {
+          const campaignTag = `ep_renew_${subscriptionId}`.slice(0, 64);
+          const expiredSubIds: string[] = [];
+
+          for (const sub of activeSubs) {
+            const devDedupeKey = `push:renewal_sent:${subscriptionId}:${sub.endpointHash}`;
+            const sentBefore = await stateKvGet<boolean>(env, devDedupeKey).catch(() => null);
+            if (sentBefore) {
+              pushSentCount += 1;
+              continue;
+            }
+
+            const logId = `renew_${subscriptionId}_${sub.endpointHash.slice(0, 20)}`;
+            const sendRes = await sendWebPushNotification(
+              env,
+              {
+                endpoint: sub.endpoint,
+                p256dh: sub.keys.p256dh,
+                auth: sub.keys.auth,
+              },
+              {
+                title: copy.title,
+                body: copy.body,
+                url: '/portal',
+                category: 'membership_update',
+                campaignId: campaignTag,
+                tag: campaignTag,
+                icon: PUSH_ICON_URL,
+                badge: PUSH_ICON_URL,
+              }
+            );
+
+            if (sendRes.outcome === 'sent') {
+              pushSentCount += 1;
+              await stateKvSet(env, devDedupeKey, true, null).catch(() => {});
+              await fsCommit(
+                env,
+                [
+                  {
+                    collection: 'pushDeliveryLogs',
+                    docId: logId,
+                    fields: {
+                      id: logId,
+                      campaignId: campaignTag,
+                      userId: sub.userId,
+                      subscriptionId: sub.id,
+                      endpointHash: sub.endpointHash,
+                      status: 'sent',
+                      ...(sendRes.httpStatus ? { httpStatus: sendRes.httpStatus } : {}),
+                    },
+                    serverTimestampFields: ['attemptedAt'],
+                  },
+                ],
+                token
+              ).catch(() => {});
+            } else if (sendRes.outcome === 'expired') {
+              pushExpiredCount += 1;
+              expiredSubIds.push(sub.id);
+              await fsCommit(
+                env,
+                [
+                  {
+                    collection: 'pushDeliveryLogs',
+                    docId: logId,
+                    fields: {
+                      id: logId,
+                      campaignId: campaignTag,
+                      userId: sub.userId,
+                      subscriptionId: sub.id,
+                      endpointHash: sub.endpointHash,
+                      status: 'expired',
+                      ...(sendRes.httpStatus ? { httpStatus: sendRes.httpStatus } : {}),
+                      ...(sendRes.error ? { error: sendRes.error.slice(0, 280) } : {}),
+                    },
+                    serverTimestampFields: ['attemptedAt'],
+                  },
+                ],
+                token
+              ).catch(() => {});
+            } else {
+              pushFailedCount += 1;
+              await fsCommit(
+                env,
+                [
+                  {
+                    collection: 'pushDeliveryLogs',
+                    docId: logId,
+                    fields: {
+                      id: logId,
+                      campaignId: campaignTag,
+                      userId: sub.userId,
+                      subscriptionId: sub.id,
+                      endpointHash: sub.endpointHash,
+                      status: 'failed',
+                      ...(sendRes.httpStatus ? { httpStatus: sendRes.httpStatus } : {}),
+                      ...(sendRes.error ? { error: sendRes.error.slice(0, 280) } : {}),
+                    },
+                    serverTimestampFields: ['attemptedAt'],
+                  },
+                ],
+                token
+              ).catch(() => {});
+            }
+          }
+
+          for (const subId of expiredSubIds) {
+            await fsDeleteDoc(env, 'pushSubscriptions', subId, token).catch(() => {});
+          }
+        }
+      }
+    }
+
+    // Mark event processed persistently for idempotency when at least in-app creation or push handling completed
+    await stateKvSet(env, dedupeEventKey, true, null).catch(() => {});
+
+    return {
+      language,
+      alreadySent: false,
+      inAppCreated,
+      inAppNotificationId,
+      pushSentCount,
+      pushTargetedCount,
+      pushFailedCount,
+      pushExpiredCount,
+      ...(pushSkippedReason ? { pushSkippedReason } : {}),
+    };
+  } finally {
+    await releaseInFlightLock(env, lockKey).catch(() => {});
+  }
+}
 
 async function fsListAllDocs<T>(
   env: WorkerEnv,
@@ -835,6 +1187,29 @@ export function registerPushRoutes(app: PushHonoApp): void {
       invalidConfig: status.invalidConfig,
       reason: status.reason,
     });
+  });
+
+  // Save authenticated user's preferred notification language ('en' | 'my')
+  app.post('/api/push/language', async (c) => {
+    try {
+      const caller = await requireUser(c);
+      const rl = await hitRateLimit(c.env, {
+        bucket: `push_lang:${caller.uid}`,
+        windowMs: 60_000,
+        maxCount: 30,
+      });
+      if (!rl.allowed) {
+        return c.json({ error: 'Too many language preference updates. Please wait.' }, 429);
+      }
+      const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+      if (body.language !== 'en' && body.language !== 'my') {
+        return c.json({ error: 'Language must be "en" or "my".' }, 400);
+      }
+      const saved = await setSavedUserLanguage(c.env, caller.uid, body.language);
+      return c.json({ ok: true, language: saved });
+    } catch (err) {
+      return jsonErr(c, err, 'Unable to save language preference.');
+    }
   });
 
   // Subscribe current authenticated user's device

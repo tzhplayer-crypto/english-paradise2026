@@ -12,18 +12,21 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { parseUrlToRoute, useApp } from '../context/AppContext';
+import { useApp, parseUrlToRoute } from '../context/AppContext';
+import { useLanguage } from '../context/LanguageContext';
+import { getBurmeseNavLabel } from '../i18n/burmeseCms';
 import { BRAND_NAME } from '../constants/branding';
 import { BrandLogo } from './BrandLogo';
+import { LanguageSwitcher } from './LanguageSwitcher';
 import { DEFAULT_NAV_ITEMS } from '../data/defaultSeed';
 import type { AppRoute, NavItemConfig, SkillModule, ThemeMode } from '../types';
 
-const MODULE_LINKS: { id: SkillModule; label: string; desc: string }[] = [
-  { id: 'listening', label: 'Listening', desc: 'Audio workshops & transcripts' },
-  { id: 'reading', label: 'Reading', desc: 'Passages & comprehension' },
-  { id: 'speaking', label: 'Speaking', desc: 'Dialogues & pronunciation' },
-  { id: 'writing', label: 'Writing', desc: 'Essays & teacher review' },
-  { id: 'grammar', label: 'Grammar', desc: 'Rules, drills & answer keys' },
+const MODULE_LINKS: { id: SkillModule; labelKey: string; descKey: string }[] = [
+  { id: 'listening', labelKey: 'nav.listening', descKey: 'nav.listeningDesc' },
+  { id: 'reading', labelKey: 'nav.reading', descKey: 'nav.readingDesc' },
+  { id: 'speaking', labelKey: 'nav.speaking', descKey: 'nav.speakingDesc' },
+  { id: 'writing', labelKey: 'nav.writing', descKey: 'nav.writingDesc' },
+  { id: 'grammar', labelKey: 'nav.grammar', descKey: 'nav.grammarDesc' },
 ];
 
 export function resolveNavTarget(
@@ -125,7 +128,12 @@ export function Navbar() {
     signOut,
     siteSettings,
     sitePages,
+    burmeseContent,
   } = useApp();
+  const { language, t, translateCms } = useLanguage();
+  const resolveNavLabel = (item: NavItemConfig) =>
+    (language === 'my' ? getBurmeseNavLabel(burmeseContent, item.id) : undefined) ||
+    translateCms(item.label);
 
   const [openDropdownId, setOpenDropdownId] = useState<string | null>(null);
   const [accountOpen, setAccountOpen] = useState(false);
@@ -186,9 +194,9 @@ export function Navbar() {
     ? themePreference
     : siteSettings.themeConfig?.defaultTheme || 'system';
   const themeOptions: { mode: ThemeMode; label: string; icon: typeof Sun }[] = [
-    { mode: 'system', label: 'System', icon: Monitor },
-    { mode: 'light', label: 'Light', icon: Sun },
-    { mode: 'dark', label: 'Dark', icon: Moon },
+    { mode: 'system', label: t('nav.themeSystem'), icon: Monitor },
+    { mode: 'light', label: t('nav.themeLight'), icon: Sun },
+    { mode: 'dark', label: t('nav.themeDark'), icon: Moon },
   ];
   const handleSelectTheme = (mode: ThemeMode) => {
     setThemeMenuOpen(false);
@@ -202,15 +210,15 @@ export function Navbar() {
       ref={headerRef}
       className="sticky top-0 z-40 border-b border-[var(--theme-border)] bg-[var(--theme-nav-bg)]/95 backdrop-blur transition-colors duration-150"
     >
-      <div className="max-w-[1280px] mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-3 sm:gap-6">
+      <div className="max-w-[1280px] mx-auto px-3 sm:px-8 h-16 flex items-center justify-between gap-2 sm:gap-6">
         {/* Zone 1: Brand Logo & Wordmark */}
         <button
           type="button"
           onClick={() => go({ name: 'home' })}
-          className="flex items-center gap-2.5 font-display text-xl font-bold tracking-tight text-[var(--theme-text-primary)] whitespace-nowrap shrink-0 hover:opacity-85 transition-opacity"
+          className="flex items-center gap-2 sm:gap-2.5 font-display text-base sm:text-xl font-bold tracking-tight text-[var(--theme-text-primary)] whitespace-nowrap min-w-0 shrink hover:opacity-85 transition-opacity"
         >
-          <BrandLogo className="w-10 h-10 object-contain bg-transparent shrink-0" width={40} height={40} />
-          <span>{siteSettings.brandName || BRAND_NAME}</span>
+          <BrandLogo className="w-8 h-8 sm:w-10 sm:h-10 object-contain bg-transparent shrink-0" width={40} height={40} />
+          <span className="truncate">{siteSettings.brandName || BRAND_NAME}</span>
         </button>
 
         {/* Zone 2: Dynamic Navigation Managed in Admin Dashboard */}
@@ -239,7 +247,7 @@ export function Navbar() {
                         : 'border-transparent hover:text-[var(--theme-text-primary)]'
                     }`}
                   >
-                    <span>{item.label}</span>
+                    <span>{resolveNavLabel(item)}</span>
                     <ChevronDown className="w-3.5 h-3.5 opacity-70" />
                   </button>
                   {isOpen && (
@@ -253,10 +261,10 @@ export function Navbar() {
                             className="w-full text-left px-3 py-2.5 rounded-lg hover:bg-[var(--theme-hover-bg)] transition-colors block"
                           >
                             <div className="text-sm font-semibold text-[var(--theme-text-primary)]">
-                              {mod.label}
+                              {t(mod.labelKey)}
                             </div>
                             <div className="text-xs text-[var(--theme-text-secondary)]">
-                              {mod.desc}
+                              {t(mod.descKey)}
                             </div>
                           </button>
                         ))}
@@ -266,10 +274,10 @@ export function Navbar() {
                           className="w-full text-left px-3 py-2.5 rounded-lg hover:bg-[var(--theme-hover-bg)] transition-colors block border-t border-[var(--theme-border)] mt-1"
                         >
                           <div className="text-sm font-semibold text-blue-600 dark:text-blue-400">
-                            Level Test
+                            {t('nav.levelTest')}
                           </div>
                           <div className="text-xs text-[var(--theme-text-secondary)]">
-                            15-question CEFR placement
+                            {t('nav.levelTestDesc')}
                           </div>
                         </button>
                       </div>
@@ -297,7 +305,7 @@ export function Navbar() {
                         : 'border-transparent hover:text-[var(--theme-text-primary)]'
                     }`}
                   >
-                    <span>{item.label}</span>
+                    <span>{resolveNavLabel(item)}</span>
                     <ChevronDown className="w-3.5 h-3.5 opacity-70" />
                   </button>
                   {isOpen && (
@@ -308,7 +316,7 @@ export function Navbar() {
                           onClick={() => handleNavClick(item)}
                           className="w-full text-left px-3 py-2 rounded-lg text-sm font-medium text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)]"
                         >
-                          {item.label}
+                          {resolveNavLabel(item)}
                         </button>
                         {customPages.map((pg) => (
                           <button
@@ -338,7 +346,7 @@ export function Navbar() {
                     : 'border-transparent hover:text-[var(--theme-text-primary)]'
                 }`}
               >
-                {item.label}
+                {resolveNavLabel(item)}
               </button>
             );
           })}
@@ -353,63 +361,68 @@ export function Navbar() {
               }`}
             >
               <Shield className="w-3.5 h-3.5 shrink-0" />
-              <span>Admin Dashboard</span>
+              <span>{t('nav.adminDashboard')}</span>
             </button>
           )}
         </nav>
 
-        {/* Zone 3: Primary Account Action + Mobile Menu */}
+        {/* Zone 3: Theme/Settings + Exact Language Switcher (always visible) + Account + Mobile Menu */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          {!firebaseUser ? (
-            <div className="hidden sm:flex items-center gap-2">
-              {canSwitchTheme && (
-                <div className="relative">
-                  <button
-                    type="button"
-                    aria-label="Theme preference"
-                    aria-expanded={themeMenuOpen}
-                    data-testid="header-theme-menu-button"
-                    onClick={() => {
-                      setOpenDropdownId(null);
-                      setThemeMenuOpen((v) => !v);
-                    }}
-                    className="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-[var(--theme-border)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] transition-colors"
-                    title={`Theme: ${activeThemeChoice}`}
-                  >
-                    <ActiveThemeIcon className="w-4 h-4" />
-                  </button>
-                  {themeMenuOpen && (
-                    <div
-                      role="menu"
-                      aria-label="Select theme mode"
-                      className="absolute right-0 top-full mt-2 w-40 bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-xl shadow-xl p-1.5 z-50 space-y-0.5"
-                    >
-                      {themeOptions.map((opt) => {
-                        const Icon = opt.icon;
-                        const selected = activeThemeChoice === opt.mode;
-                        return (
-                          <button
-                            key={opt.mode}
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={selected}
-                            data-testid={`header-theme-option-${opt.mode}`}
-                            onClick={() => handleSelectTheme(opt.mode)}
-                            className={`w-full text-left px-2.5 py-2 rounded-lg text-sm flex items-center gap-2 transition-colors ${
-                              selected
-                                ? 'bg-[var(--theme-hover-bg)] text-[var(--theme-text-primary)] font-semibold'
-                                : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-hover-bg)] hover:text-[var(--theme-text-primary)]'
-                            }`}
-                          >
-                            <Icon className="w-4 h-4 shrink-0" />
-                            <span>{opt.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
+          {canSwitchTheme && (
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                aria-label={t('nav.themePreference')}
+                aria-expanded={themeMenuOpen}
+                data-testid="header-theme-menu-button"
+                onClick={() => {
+                  setOpenDropdownId(null);
+                  setAccountOpen(false);
+                  setThemeMenuOpen((v) => !v);
+                }}
+                className="inline-flex items-center justify-center w-9 h-9 rounded-lg border border-[var(--theme-border)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] transition-colors"
+                title={t('nav.themePreference')}
+              >
+                <ActiveThemeIcon className="w-4 h-4" />
+              </button>
+              {themeMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label={t('nav.selectThemeMode')}
+                  className="absolute right-0 top-full mt-2 w-40 bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-xl shadow-xl p-1.5 z-50 space-y-0.5"
+                >
+                  {themeOptions.map((opt) => {
+                    const Icon = opt.icon;
+                    const selected = activeThemeChoice === opt.mode;
+                    return (
+                      <button
+                        key={opt.mode}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={selected}
+                        data-testid={`header-theme-option-${opt.mode}`}
+                        onClick={() => handleSelectTheme(opt.mode)}
+                        className={`w-full text-left px-2.5 py-2 rounded-lg text-sm flex items-center gap-2 transition-colors ${
+                          selected
+                            ? 'bg-[var(--theme-hover-bg)] text-[var(--theme-text-primary)] font-semibold'
+                            : 'text-[var(--theme-text-secondary)] hover:bg-[var(--theme-hover-bg)] hover:text-[var(--theme-text-primary)]'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Compact Language Switcher immediately beside the Settings/Theme control on ALL viewports */}
+          <LanguageSwitcher />
+
+          {!firebaseUser ? (
+            <div className="hidden sm:flex items-center gap-2">
               <button
                 type="button"
                 onClick={() => setAuthModalOpen(true)}
@@ -419,7 +432,7 @@ export function Navbar() {
                 }}
                 className="inline-flex items-center justify-center px-4 py-2 text-sm font-semibold rounded-lg hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
               >
-                Sign In
+                {t('nav.signIn')}
               </button>
             </div>
           ) : (
@@ -437,7 +450,7 @@ export function Navbar() {
                 className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-semibold rounded-lg hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
               >
                 <span className="max-w-[130px] truncate">
-                  {isAdmin ? 'Admin Console' : isTeacher ? 'Reviewer Portal' : 'My Learning'}
+                  {isAdmin ? t('nav.adminConsole') : isTeacher ? t('nav.reviewerPortal') : t('nav.myLearning')}
                 </span>
                 <ChevronDown className="w-3.5 h-3.5 opacity-80" />
               </button>
@@ -445,7 +458,7 @@ export function Navbar() {
                 <div className="absolute right-0 top-full mt-2 w-64 bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-xl shadow-xl p-2 z-50">
                   <div className="px-3 py-2 border-b border-[var(--theme-border)] mb-1">
                     <div className="text-sm font-semibold text-[var(--theme-text-primary)] truncate">
-                      {userProfile?.displayName || firebaseUser.displayName || 'Learner'}
+                      {userProfile?.displayName || firebaseUser.displayName || t('common.learner')}
                     </div>
                     <div className="text-xs text-[var(--theme-text-secondary)] truncate">
                       {firebaseUser.email}
@@ -457,7 +470,7 @@ export function Navbar() {
                     className="w-full text-left px-3 py-2 rounded-lg text-sm text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] flex items-center gap-2.5"
                   >
                     <LineChart className="w-4 h-4 text-[var(--theme-text-secondary)] shrink-0" />
-                    <span>Learning Progress</span>
+                    <span>{t('nav.learningProgress')}</span>
                   </button>
                   <button
                     type="button"
@@ -465,7 +478,7 @@ export function Navbar() {
                     className="w-full text-left px-3 py-2 rounded-lg text-sm text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] flex items-center gap-2.5"
                   >
                     <Bookmark className="w-4 h-4 text-[var(--theme-text-secondary)] shrink-0" />
-                    <span>My Saved Lessons</span>
+                    <span>{t('nav.mySavedLessons')}</span>
                   </button>
                   <button
                     type="button"
@@ -474,7 +487,7 @@ export function Navbar() {
                   >
                     <span className="inline-flex items-center gap-2.5">
                       <Bell className="w-4 h-4 text-[var(--theme-text-secondary)] shrink-0" />
-                      <span>Notifications</span>
+                      <span>{t('nav.notifications')}</span>
                     </span>
                     {unreadNotificationsCount > 0 && (
                       <span className="text-xs font-mono-tabular font-bold text-[var(--theme-accent)]">
@@ -488,7 +501,7 @@ export function Navbar() {
                     className="w-full text-left px-3 py-2 rounded-lg text-sm text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] flex items-center gap-2.5"
                   >
                     <User className="w-4 h-4 text-[var(--theme-text-secondary)] shrink-0" />
-                    <span>Student Profile</span>
+                    <span>{t('nav.studentProfile')}</span>
                   </button>
                   {(isAdmin || isTeacher) && (
                     <button
@@ -496,7 +509,7 @@ export function Navbar() {
                       onClick={() => go({ name: 'admin' })}
                       className="w-full text-left px-3 py-2 rounded-lg text-sm font-medium text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] mt-1 border-t border-[var(--theme-border)]"
                     >
-                      Admin Dashboard
+                      {t('nav.adminDashboard')}
                     </button>
                   )}
                   {isAdmin && (
@@ -505,7 +518,7 @@ export function Navbar() {
                       onClick={() => go({ name: 'editor', pageId: 'home' })}
                       className="w-full text-left px-3 py-2 rounded-lg text-sm font-semibold text-amber-700 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950/40"
                     >
-                      EDIT WEBSITE
+                      {t('nav.editWebsite')}
                     </button>
                   )}
 
@@ -515,7 +528,7 @@ export function Navbar() {
                       data-testid="dropdown-theme-selector"
                     >
                       <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--theme-text-secondary)] px-1 mb-1.5">
-                        Appearance
+                        {t('nav.appearance')}
                       </div>
                       <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[var(--theme-hover-bg)] border border-[var(--theme-border)]">
                         {themeOptions.map((opt) => {
@@ -551,7 +564,7 @@ export function Navbar() {
                     }}
                     className="w-full text-left px-3 py-2 rounded-lg text-sm text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 mt-1 border-t border-[var(--theme-border)]"
                   >
-                    Sign Out
+                    {t('nav.signOut')}
                   </button>
                 </div>
               )}
@@ -560,12 +573,12 @@ export function Navbar() {
 
           <button
             type="button"
-            aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
+            aria-label={mobileOpen ? t('nav.closeMenu') : t('nav.openMenu')}
             aria-expanded={mobileOpen}
             onClick={() => {
               setMobileOpen((v) => !v);
             }}
-            className="lg:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)]"
+            className="lg:hidden min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)]"
           >
             {mobileOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
           </button>
@@ -577,10 +590,10 @@ export function Navbar() {
         <div className="bg-[#0F2342] dark:bg-[#091020] text-white border-t border-slate-800 px-4 sm:px-8 py-2">
           <div className="max-w-[1280px] mx-auto flex flex-wrap items-center justify-between gap-2 sm:gap-3 text-xs">
             <span className="hidden sm:inline text-slate-300">
-              Site Owner Mode · Customize sections, navigation, theme colors, and lessons directly
+              {t('nav.ownerModeFull')}
             </span>
             <span className="sm:hidden text-slate-300 font-medium">
-              Site Owner Mode
+              {t('nav.ownerModeShort')}
             </span>
             <div className="flex items-center gap-2 sm:gap-2.5">
               <button
@@ -589,14 +602,14 @@ export function Navbar() {
                 className="px-3 py-1.5 rounded-md bg-white/10 hover:bg-white/20 font-semibold whitespace-nowrap inline-flex items-center gap-1.5"
               >
                 <Shield className="w-3.5 h-3.5 shrink-0" />
-                <span>Admin Dashboard</span>
+                <span>{t('nav.adminDashboard')}</span>
               </button>
               <button
                 type="button"
                 onClick={() => go({ name: 'editor', pageId: 'home' })}
                 className="px-3.5 py-1.5 rounded-md bg-amber-600 hover:bg-amber-500 font-bold whitespace-nowrap"
               >
-                EDIT WEBSITE
+                {t('nav.editWebsite')}
               </button>
             </div>
           </div>
@@ -618,7 +631,7 @@ export function Navbar() {
                     onClick={() => go({ name: 'module', module: mod.id })}
                     className="text-left px-3 py-2.5 min-h-[44px] rounded-lg text-sm font-medium text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)]"
                   >
-                    {mod.label}
+                    {t(mod.labelKey)}
                   </button>
                 ));
               }
@@ -629,7 +642,7 @@ export function Navbar() {
                   onClick={() => handleNavClick(item)}
                   className="text-left px-3 py-2.5 min-h-[44px] rounded-lg text-sm font-medium text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] truncate"
                 >
-                  {item.label}
+                  {resolveNavLabel(item)}
                 </button>
               );
             })}
@@ -638,7 +651,7 @@ export function Navbar() {
               onClick={() => go({ name: 'level-test' })}
               className="text-left px-3 py-2.5 min-h-[44px] rounded-lg text-sm font-medium text-blue-600 dark:text-blue-400 hover:bg-[var(--theme-hover-bg)]"
             >
-              Level Test
+              {t('nav.levelTest')}
             </button>
             {customPages.map((pg) => (
               <button
@@ -658,7 +671,7 @@ export function Navbar() {
                 {canSwitchTheme && (
                   <div className="space-y-1.5" data-testid="mobile-guest-theme-selector">
                     <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--theme-text-secondary)] px-1">
-                      Appearance
+                      {t('nav.appearance')}
                     </div>
                     <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[var(--theme-hover-bg)] border border-[var(--theme-border)]">
                       {themeOptions.map((opt) => {
@@ -696,14 +709,14 @@ export function Navbar() {
                   }}
                   className="w-full min-h-[44px] py-2.5 px-4 text-sm font-semibold rounded-lg"
                 >
-                  Sign In / Register
+                  {t('nav.signInRegister')}
                 </button>
               </div>
             ) : (
               <div className="w-full space-y-2">
                 <div className="px-3 py-2 rounded-lg bg-[var(--theme-hover-bg)] border border-[var(--theme-border)]">
                   <div className="text-sm font-semibold text-[var(--theme-text-primary)] truncate">
-                    {userProfile?.displayName || firebaseUser.displayName || 'Learner'}
+                    {userProfile?.displayName || firebaseUser.displayName || t('common.learner')}
                   </div>
                   <div className="text-xs text-[var(--theme-text-secondary)] truncate">
                     {firebaseUser.email}
@@ -716,7 +729,7 @@ export function Navbar() {
                     className="min-h-[44px] py-2.5 px-3 bg-[var(--theme-hover-bg)] text-[var(--theme-text-primary)] text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 border border-[var(--theme-border)]"
                   >
                     <LineChart className="w-3.5 h-3.5 shrink-0" />
-                    <span>Progress</span>
+                    <span>{t('nav.progress')}</span>
                   </button>
                   <button
                     type="button"
@@ -724,7 +737,7 @@ export function Navbar() {
                     className="min-h-[44px] py-2.5 px-3 bg-[var(--theme-hover-bg)] text-[var(--theme-text-primary)] text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 border border-[var(--theme-border)]"
                   >
                     <Bookmark className="w-3.5 h-3.5 shrink-0" />
-                    <span>Saved Lessons</span>
+                    <span>{t('nav.savedLessons')}</span>
                   </button>
                   <button
                     type="button"
@@ -733,7 +746,7 @@ export function Navbar() {
                   >
                     <Bell className="w-3.5 h-3.5 shrink-0" />
                     <span>
-                      Notifications{unreadNotificationsCount > 0 ? ` (${unreadNotificationsCount})` : ''}
+                      {t('nav.notifications')}{unreadNotificationsCount > 0 ? ` (${unreadNotificationsCount})` : ''}
                     </span>
                   </button>
                   <button
@@ -742,7 +755,7 @@ export function Navbar() {
                     className="min-h-[44px] py-2.5 px-3 bg-[var(--theme-hover-bg)] text-[var(--theme-text-primary)] text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 border border-[var(--theme-border)]"
                   >
                     <User className="w-3.5 h-3.5 shrink-0" />
-                    <span>Profile</span>
+                    <span>{t('nav.profile')}</span>
                   </button>
                 </div>
                 {(isAdmin || isTeacher) && (
@@ -756,7 +769,7 @@ export function Navbar() {
                     className="w-full min-h-[44px] py-2.5 px-3 text-sm font-semibold rounded-lg inline-flex items-center justify-center gap-2"
                   >
                     <Shield className="w-4 h-4 shrink-0" />
-                    <span>Admin Dashboard</span>
+                    <span>{t('nav.adminDashboard')}</span>
                   </button>
                 )}
                 {isAdmin && (
@@ -765,14 +778,14 @@ export function Navbar() {
                     onClick={() => go({ name: 'editor', pageId: 'home' })}
                     className="w-full min-h-[44px] py-2.5 px-3 bg-amber-600 text-white text-sm font-semibold rounded-lg"
                   >
-                    EDIT WEBSITE
+                    {t('nav.editWebsite')}
                   </button>
                 )}
 
                 {canSwitchTheme && (
                   <div className="space-y-1.5 pt-1" data-testid="mobile-theme-selector">
                     <div className="text-[11px] font-semibold uppercase tracking-wide text-[var(--theme-text-secondary)] px-1">
-                      Appearance
+                      {t('nav.appearance')}
                     </div>
                     <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-[var(--theme-hover-bg)] border border-[var(--theme-border)]">
                       {themeOptions.map((opt) => {
@@ -807,7 +820,7 @@ export function Navbar() {
                   }}
                   className="w-full min-h-[44px] py-2.5 px-3 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-400 text-sm font-semibold rounded-lg"
                 >
-                  Sign Out
+                  {t('nav.signOut')}
                 </button>
               </div>
             )}

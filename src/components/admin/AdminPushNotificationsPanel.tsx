@@ -11,6 +11,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { timestampToMillis } from '../../context/AppContext';
+import { useLanguage } from '../../context/LanguageContext';
 import {
   cancelAdminPushCampaign,
   createAdminPushCampaign,
@@ -70,6 +71,7 @@ export function AdminPushNotificationsPanel({
   users,
   onToast,
 }: AdminPushNotificationsPanelProps) {
+  const { t } = useLanguage();
   const [status, setStatus] = useState<AdminPushStatus | null>(null);
   const [campaigns, setCampaigns] = useState<PushCampaign[]>([]);
   const [loading, setLoading] = useState(true);
@@ -325,23 +327,23 @@ export function AdminPushNotificationsPanel({
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-5 space-y-1">
           <div className="text-xs font-medium text-[var(--theme-text-secondary)]">
-            Push Delivery Status
+            {t('admin.push.statusLabel')}
           </div>
           <div className="flex items-center gap-2 text-base font-semibold text-[var(--theme-text-primary)]">
             {status?.configured ? (
               <>
                 <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                <span>VAPID Configured</span>
+                <span>{t('admin.push.vapidReady')}</span>
               </>
             ) : (
               <>
                 <AlertTriangle className="w-4 h-4 text-amber-600" />
                 <span>
                   {loading
-                    ? 'Checking...'
+                    ? t('admin.push.checking')
                     : status && status.missingSecrets.length === 0 && (status.invalidConfig?.length || 0) > 0
-                      ? 'Config Invalid'
-                      : 'Secrets Required'}
+                      ? t('admin.push.configInvalid')
+                      : t('admin.push.secretsRequired')}
                 </span>
               </>
             )}
@@ -354,7 +356,7 @@ export function AdminPushNotificationsPanel({
 
         <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-5 space-y-1">
           <div className="text-xs font-medium text-[var(--theme-text-secondary)]">
-            Active Subscribed Devices
+            {t('admin.push.activeDevices')}
           </div>
           <div className="text-2xl font-bold font-mono-tabular text-[var(--theme-text-primary)]">
             {status ? status.activeSubscriptions : '—'}
@@ -366,7 +368,7 @@ export function AdminPushNotificationsPanel({
 
         <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-5 flex flex-col justify-between gap-3">
           <div className="text-xs font-medium text-[var(--theme-text-secondary)]">
-            Quick Actions
+            {t('admin.push.quickActions')}
           </div>
           <div className="flex flex-wrap gap-2">
             <button
@@ -376,7 +378,7 @@ export function AdminPushNotificationsPanel({
               className="min-h-[38px] px-3.5 py-2 rounded-lg bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
             >
               <Bell className="w-3.5 h-3.5" />
-              <span>{testingSelf ? 'Sending...' : 'Test My Device'}</span>
+              <span>{testingSelf ? t('common.sending') : t('admin.push.testMyDevice')}</span>
             </button>
             <button
               type="button"
@@ -385,7 +387,7 @@ export function AdminPushNotificationsPanel({
               className="min-h-[38px] px-3 py-2 rounded-lg border border-[var(--theme-border)] hover:bg-[var(--theme-hover-bg)] text-xs font-semibold text-[var(--theme-text-primary)] inline-flex items-center gap-1.5"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-              <span>Refresh</span>
+              <span>{t('admin.push.refresh')}</span>
             </button>
           </div>
         </div>
@@ -673,7 +675,7 @@ export function AdminPushNotificationsPanel({
           <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-page-bg)] p-4 shadow-sm space-y-3">
             <div className="flex items-start gap-3">
               <img
-                src="/icons/icon-192x192.png?v=ep20261225"
+                src="/icons/icon-192x192.png?v=ep20261226"
                 alt="English Paradise notification icon"
                 className="w-10 h-10 rounded-lg border border-[var(--theme-border)] object-contain shrink-0 bg-white"
               />

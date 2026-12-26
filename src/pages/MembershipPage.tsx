@@ -1,6 +1,12 @@
 import { useEffect, useState } from 'react';
 import { AlertCircle, Check, Clock, ShieldCheck } from 'lucide-react';
 import { timestampToMillis, useApp } from '../context/AppContext';
+import { useLanguage } from '../context/LanguageContext';
+import {
+  containsMyanmarScript,
+  getBurmesePlanFeatures,
+  getBurmesePlanText,
+} from '../i18n/burmeseCms';
 import { sanitizeDisplayUrl } from '../utils/mediaUpload';
 
 function formatPlanExpiry(raw: unknown): string {
@@ -16,6 +22,7 @@ function formatPlanExpiry(raw: unknown): string {
 export function MembershipPage() {
   const {
     membershipPlans,
+    burmeseContent,
     userProfile,
     firebaseUser,
     myPurchaseRequests,
@@ -25,6 +32,7 @@ export function MembershipPage() {
     openPaymentModal,
     setAuthModalOpen,
   } = useApp();
+  const { language, t, translateCms } = useLanguage();
 
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
   const enabledPlans = membershipPlans.filter((p) => p.isPublished !== false);
@@ -40,51 +48,53 @@ export function MembershipPage() {
   );
   const expiryText = formatPlanExpiry(userProfile?.membershipExpiresAt);
 
+  // Always show all 3 membership plan cards side-by-side in ONE horizontal row on mobile, tablet, and desktop.
   const gridClass =
     enabledPlans.length <= 1
       ? 'max-w-xl mx-auto'
       : enabledPlans.length === 2
-        ? 'grid grid-cols-1 md:grid-cols-2 gap-6 max-w-4xl mx-auto'
-        : 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6';
+        ? 'grid grid-cols-2 gap-2 sm:gap-4 lg:gap-6 max-w-4xl mx-auto'
+        : 'grid grid-cols-3 gap-1.5 sm:gap-3 lg:gap-6';
 
   return (
-    <main className="max-w-[1200px] mx-auto px-4 sm:px-6 py-10 sm:py-16 space-y-10 sm:space-y-12 min-w-0">
-      <div className="text-center max-w-2xl mx-auto space-y-3">
-        <p className="text-xs font-semibold text-[var(--theme-accent)] tracking-wide uppercase">
-          Flexible One-Time Study Plans
+    <main className="max-w-[1200px] mx-auto px-2 sm:px-4 lg:px-6 py-8 sm:py-12 lg:py-16 space-y-6 sm:space-y-10 lg:space-y-12 min-w-0">
+      <div className="text-center max-w-2xl mx-auto space-y-2 sm:space-y-3 px-2">
+        <p className="text-[11px] sm:text-xs font-semibold text-[var(--theme-accent)] tracking-wide uppercase">
+          {t('membership.kicker')}
         </p>
-        <h1 className="font-display text-[clamp(1.85rem,4vw,2.75rem)] leading-tight font-semibold text-[var(--theme-text-primary)]">
-          Choose Your English Paradise Membership
+        <h1 className="font-display text-[clamp(1.5rem,4vw,2.75rem)] leading-tight font-semibold text-[var(--theme-text-primary)]">
+          {t('membership.title')}
         </h1>
-        <p className="text-sm sm:text-base text-[var(--theme-text-secondary)] leading-relaxed">
-          Start with a focused 30-day plan, unlock all five skills for 180 days, or get permanent
-          Lifetime Access with a single payment and no auto-renewals.
+        <p className="text-xs sm:text-sm lg:text-base text-[var(--theme-text-secondary)] leading-relaxed">
+          {t('membership.subtitle')}
         </p>
       </div>
 
       {/* Current Account Membership Status Banner */}
       {firebaseUser && (hasLessonAccess || isMembershipExpired || pendingRequest) && (
-        <div className="max-w-3xl mx-auto">
+        <div className="max-w-3xl mx-auto px-1">
           {hasLessonAccess ? (
             <div className="p-4 sm:p-5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-start gap-3">
                 <ShieldCheck className="w-5 h-5 text-emerald-700 dark:text-emerald-300 shrink-0 mt-0.5" />
                 <div className="text-sm min-w-0">
                   <div className="font-semibold text-[var(--theme-text-primary)]">
-                    Active Plan: {userProfile?.activePlanName || 'Lifetime Membership'}
+                    {t('membership.activePlanPrefix', {
+                      plan: translateCms(userProfile?.activePlanName || 'Lifetime Membership'),
+                    })}
                   </div>
                   <p className="text-xs text-[var(--theme-text-secondary)] mt-0.5">
                     {hasPermanentLifetime
-                      ? 'Permanent, non-expiring access to all five English skill modules and future updates.'
+                      ? t('membership.activeLifetimeDesc')
                       : expiryText
-                        ? `Your membership is active through ${expiryText}. You can upgrade anytime below.`
-                        : 'Your membership is currently active.'}
+                        ? t('membership.activeUntilDesc', { date: expiryText })
+                        : t('membership.activeGenericDesc')}
                   </p>
                 </div>
               </div>
               {pendingRequest && (
                 <span className="px-3 py-1.5 rounded-lg bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 text-xs font-semibold shrink-0">
-                  Upgrade Pending Review
+                  {t('membership.upgradePendingReview')}
                 </span>
               )}
             </div>
@@ -93,11 +103,13 @@ export function MembershipPage() {
               <AlertCircle className="w-5 h-5 text-rose-700 dark:text-rose-300 shrink-0 mt-0.5" />
               <div className="text-sm min-w-0">
                 <div className="font-semibold text-[var(--theme-text-primary)]">
-                  Your previous plan ({userProfile?.activePlanName || 'Membership'}) expired
-                  {expiryText ? ` on ${expiryText}` : ''}
+                  {t('membership.expiredTitle', {
+                    plan: translateCms(userProfile?.activePlanName || 'Membership'),
+                  })}
+                  {expiryText ? t('membership.expiredOn', { date: expiryText }) : ''}
                 </div>
                 <p className="text-xs text-[var(--theme-text-secondary)] mt-0.5">
-                  Choose any plan below to renew or upgrade to Lifetime Access.
+                  {t('membership.expiredDesc')}
                 </p>
               </div>
             </div>
@@ -107,15 +119,19 @@ export function MembershipPage() {
                 <Clock className="w-5 h-5 text-amber-700 dark:text-amber-300 shrink-0 mt-0.5" />
                 <div className="text-sm min-w-0">
                   <div className="font-semibold text-[var(--theme-text-primary)]">
-                    Pending Payment Verification · {pendingRequest.planName || 'Membership'}
+                    {t('membership.pendingTitle', {
+                      plan: translateCms(pendingRequest.planName || 'Membership'),
+                    })}
                   </div>
                   <p className="text-xs text-[var(--theme-text-secondary)] mt-0.5">
-                    Request for {pendingRequest.amount.toLocaleString()} {pendingRequest.currency} is
-                    awaiting admin approval.
+                    {t('membership.pendingDesc', {
+                      amount: pendingRequest.amount.toLocaleString(),
+                      currency: pendingRequest.currency,
+                    })}
                     {(pendingRequest.transactionId || pendingRequest.paymentReference) && (
                       <>
                         {' '}
-                        Reference:{' '}
+                        {t('membership.reference')}{' '}
                         <span className="font-mono-tabular font-semibold">
                           {pendingRequest.transactionId || pendingRequest.paymentReference}
                         </span>
@@ -129,20 +145,20 @@ export function MembershipPage() {
                 onClick={() => openPaymentModal()}
                 className="px-3.5 py-2 rounded-lg border border-amber-300 dark:border-amber-700 text-xs font-semibold text-amber-900 dark:text-amber-100 hover:bg-amber-100/60 dark:hover:bg-amber-900/40 shrink-0"
               >
-                View Payment Status
+                {t('membership.viewPaymentStatus')}
               </button>
             </div>
           ) : null}
         </div>
       )}
 
-      {/* Membership Plans Grid */}
+      {/* Membership Plans Grid — strictly 3 columns in ONE horizontal row on mobile, tablet & desktop */}
       {enabledPlans.length === 0 ? (
         <div className="max-w-lg mx-auto bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-8 text-center text-sm text-[var(--theme-text-secondary)]">
-          No membership plans are currently published. Please check back shortly.
+          {t('membership.nonePublished')}
         </div>
       ) : (
-        <div className={`${gridClass} items-stretch min-w-0`}>
+        <div className={`${gridClass} items-stretch min-w-0`} data-testid="membership-plans-grid">
           {enabledPlans.map((plan) => {
             const cardStyles = plan.cardStyles || {};
             const cardImageUrl = sanitizeDisplayUrl(cardStyles.imageUrl);
@@ -165,8 +181,38 @@ export function MembershipPage() {
                     ? 'var(--theme-border)'
                     : '#0F2342');
             const accent = cardStyles.accentColor || '#F59E0B';
-            const cardPriceSubtitle = (plan.priceSubtitle || '').trim();
+            const cardPriceSubtitle = (
+              (language === 'my'
+                ? getBurmesePlanText(burmeseContent, plan.id, 'priceSubtitle')
+                : undefined) ||
+              plan.priceSubtitle ||
+              ''
+            ).trim();
             const modulesList = plan.allowedModules || [];
+            const planName =
+              (language === 'my'
+                ? getBurmesePlanText(burmeseContent, plan.id, 'name')
+                : undefined) || translateCms(plan.name);
+            const planTagline =
+              (language === 'my'
+                ? getBurmesePlanText(burmeseContent, plan.id, 'tagline')
+                : undefined) || translateCms(plan.tagline?.trim());
+            const planBillingLabel =
+              (language === 'my'
+                ? getBurmesePlanText(burmeseContent, plan.id, 'billingLabel')
+                : undefined) || translateCms(plan.billingLabel?.trim());
+            const planDescription =
+              (language === 'my'
+                ? getBurmesePlanText(burmeseContent, plan.id, 'description')
+                : undefined) || translateCms(plan.description);
+            const planFeatures =
+              (language === 'my'
+                ? getBurmesePlanFeatures(burmeseContent, plan.id)
+                : undefined) || plan.features.map((f) => translateCms(f));
+            const planButtonText =
+              (language === 'my'
+                ? getBurmesePlanText(burmeseContent, plan.id, 'buttonText')
+                : undefined) || translateCms(plan.buttonText);
 
             const isCurrentActivePlan =
               hasLessonAccess &&
@@ -184,15 +230,16 @@ export function MembershipPage() {
                   backgroundColor: effectiveBg,
                   color: effectiveFg,
                   borderColor: effectiveBorder,
-                  borderRadius: `${cardStyles.borderRadius ?? 20}px`,
+                  borderRadius: `clamp(10px, 1.8vw, ${cardStyles.borderRadius ?? 20}px)`,
+                  ['--plan-img-h' as string]: `${rawImgHeight}px`,
                 }}
-                className={`border p-5 sm:p-8 shadow-lg flex flex-col justify-between space-y-6 min-w-0 break-words ${
+                className={`border h-full p-2 sm:p-3.5 lg:p-8 shadow-md lg:shadow-lg flex flex-col gap-2 sm:gap-3 lg:gap-6 min-w-0 overflow-hidden break-words ${
                   plan.highlighted ? 'ring-1 ring-amber-400/50' : ''
                 }`}
               >
-                <div className="space-y-5 min-w-0">
+                <div className="space-y-1.5 sm:space-y-2.5 lg:space-y-5 min-w-0 flex-1 flex flex-col">
                   {cardImageUrl && !brokenImages[plan.id] && (
-                    <div className="w-full flex justify-center overflow-hidden">
+                    <div className="w-full flex justify-center overflow-hidden rounded-md sm:rounded-lg lg:rounded-xl shrink-0">
                       <img
                         src={cardImageUrl}
                         alt={cardStyles.imageAlt || `${plan.name} visual`}
@@ -203,115 +250,160 @@ export function MembershipPage() {
                         style={{
                           width: cardStyles.imageWidth || '100%',
                           maxWidth: '100%',
-                          height: `clamp(150px, 34vw, ${rawImgHeight}px)`,
                           objectFit: cardStyles.imageFit || 'cover',
                           objectPosition: cardStyles.imagePosition || 'center',
-                          borderRadius: `${cardStyles.imageBorderRadius ?? 12}px`,
+                          borderRadius: `clamp(6px, 1.5vw, ${cardStyles.imageBorderRadius ?? 12}px)`,
                         }}
-                        className="block"
+                        className="block w-full aspect-[16/10] lg:aspect-auto lg:h-[var(--plan-img-h)]"
                       />
                     </div>
                   )}
 
                   <div
-                    className={`space-y-2 border-b pb-5 ${
+                    className={`space-y-1 sm:space-y-1.5 lg:space-y-2 border-b pb-2 sm:pb-3 lg:pb-5 ${
                       isLightCard ? 'border-[var(--theme-border)]' : 'border-white/15'
                     }`}
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      {plan.billingLabel?.trim() ? (
+                    <div className="flex items-center justify-between gap-1 min-h-[14px] sm:min-h-[18px]">
+                      {planBillingLabel || planTagline ? (
                         <span
                           style={{ color: accent }}
-                          className="text-xs font-semibold uppercase tracking-wider"
+                          className={`text-[7.5px] sm:text-[9.5px] lg:text-xs font-semibold uppercase tracking-tight sm:tracking-wide leading-tight truncate min-w-0 ${
+                            containsMyanmarScript(planBillingLabel || planTagline)
+                              ? 'myanmar-script'
+                              : ''
+                          }`}
                         >
-                          {plan.billingLabel.trim()}
+                          {planBillingLabel || planTagline}
                         </span>
                       ) : (
                         <span />
                       )}
                       {isCurrentActivePlan ? (
-                        <span className="px-2.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-600 dark:text-emerald-300 text-[11px] font-semibold">
-                          Active Plan
+                        <span className="px-1 sm:px-2 lg:px-2.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-600 dark:text-emerald-300 text-[6.5px] sm:text-[8.5px] lg:text-[11px] font-semibold shrink-0 leading-none">
+                          {t('membership.badgeActive')}
                         </span>
                       ) : plan.highlighted ? (
                         <span
                           style={{ color: accent }}
-                          className="text-[11px] font-semibold uppercase tracking-wider"
+                          className="text-[6.5px] sm:text-[8.5px] lg:text-[11px] font-semibold uppercase tracking-tight sm:tracking-wide shrink-0 leading-none hidden sm:inline"
                         >
-                          Most Popular
+                          {t('membership.badgePopular')}
                         </span>
                       ) : null}
                     </div>
 
-                    <h2 className="font-display text-2xl sm:text-3xl font-semibold">
-                      {plan.name}
+                    <h2
+                      className={`font-display text-[10.5px] sm:text-[13px] lg:text-3xl font-semibold leading-[1.2] break-words line-clamp-2 min-h-[2.4em] sm:min-h-[2.4em] lg:min-h-0 lg:line-clamp-none ${
+                        containsMyanmarScript(planName) ? 'myanmar-script' : ''
+                      }`}
+                    >
+                      {planName}
                     </h2>
-                    {plan.tagline?.trim() && (
-                      <p className="text-xs sm:text-sm opacity-85">{plan.tagline.trim()}</p>
+                    {planTagline && (
+                      <p
+                        className={`hidden sm:block text-[10px] lg:text-sm opacity-85 leading-snug line-clamp-1 lg:line-clamp-none ${
+                          containsMyanmarScript(planTagline) ? 'myanmar-script' : ''
+                        }`}
+                      >
+                        {planTagline}
+                      </p>
                     )}
-                    {plan.description && (
-                      <p className="text-xs opacity-75 leading-relaxed pt-1">
-                        {plan.description}
+                    {planDescription && (
+                      <p
+                        className={`hidden sm:block text-[9.5px] lg:text-xs opacity-75 leading-snug lg:leading-relaxed pt-0.5 line-clamp-2 lg:line-clamp-none ${
+                          containsMyanmarScript(planDescription) ? 'myanmar-script' : ''
+                        }`}
+                      >
+                        {planDescription}
                       </p>
                     )}
 
-                    <div className="pt-3">
-                      <div className="text-3xl font-bold font-mono-tabular tracking-tight">
+                    <div className="pt-0.5 sm:pt-1.5 lg:pt-3">
+                      <div className="text-[11px] sm:text-[15px] lg:text-3xl font-bold font-mono-tabular tracking-tight leading-tight whitespace-nowrap">
                         {Number(plan.priceAmount ?? 0).toLocaleString()}{' '}
-                        <span className="text-lg font-semibold">{plan.currency || 'MMK'}</span>
+                        <span className="text-[7.5px] sm:text-[10px] lg:text-lg font-semibold">
+                          {plan.currency || 'MMK'}
+                        </span>
                       </div>
                       {cardPriceSubtitle && (
-                        <div className="text-xs opacity-80 mt-0.5">{cardPriceSubtitle}</div>
+                        <div
+                          className={`text-[7.5px] sm:text-[9.5px] lg:text-xs opacity-80 mt-0.5 truncate lg:whitespace-normal ${
+                            containsMyanmarScript(translateCms(cardPriceSubtitle))
+                              ? 'myanmar-script'
+                              : ''
+                          }`}
+                        >
+                          {translateCms(cardPriceSubtitle)}
+                        </div>
                       )}
                     </div>
                   </div>
 
                   {modulesList.length > 0 && (
-                    <div className="text-xs leading-relaxed opacity-85">
+                    <div className="text-[9px] sm:text-[9.5px] lg:text-xs leading-snug opacity-85 hidden sm:block line-clamp-2 lg:line-clamp-none">
                       <span className="font-semibold uppercase tracking-wider opacity-75">
-                        Included Skills:{' '}
+                        {t('membership.includedSkills')}{' '}
                       </span>
                       <span className="capitalize font-medium">{modulesList.join(', ')}</span>
                     </div>
                   )}
 
-                  <ul className="space-y-2.5 text-sm">
-                    {plan.features.map((feat, idx) => (
-                      <li key={idx} className="flex items-start gap-2.5">
-                        <Check style={{ color: accent }} className="w-4 h-4 mt-0.5 shrink-0" />
-                        <span className="leading-snug min-w-0">{feat}</span>
+                  <ul className="space-y-1 sm:space-y-1.5 lg:space-y-2.5 text-[8.5px] sm:text-[10px] lg:text-sm flex-1">
+                    {planFeatures.map((feat, idx) => (
+                      <li
+                        key={idx}
+                        className={`items-start gap-1 sm:gap-1.5 lg:gap-2.5 leading-tight sm:leading-snug ${
+                          idx >= 5
+                            ? 'hidden lg:flex'
+                            : idx >= 3
+                              ? 'hidden sm:flex'
+                              : 'flex'
+                        }`}
+                      >
+                        <Check
+                          style={{ color: accent }}
+                          className="w-2.5 h-2.5 sm:w-3 sm:h-3 lg:w-4 lg:h-4 mt-0.5 shrink-0"
+                        />
+                        <span
+                          className={`min-w-0 break-words line-clamp-2 lg:line-clamp-none ${
+                            containsMyanmarScript(feat) ? 'myanmar-script' : ''
+                          }`}
+                        >
+                          {feat}
+                        </span>
                       </li>
                     ))}
                   </ul>
                 </div>
 
                 <div
-                  className={`pt-4 border-t space-y-2.5 ${
+                  className={`mt-auto pt-2 sm:pt-2.5 lg:pt-4 border-t space-y-1 sm:space-y-1.5 lg:space-y-2.5 ${
                     isLightCard ? 'border-[var(--theme-border)]' : 'border-white/15'
                   }`}
                 >
                   {isCurrentActivePlan ? (
-                    <div className="min-h-[46px] px-4 py-2.5 rounded-xl bg-emerald-500/15 border border-emerald-400/40 flex items-center justify-center gap-2 text-xs font-semibold">
-                      <ShieldCheck className="w-4 h-4 shrink-0" />
-                      <span>
+                    <div className="min-h-[28px] sm:min-h-[36px] lg:min-h-[46px] px-1.5 sm:px-3 lg:px-4 py-1 sm:py-2 rounded-md sm:rounded-lg lg:rounded-xl bg-emerald-500/15 border border-emerald-400/40 flex items-center justify-center gap-1 sm:gap-2 text-[8.5px] sm:text-[10.5px] lg:text-xs font-semibold text-center leading-tight">
+                      <ShieldCheck className="w-3 h-3 sm:w-3.5 sm:h-3.5 lg:w-4 lg:h-4 shrink-0" />
+                      <span className="truncate">
                         {hasPermanentLifetime
-                          ? 'Active · Lifetime Access'
+                          ? t('membership.activeLifetimePill')
                           : expiryText
-                            ? `Active until ${expiryText}`
-                            : 'Current Active Plan'}
+                            ? t('membership.activeUntilPill', { date: expiryText })
+                            : t('membership.currentActivePlan')}
                       </span>
                     </div>
                   ) : coveredByLifetime ? (
-                    <div className="min-h-[46px] px-4 py-2.5 rounded-xl border border-current/20 flex items-center justify-center text-xs font-medium opacity-75">
-                      Included in Your Lifetime Plan
+                    <div className="min-h-[28px] sm:min-h-[36px] lg:min-h-[46px] px-1.5 sm:px-3 lg:px-4 py-1 sm:py-2 rounded-md sm:rounded-lg lg:rounded-xl border border-current/20 flex items-center justify-center text-[8.5px] sm:text-[10.5px] lg:text-xs font-medium opacity-75 text-center leading-tight">
+                      <span className="truncate">{t('membership.includedInLifetime')}</span>
                     </div>
                   ) : isPendingForThisPlan ? (
                     <button
                       type="button"
                       onClick={() => openPaymentModal(plan)}
-                      className="w-full min-h-[46px] py-2.5 px-4 rounded-xl border border-amber-400/50 bg-amber-500/15 text-xs font-semibold hover:opacity-90 transition-opacity"
+                      className="w-full min-h-[28px] sm:min-h-[36px] lg:min-h-[46px] py-1 sm:py-2 px-1.5 sm:px-3 lg:px-4 rounded-md sm:rounded-lg lg:rounded-xl border border-amber-400/50 bg-amber-500/15 text-[8.5px] sm:text-[10.5px] lg:text-xs font-semibold hover:opacity-90 transition-opacity leading-tight truncate"
                     >
-                      Pending Verification · View Details
+                      {t('membership.pendingViewDetails')}
                     </button>
                   ) : (
                     <button
@@ -322,20 +414,22 @@ export function MembershipPage() {
                         backgroundColor: cardStyles.buttonColor || '#D97706',
                         color: cardStyles.buttonTextColor || '#FFFFFF',
                       }}
-                      className="w-full min-h-[46px] py-3 px-5 rounded-xl text-sm font-semibold transition-opacity hover:opacity-95 disabled:opacity-55"
+                      className={`w-full min-h-[28px] sm:min-h-[36px] lg:min-h-[46px] py-1 sm:py-2 lg:py-3 px-1.5 sm:px-3 lg:px-5 rounded-md sm:rounded-lg lg:rounded-xl text-[8.5px] sm:text-[10.5px] lg:text-sm font-semibold transition-opacity hover:opacity-95 disabled:opacity-55 leading-tight truncate ${
+                        containsMyanmarScript(planButtonText) ? 'myanmar-script' : ''
+                      }`}
                     >
                       {pendingRequest
-                        ? 'Verification Already Pending'
+                        ? t('membership.verificationPending')
                         : hasLessonAccess
-                          ? `Upgrade to ${plan.name}`
-                          : plan.buttonText || `Choose ${plan.name}`}
+                          ? t('membership.upgradeTo', { plan: planName })
+                          : planButtonText || t('membership.choosePlan', { plan: planName })}
                     </button>
                   )}
 
-                  <p className="text-[11px] text-center opacity-70">
-                    {plan.billingLabel?.trim()
-                      ? `${plan.billingLabel.trim()} · Verified activation only`
-                      : 'Verified activation only'}
+                  <p className="text-[8px] sm:text-[9.5px] lg:text-[11px] text-center opacity-70 leading-tight hidden sm:block truncate">
+                    {planBillingLabel
+                      ? `${planBillingLabel} · ${t('membership.verifiedActivationOnly')}`
+                      : t('membership.verifiedActivationOnly')}
                   </p>
                 </div>
               </div>
@@ -345,46 +439,43 @@ export function MembershipPage() {
       )}
 
       {!firebaseUser && (
-        <div className="text-center text-xs text-[var(--theme-text-secondary)]">
-          Have a student account?{' '}
+        <div className="text-center text-xs text-[var(--theme-text-secondary)] px-2">
+          {t('membership.haveAccount')}{' '}
           <button
             type="button"
             onClick={() => setAuthModalOpen(true)}
             className="underline font-semibold text-[var(--theme-text-primary)] hover:opacity-80"
           >
-            Sign in first
+            {t('membership.signInFirst')}
           </button>{' '}
-          to track verification status and unlock your selected plan directly in your Student Portal.
+          {t('membership.signInFirstSuffix')}
         </div>
       )}
 
       {/* Clear Billing Safeguards */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 sm:gap-6">
-        <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-xl p-5 space-y-1.5 min-w-0">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-6 px-1">
+        <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-xl p-4 sm:p-5 space-y-1.5 min-w-0">
           <div className="text-sm font-semibold text-[var(--theme-text-primary)]">
-            No Auto-Renewals
+            {t('membership.safeguard1Title')}
           </div>
           <p className="text-xs sm:text-sm text-[var(--theme-text-secondary)] leading-relaxed">
-            Every plan uses a clear one-time transfer. You are never billed automatically or locked
-            into recurring monthly charges.
+            {t('membership.safeguard1Desc')}
           </p>
         </div>
-        <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-xl p-5 space-y-1.5 min-w-0">
+        <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-xl p-4 sm:p-5 space-y-1.5 min-w-0">
           <div className="text-sm font-semibold text-[var(--theme-text-primary)]">
-            Upgrade Anytime
+            {t('membership.safeguard2Title')}
           </div>
           <p className="text-xs sm:text-sm text-[var(--theme-text-secondary)] leading-relaxed">
-            Start with Starter or Standard and upgrade to full Lifetime Access whenever you are
-            ready—keeping uninterrupted study access while pending.
+            {t('membership.safeguard2Desc')}
           </p>
         </div>
-        <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-xl p-5 space-y-1.5 min-w-0">
+        <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-xl p-4 sm:p-5 space-y-1.5 min-w-0">
           <div className="text-sm font-semibold text-[var(--theme-text-primary)]">
-            Verified Activation
+            {t('membership.safeguard3Title')}
           </div>
           <p className="text-xs sm:text-sm text-[var(--theme-text-secondary)] leading-relaxed">
-            Membership access and expiration dates are verified and activated securely on the server
-            by an authorized administrator.
+            {t('membership.safeguard3Desc')}
           </p>
         </div>
       </div>

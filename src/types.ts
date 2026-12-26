@@ -518,11 +518,14 @@ export interface PaymentSubmissionResult {
   membershipStatus: MembershipStatus;
   planId: string;
   planName: string;
-  telegramNotificationStatus?: 'sent' | 'failed';
+  paymentOcrStatus?: 'disabled' | 'processing' | 'completed' | 'failed' | 'manual_review';
+  paymentOcrApproved?: boolean;
+  idempotentReplay?: boolean;
+  telegramNotificationStatus?: 'pending' | 'sent' | 'failed';
   telegramNotificationSent?: boolean;
   telegramMessageId?: string;
   telegramError?: string;
-  emailNotificationStatus: 'sent' | 'failed';
+  emailNotificationStatus: 'pending' | 'sent' | 'failed';
   emailNotificationSent: boolean;
   emailError?: string;
   missingEnvVars?: string[];
@@ -773,3 +776,67 @@ export interface AdminPushStatus {
   setupInstructions: string[];
 }
 
+export interface BurmeseElementOverride {
+  content?: string;
+  secondaryContent?: string;
+  alt?: string;
+}
+
+export interface BurmeseItemOverride {
+  title?: string;
+  subtitle?: string;
+  description?: string;
+  meta?: string;
+}
+
+export interface BurmeseSectionOverride {
+  elements?: Record<string, BurmeseElementOverride>;
+  items?: Record<string, BurmeseItemOverride>;
+}
+
+export interface BurmesePageOverride {
+  title?: string;
+  description?: string;
+  sections?: Record<string, BurmeseSectionOverride>;
+}
+
+export interface BurmesePlanOverride {
+  name?: string;
+  tagline?: string;
+  description?: string;
+  billingLabel?: string;
+  priceSubtitle?: string;
+  summaryHeader?: string;
+  durationLabel?: string;
+  buttonText?: string;
+  features?: string[];
+}
+
+export interface BurmeseModuleOverride {
+  title?: string;
+  subtitle?: string;
+}
+
+export interface BurmeseContactOverride {
+  kicker?: string;
+  title?: string;
+  subtitle?: string;
+  officeAddress?: string;
+  receivedTitle?: string;
+  receivedDesc?: string;
+}
+
+export interface BurmeseSettingsOverride {
+  footerSummary?: string;
+  navLabels?: Record<string, string>;
+}
+
+export interface BurmeseContentStore {
+  pages: Record<string, BurmesePageOverride>;
+  membershipPlans: Record<string, BurmesePlanOverride>;
+  modules: Partial<Record<SkillModule, BurmeseModuleOverride>>;
+  contact: BurmeseContactOverride;
+  settings: BurmeseSettingsOverride;
+  updatedAt?: string;
+  updatedBy?: string;
+}

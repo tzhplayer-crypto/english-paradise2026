@@ -158,8 +158,29 @@ export default {
       }
     }
 
-    return env.ASSETS.fetch(
+    const assetResponse = await (env.ASSETS.fetch(
       request as unknown as Parameters<Fetcher['fetch']>[0]
-    ) as unknown as Promise<Response>;
+    ) as unknown as Promise<Response>);
+
+    const contentType = (assetResponse.headers.get('content-type') || '').toLowerCase();
+    const shouldDisableCache =
+      contentType.includes('text/html') ||
+      url.pathname === '/version.json' ||
+      url.pathname === '/service-worker.js' ||
+      url.pathname === '/manifest.webmanifest';
+
+    if (!shouldDisableCache) {
+      return assetResponse;
+    }
+
+    const freshHeaders = new Headers(assetResponse.headers);
+    freshHeaders.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+    freshHeaders.set('Pragma', 'no-cache');
+    freshHeaders.set('Expires', '0');
+    return new Response(assetResponse.body, {
+      status: assetResponse.status,
+      statusText: assetResponse.statusText,
+      headers: freshHeaders,
+    });
   },
 };

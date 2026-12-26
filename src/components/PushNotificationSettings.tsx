@@ -9,6 +9,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { useLanguage } from '../context/LanguageContext';
 import {
   computeEndpointHashId,
   DEFAULT_PUSH_CATEGORY_PREFS,
@@ -29,6 +30,7 @@ import type { PushCategoryPreferences, PushNotificationCategory, PushPublicConfi
 
 export function PushNotificationSettings() {
   const { firebaseUser } = useApp();
+  const { t } = useLanguage();
   const [envInfo, setEnvInfo] = useState<PushEnvironmentInfo>(() => detectPushEnvironment());
   const [config, setConfig] = useState<PushPublicConfig | null>(null);
   const [loading, setLoading] = useState(true);
@@ -133,11 +135,11 @@ export function PushNotificationSettings() {
         setDevices(prefRes.devices || []);
         setFirestoreError(prefRes.firestoreError || '');
       }
-      setStatusMessage('Push notifications are enabled on this device.');
+      setStatusMessage(t('push.enabledSuccess'));
     } catch (err) {
       setEnvInfo(detectPushEnvironment());
       setErrorMessage(
-        err instanceof Error ? err.message : 'Could not enable push notifications.'
+        err instanceof Error ? err.message : t('push.enableError')
       );
     } finally {
       setBusy(false);
@@ -156,10 +158,10 @@ export function PushNotificationSettings() {
       if (prefRes) {
         setDevices(prefRes.devices || []);
       }
-      setStatusMessage('Push notifications have been turned off on this device.');
+      setStatusMessage(t('push.disabledSuccess'));
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : 'Could not disable push notifications.'
+        err instanceof Error ? err.message : t('push.disableError')
       );
     } finally {
       setBusy(false);
@@ -179,10 +181,10 @@ export function PushNotificationSettings() {
         await removeUserPushDevice(deviceId);
       }
       setDevices((prev) => prev.filter((d) => d.id !== deviceId));
-      setStatusMessage('Device removed from push notifications.');
+      setStatusMessage(t('push.deviceRemoved'));
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : 'Could not remove that device.'
+        err instanceof Error ? err.message : t('push.deviceRemoveError')
       );
     } finally {
       setRemovingDeviceId(null);
@@ -198,11 +200,11 @@ export function PushNotificationSettings() {
     setErrorMessage('');
     try {
       await saveUserPushPreferences({ enabled: globalEnabled, categories: next });
-      setStatusMessage('Notification preferences saved.');
+      setStatusMessage(t('push.prefsSaved'));
     } catch (err) {
       setCategories(categories);
       setErrorMessage(
-        err instanceof Error ? err.message : 'Unable to save preference change.'
+        err instanceof Error ? err.message : t('push.prefsSaveError')
       );
     }
   };
@@ -214,12 +216,12 @@ export function PushNotificationSettings() {
     try {
       await saveUserPushPreferences({ enabled: nextEnabled, categories });
       setStatusMessage(
-        nextEnabled ? 'Push alerts resumed.' : 'Push alerts paused across your devices.'
+        nextEnabled ? t('push.alertsResumed') : t('push.alertsPaused')
       );
     } catch (err) {
       setGlobalEnabled(globalEnabled);
       setErrorMessage(
-        err instanceof Error ? err.message : 'Unable to update notification setting.'
+        err instanceof Error ? err.message : t('push.updateError')
       );
     }
   };
@@ -235,11 +237,11 @@ export function PushNotificationSettings() {
           <div className="flex items-center gap-2">
             <Bell className="w-4 h-4 text-[var(--theme-accent)] shrink-0" />
             <h2 className="text-lg font-semibold text-[var(--theme-text-primary)]">
-              Device Push Notifications
+              {t('push.title')}
             </h2>
           </div>
           <p className="text-xs text-[var(--theme-text-secondary)] leading-relaxed">
-            Receive instant English Paradise alerts for new lessons, reminders, membership updates, and announcements. You choose what arrives on each device.
+            {t('push.subtitle')}
           </p>
         </div>
 
@@ -253,7 +255,7 @@ export function PushNotificationSettings() {
                 className="min-h-[40px] px-4 py-2 rounded-lg border border-[var(--theme-border)] hover:bg-[var(--theme-hover-bg)] text-xs font-semibold text-[var(--theme-text-primary)] inline-flex items-center gap-2 disabled:opacity-60"
               >
                 <BellOff className="w-3.5 h-3.5" />
-                <span>{busy ? 'Updating...' : 'Disable on This Device'}</span>
+                <span>{busy ? t('common.updating') : t('push.disableBtn')}</span>
               </button>
             ) : (
               <button
@@ -263,7 +265,7 @@ export function PushNotificationSettings() {
                 className="min-h-[40px] px-4 py-2 rounded-lg bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] hover:opacity-90 text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-60"
               >
                 <Bell className="w-3.5 h-3.5" />
-                <span>{busy ? 'Enabling...' : 'Enable Notifications'}</span>
+                <span>{busy ? t('push.enablingBtn') : t('push.enableBtn')}</span>
               </button>
             )
           )}
@@ -289,30 +291,24 @@ export function PushNotificationSettings() {
         <div className="rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50 dark:bg-blue-950/40 p-4 text-xs text-blue-950 dark:text-blue-100 space-y-1.5">
           <div className="font-semibold flex items-center gap-2">
             <Share className="w-4 h-4 shrink-0" />
-            <span>Install English Paradise for iPhone &amp; iPad Notifications</span>
+            <span>{t('push.iosTitle')}</span>
           </div>
-          <p className="leading-relaxed">
-            On iPhone and iPad, Safari delivers Web Push notifications only to installed Home Screen apps. Tap <strong>Share</strong>, choose <strong>Add to Home Screen</strong>, then open English Paradise from your Home Screen and return here to enable alerts.
-          </p>
+          <p className="leading-relaxed">{t('push.iosBody')}</p>
         </div>
       )}
 
       {/* Blocked permission guidance (never re-prompts automatically) */}
       {blockedByBrowser && (
         <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 p-4 text-xs text-amber-950 dark:text-amber-100 space-y-1">
-          <div className="font-semibold">Notifications are blocked in this browser</div>
-          <p className="leading-relaxed">
-            To enable alerts later, open your browser&apos;s site settings for English Paradise and allow notifications.
-          </p>
+          <div className="font-semibold">{t('push.blockedTitle')}</div>
+          <p className="leading-relaxed">{t('push.blockedBody')}</p>
         </div>
       )}
 
       {/* Server VAPID not yet configured or invalid */}
       {!loading && !serverReady && (
         <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-hover-bg)]/60 p-4 text-xs text-[var(--theme-text-secondary)] space-y-1">
-          <div>
-            Device push alerts are currently awaiting server configuration by the administrator. Your category preferences below are still saved for when push alerts are activated.
-          </div>
+          <div>{t('push.serverNotReady')}</div>
           {config?.reason && (
             <div className="text-amber-700 dark:text-amber-300 font-medium">{config.reason}</div>
           )}
@@ -328,9 +324,7 @@ export function PushNotificationSettings() {
       {/* Unsupported browser */}
       {!loading && serverReady && !envInfo.supportsPushApi && !envInfo.requiresHomeScreenInstall && (
         <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-hover-bg)]/60 p-4 text-xs text-[var(--theme-text-secondary)]">
-          {envInfo.isPreviewHost
-            ? 'Push registration is disabled on temporary preview hosts. Open the live English Paradise website to subscribe this device.'
-            : 'This browser does not support Web Push notifications. Use Chrome, Edge, Firefox, or Safari on a supported device.'}
+          {envInfo.isPreviewHost ? t('push.previewHost') : t('push.unsupported')}
         </div>
       )}
 
@@ -339,13 +333,13 @@ export function PushNotificationSettings() {
         <span className="inline-flex items-center gap-1.5">
           <Smartphone className="w-3.5 h-3.5" />
           <span>
-            This device: <strong className="text-[var(--theme-text-primary)]">{envInfo.deviceLabel}</strong> ·{' '}
-            {isSubscribedHere ? 'Subscribed' : blockedByBrowser ? 'Blocked' : 'Not subscribed'}
+            {t('push.thisDevice')} <strong className="text-[var(--theme-text-primary)]">{envInfo.deviceLabel}</strong> ·{' '}
+            {isSubscribedHere ? t('push.subscribed') : blockedByBrowser ? t('push.blocked') : t('push.notSubscribed')}
           </span>
         </span>
         {activeDevicesCount > 0 && (
           <span className="font-mono-tabular">
-            {activeDevicesCount} active device{activeDevicesCount === 1 ? '' : 's'} linked
+            {t('push.activeDevicesCount', { count: activeDevicesCount })}
           </span>
         )}
       </div>
@@ -354,7 +348,7 @@ export function PushNotificationSettings() {
       {firebaseUser && devices.length > 0 && (
         <div className="space-y-2">
           <div className="text-xs font-semibold text-[var(--theme-text-primary)]">
-            Linked Devices
+            {t('push.linkedDevices')}
           </div>
           <div className="divide-y divide-[var(--theme-border)] rounded-xl border border-[var(--theme-border)] overflow-hidden">
             {devices.map((device) => {
@@ -370,13 +364,13 @@ export function PushNotificationSettings() {
                       {device.deviceLabel || `${device.platform} · ${device.browser || 'Browser'}`}
                       {isCurrent && (
                         <span className="ml-2 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
-                          (This device)
+                          {t('push.thisDeviceTag')}
                         </span>
                       )}
                     </div>
                     <div className="text-[11px] text-[var(--theme-text-secondary)]">
-                      {device.enabled ? 'Active' : 'Paused'}
-                      {device.isStandalone ? ' · Installed App' : ''}
+                      {device.enabled ? t('common.active') : t('common.paused')}
+                      {device.isStandalone ? ` · ${t('push.installedApp')}` : ''}
                     </div>
                   </div>
                   <button
@@ -386,7 +380,7 @@ export function PushNotificationSettings() {
                     className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-[var(--theme-border)] hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:border-rose-200 dark:hover:border-rose-800 text-rose-700 dark:text-rose-400 font-medium inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>{isRemoving ? 'Removing...' : 'Remove'}</span>
+                    <span>{isRemoving ? t('push.removing') : t('common.remove')}</span>
                   </button>
                 </div>
               );
@@ -401,10 +395,10 @@ export function PushNotificationSettings() {
           <div className="flex items-center justify-between gap-3">
             <div>
               <div className="text-sm font-semibold text-[var(--theme-text-primary)]">
-                Alert Categories
+                {t('push.alertCategories')}
               </div>
               <p className="text-xs text-[var(--theme-text-secondary)]">
-                Choose which types of push notifications you want to receive.
+                {t('push.alertCategoriesDesc')}
               </p>
             </div>
             <button
@@ -418,13 +412,15 @@ export function PushNotificationSettings() {
                   : 'border-[var(--theme-border)] bg-[var(--theme-hover-bg)] text-[var(--theme-text-secondary)]'
               }`}
             >
-              {globalEnabled ? 'All Alerts Active' : 'Alerts Paused'}
+              {globalEnabled ? t('push.allAlertsActive') : t('push.alertsPausedState')}
             </button>
           </div>
 
           <div className="divide-y divide-[var(--theme-border)] rounded-xl border border-[var(--theme-border)] overflow-hidden">
             {PUSH_CATEGORIES.map((cat) => {
               const checked = globalEnabled && categories[cat.id];
+              const catLabel = t(`push.cat.${cat.id}.label`);
+              const catDesc = t(`push.cat.${cat.id}.desc`);
               return (
                 <div
                   key={cat.id}
@@ -432,17 +428,17 @@ export function PushNotificationSettings() {
                 >
                   <div className="space-y-0.5 min-w-0">
                     <div className="text-sm font-medium text-[var(--theme-text-primary)]">
-                      {cat.label}
+                      {catLabel !== `push.cat.${cat.id}.label` ? catLabel : cat.label}
                     </div>
                     <p className="text-xs text-[var(--theme-text-secondary)] leading-relaxed">
-                      {cat.description}
+                      {catDesc !== `push.cat.${cat.id}.desc` ? catDesc : cat.description}
                     </p>
                   </div>
                   <button
                     type="button"
                     role="switch"
                     aria-checked={checked}
-                    aria-label={cat.label}
+                    aria-label={catLabel !== `push.cat.${cat.id}.label` ? catLabel : cat.label}
                     disabled={!globalEnabled}
                     onClick={() => handleToggleCategory(cat.id)}
                     className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors mt-0.5 disabled:opacity-50 ${

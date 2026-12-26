@@ -1,5 +1,6 @@
 import React from 'react';
 import { BRAND_NAME } from '../constants/branding';
+import { readStoredLanguage, translate } from '../i18n';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -18,7 +19,7 @@ export class ErrorBoundary extends React.Component<
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     return {
       hasError: true,
-      message: error.message || 'An unexpected error occurred.',
+      message: error.message || translate(readStoredLanguage(), 'error.unexpected'),
     };
   }
 
@@ -28,6 +29,7 @@ export class ErrorBoundary extends React.Component<
 
   render() {
     if (this.state.hasError) {
+      const lang = readStoredLanguage();
       let friendly = this.state.message;
       try {
         const parsed = JSON.parse(this.state.message);
@@ -42,10 +44,10 @@ export class ErrorBoundary extends React.Component<
         <div className="min-h-screen bg-[var(--theme-page-bg)] text-[var(--theme-text-primary)] flex items-center justify-center p-6">
           <div className="max-w-lg w-full bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-xl p-8">
             <p className="text-xs font-medium text-[var(--theme-accent)] mb-2">
-              Application Recovery
+              {translate(lang, 'error.recovery')}
             </p>
             <h1 className="text-2xl font-semibold text-[var(--theme-text-primary)] mb-3">
-              Something interrupted your session
+              {translate(lang, 'error.interruptedTitle')}
             </h1>
             <p className="text-sm text-[var(--theme-text-secondary)] mb-6 break-words">
               {friendly}
@@ -62,7 +64,7 @@ export class ErrorBoundary extends React.Component<
               }}
               className="px-5 py-2.5 text-sm font-medium rounded-lg hover:opacity-90 transition-opacity"
             >
-              Reload {BRAND_NAME}
+              {translate(lang, 'error.reloadBrand', { brand: BRAND_NAME })}
             </button>
           </div>
         </div>

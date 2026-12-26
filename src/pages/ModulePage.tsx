@@ -18,6 +18,8 @@ import {
   Upload,
 } from 'lucide-react';
 import { sanitizeId, useApp } from '../context/AppContext';
+import { useLanguage } from '../context/LanguageContext';
+import { getBurmeseModuleText } from '../i18n/burmeseCms';
 import { AudioLessonPlayer } from '../components/AudioLessonPlayer';
 import { LessonVideoPlayer } from '../components/LessonVideoPlayer';
 import { uploadScopedFile } from '../utils/mediaUpload';
@@ -78,6 +80,7 @@ export function ModulePage({
     canAccessModule,
     membershipPlans,
     lifetimePlan,
+    burmeseContent,
     navigate,
     setAuthModalOpen,
     openPaymentModal,
@@ -88,6 +91,7 @@ export function ModulePage({
     saveMaterialItem,
     submitWritingAssignment,
   } = useApp();
+  const { language, t, translateCms } = useLanguage();
 
   const hasModuleAccess = canAccessModule(module);
   const enabledPlans = membershipPlans.filter((p) => p.isPublished !== false);
@@ -193,7 +197,15 @@ export function ModulePage({
     setWritingStatusMsg('');
   }, [activePreview?.id]);
 
-  const meta = MODULE_META[module];
+  const meta = {
+    ...MODULE_META[module],
+    title:
+      (language === 'my' ? getBurmeseModuleText(burmeseContent, module, 'title') : undefined) ||
+      t(`module.${module}.title` as 'module.listening.title'),
+    subtitle:
+      (language === 'my' ? getBurmeseModuleText(burmeseContent, module, 'subtitle') : undefined) ||
+      t(`module.${module}.subtitle` as 'module.listening.subtitle'),
+  };
   const progressMap = new Map(studentProgress.map((p) => [p.lessonId, p]));
 
   const activeExercises = activeLesson?.exercises || [];
@@ -311,7 +323,7 @@ export function ModulePage({
           <div className="flex items-center gap-2.5">
             {meta.icon}
             <span className="text-xs font-semibold text-[var(--theme-accent)] capitalize">
-              {module} Module
+              {t('module.moduleLabel', { module })}
             </span>
           </div>
           <h1 className="font-display text-[clamp(1.65rem,4vw,2.15rem)] leading-tight font-semibold text-[var(--theme-text-primary)]">
@@ -322,7 +334,7 @@ export function ModulePage({
 
         <div className="flex items-center gap-3 w-full sm:w-auto">
           <label htmlFor="module-level" className="text-xs font-semibold text-[var(--theme-text-secondary)] shrink-0">
-            Filter Level:
+            {t('module.filterLevel')}
           </label>
           <select
             id="module-level"
@@ -330,7 +342,7 @@ export function ModulePage({
             onChange={(e) => setLevelFilter(e.target.value)}
             className="flex-1 sm:flex-initial min-h-[44px] px-3 py-2 text-sm bg-[var(--theme-input-bg)] border border-[var(--theme-border)] rounded-lg text-[var(--theme-text-primary)]"
           >
-            <option value="all">All Levels</option>
+            <option value="all">{t('module.allLevels')}</option>
             {levels
               .filter((l) => l.isPublished)
               .map((lvl) => (
@@ -346,11 +358,11 @@ export function ModulePage({
         {/* Left Lesson List */}
         <aside className="lg:col-span-4 space-y-3 min-w-0">
           <div className="text-xs font-semibold text-[var(--theme-text-secondary)] uppercase tracking-wider px-1">
-            Lessons ({modulePreviews.length})
+            {t('module.lessonsCount', { count: modulePreviews.length })}
           </div>
           {modulePreviews.length === 0 ? (
             <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-xl p-6 text-sm text-[var(--theme-text-secondary)]">
-              No lessons available for this level yet. Try selecting All Levels.
+              {t('module.noLessons')}
             </div>
           ) : (
             modulePreviews.map((lesson) => {
@@ -390,7 +402,7 @@ export function ModulePage({
                     >
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                       <span className="font-mono-tabular">
-                        Completed · {prog.score}/{prog.totalQuestions}
+                        {t('module.completed')} · {prog.score}/{prog.totalQuestions}
                       </span>
                     </div>
                   )}
@@ -404,7 +416,7 @@ export function ModulePage({
         <section className="lg:col-span-8 space-y-6 sm:space-y-8 min-w-0">
           {!activePreview ? (
             <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-xl p-8 sm:p-10 text-center text-[var(--theme-text-secondary)]">
-              Select a lesson to begin studying.
+              {t('module.selectLesson')}
             </div>
           ) : !firebaseUser ? (
             <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-6 sm:p-10 space-y-5 text-center">
@@ -421,8 +433,7 @@ export function ModulePage({
                 <p className="text-sm text-[var(--theme-text-secondary)] leading-relaxed">{activePreview.summary}</p>
               </div>
               <div className="p-4 rounded-xl bg-[var(--theme-page-bg)] border border-[var(--theme-border)] max-w-md mx-auto text-xs text-[var(--theme-text-secondary)] leading-relaxed">
-                Paid video lessons, audio workshops, worksheets, and interactive quizzes require an
-                approved English Paradise membership plan.
+                {t('module.gateLoginNotice')}
               </div>
               <div className="flex flex-wrap items-center justify-center gap-3">
                 <button
@@ -430,14 +441,14 @@ export function ModulePage({
                   onClick={() => setAuthModalOpen(true)}
                   className="min-h-[44px] px-6 py-2.5 bg-[var(--theme-button-bg)] hover:opacity-90 text-[var(--theme-button-text)] text-sm font-semibold rounded-xl transition-opacity"
                 >
-                  Login / Register
+                  {t('payment.loginRegisterBtn')}
                 </button>
                 <button
                   type="button"
                   onClick={() => navigate({ name: 'membership' })}
                   className="min-h-[44px] px-5 py-2.5 border border-[var(--theme-border)] hover:bg-[var(--theme-hover-bg)] text-[var(--theme-text-primary)] text-sm font-semibold rounded-xl transition-colors"
                 >
-                  View Membership Plans
+                  {t('portal.viewPlansBtn')}
                 </button>
               </div>
             </div>
@@ -449,13 +460,15 @@ export function ModulePage({
                 </div>
                 <div className="space-y-2 max-w-lg mx-auto">
                   <p className="text-xs font-semibold text-rose-700 dark:text-rose-300 uppercase tracking-wider">
-                    Membership Expired
+                    {t('module.gateExpiredBadge')}
                   </p>
                   <h2 className="font-display text-2xl font-semibold text-[var(--theme-text-primary)]">
-                    Your {userProfile?.activePlanName || 'Membership'} Has Expired
+                    {t('module.gateExpiredTitle', {
+                      plan: translateCms(userProfile?.activePlanName || 'Membership'),
+                    })}
                   </h2>
                   <p className="text-sm text-[var(--theme-text-secondary)] leading-relaxed">
-                    Renew your study plan or upgrade to Lifetime Membership to continue studying{' '}
+                    {t('portal.bannerExpiredDesc')}{' '}
                     <span className="font-semibold text-[var(--theme-text-primary)]">
                       {activePreview.title}
                     </span>
@@ -468,7 +481,7 @@ export function ModulePage({
                     onClick={() => openPaymentModal(recommendedUpgradePlan)}
                     className="min-h-[44px] px-6 py-2.5 bg-[var(--theme-button-bg)] hover:opacity-90 text-[var(--theme-button-text)] text-sm font-semibold rounded-xl transition-opacity"
                   >
-                    Renew or Upgrade ({recommendedUpgradePlan.priceAmount.toLocaleString()}{' '}
+                    {t('portal.renewUpgradeBtn')} ({recommendedUpgradePlan.priceAmount.toLocaleString()}{' '}
                     {recommendedUpgradePlan.currency})
                   </button>
                   <button
@@ -476,7 +489,7 @@ export function ModulePage({
                     onClick={() => navigate({ name: 'membership' })}
                     className="min-h-[44px] px-5 py-2.5 border border-[var(--theme-border)] hover:bg-[var(--theme-hover-bg)] text-[var(--theme-text-primary)] text-sm font-semibold rounded-xl transition-colors"
                   >
-                    Compare All Plans
+                    {t('module.comparePlans')}
                   </button>
                 </div>
               </div>
@@ -487,15 +500,13 @@ export function ModulePage({
                 </div>
                 <div className="space-y-2 max-w-lg mx-auto">
                   <p className="text-xs font-semibold text-amber-800 dark:text-amber-300 uppercase tracking-wider">
-                    Verification In Progress
+                    {t('module.gatePendingBadge')}
                   </p>
                   <h2 className="font-display text-2xl font-semibold text-[var(--theme-text-primary)]">
-                    Your payment is waiting for admin approval
+                    {t('module.gatePendingTitle')}
                   </h2>
                   <p className="text-sm text-[var(--theme-text-secondary)] leading-relaxed">
-                    Once an administrator verifies your payment submission, lessons in{' '}
-                    <span className="font-semibold text-[var(--theme-text-primary)]">{meta.title}</span>{' '}
-                    included in your selected plan will unlock immediately.
+                    {t('portal.bannerPendingDesc')} ({meta.title})
                   </p>
                 </div>
                 {(() => {
@@ -506,7 +517,7 @@ export function ModulePage({
                       ?.paymentReference;
                   return pendingRef ? (
                     <div className="inline-block px-4 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/45 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-900 dark:text-amber-100 font-mono-tabular">
-                      Transaction Ref: {pendingRef}
+                      {t('membership.reference')} {pendingRef}
                     </div>
                   ) : null;
                 })()}
@@ -516,7 +527,7 @@ export function ModulePage({
                     onClick={() => navigate({ name: 'portal' })}
                     className="min-h-[44px] px-5 py-2.5 border border-[var(--theme-border)] hover:bg-[var(--theme-hover-bg)] text-[var(--theme-text-primary)] text-sm font-semibold rounded-xl transition-colors"
                   >
-                    Go to Student Portal
+                    {t('module.goToPortal')}
                   </button>
                 </div>
               </div>

@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { useLanguage } from '../context/LanguageContext';
 import { BRAND_NAME } from '../constants/branding';
 import { BrandLogo } from './BrandLogo';
 import {
@@ -19,6 +20,7 @@ export function AuthModal() {
     signInWithEmail,
     registerWithEmail,
   } = useApp();
+  const { t } = useLanguage();
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
@@ -50,7 +52,7 @@ export function AuthModal() {
     inFlightRef.current = true;
     setBusy(true);
     setBusyLabel(
-      requestedMode === 'redirect' ? 'Redirecting to Google...' : 'Opening Google Sign-In...'
+      requestedMode === 'redirect' ? t('auth.redirectingGoogle') : t('auth.openingGoogle')
     );
     resetErrors();
     try {
@@ -70,17 +72,17 @@ export function AuthModal() {
     if (inFlightRef.current) return;
     resetErrors();
     if (mode === 'register' && displayName.trim().length < 2) {
-      setError('Please enter your full name.');
+      setError(t('auth.errNameRequired'));
       return;
     }
     if (!email.trim() || password.length < 6) {
-      setError('Enter a valid email address and a password of at least 6 characters.');
+      setError(t('auth.errEmailPassword'));
       return;
     }
 
     inFlightRef.current = true;
     setBusy(true);
-    setBusyLabel('Please wait...');
+    setBusyLabel(t('common.pleaseWait'));
     try {
       if (mode === 'register') {
         await registerWithEmail(displayName, email, password);
@@ -103,7 +105,7 @@ export function AuthModal() {
           type="button"
           onClick={handleClose}
           disabled={busy}
-          aria-label="Close sign in modal"
+          aria-label={t('auth.closeLabel')}
           className="absolute top-5 right-5 p-2 rounded-lg text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] disabled:opacity-50"
         >
           <X className="w-5 h-5" />
@@ -113,7 +115,7 @@ export function AuthModal() {
           <BrandLogo className="w-12 h-12 object-contain bg-transparent shrink-0" width={48} height={48} />
           <div>
             <p className="text-xs font-semibold text-[var(--theme-accent)]">
-              Student & Instructor Access
+              {t('auth.accessBadge')}
             </p>
             <span className="text-xs font-medium text-[var(--theme-text-secondary)]">
               {BRAND_NAME}
@@ -121,11 +123,10 @@ export function AuthModal() {
           </div>
         </div>
         <h2 className="font-display text-2xl font-semibold text-[var(--theme-text-primary)] mb-2">
-          {mode === 'login' ? `Sign in to ${BRAND_NAME}` : 'Create Student Account'}
+          {mode === 'login' ? t('auth.signInTitle', { brand: BRAND_NAME }) : t('auth.registerTitle')}
         </h2>
         <p className="text-sm text-[var(--theme-text-secondary)] mb-5 leading-relaxed">
-          Register or sign in to submit payment verification and unlock Lifetime Membership lessons.
-          New student accounts start inactive until verified by an administrator.
+          {t('auth.modalDesc')}
         </p>
 
         <div className="grid grid-cols-2 gap-1 p-1 bg-[var(--theme-hover-bg)] border border-[var(--theme-border)] rounded-xl mb-5">
@@ -142,7 +143,7 @@ export function AuthModal() {
                 : 'text-[var(--theme-text-secondary)]'
             }`}
           >
-            Login
+            {t('auth.loginTab')}
           </button>
           <button
             type="button"
@@ -157,7 +158,7 @@ export function AuthModal() {
                 : 'text-[var(--theme-text-secondary)]'
             }`}
           >
-            Register
+            {t('auth.registerTab')}
           </button>
         </div>
 
@@ -172,7 +173,7 @@ export function AuthModal() {
                   onClick={() => void handleGoogleSignIn('popup')}
                   className="px-3 py-1.5 rounded-md border border-rose-300 dark:border-rose-700 bg-white dark:bg-rose-950/80 text-[11px] font-semibold text-rose-800 dark:text-rose-100 hover:opacity-90 disabled:opacity-50"
                 >
-                  Retry Google Sign-In
+                  {t('auth.retryGoogle')}
                 </button>
                 <button
                   type="button"
@@ -180,7 +181,7 @@ export function AuthModal() {
                   onClick={() => void handleGoogleSignIn('redirect')}
                   className="px-3 py-1.5 rounded-md bg-[#0F2342] dark:bg-amber-600 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
                 >
-                  Use Redirect Sign-In
+                  {t('auth.useRedirectSignIn')}
                 </button>
               </div>
             )}
@@ -194,7 +195,7 @@ export function AuthModal() {
                 htmlFor="auth-name"
                 className="block text-xs font-semibold text-[var(--theme-text-primary)] mb-1"
               >
-                Full Name
+                {t('auth.fullNameLabel')}
               </label>
               <input
                 id="auth-name"
@@ -203,7 +204,7 @@ export function AuthModal() {
                 disabled={busy}
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
-                placeholder="Your full name"
+                placeholder={t('auth.fullNamePlaceholder')}
                 className="w-full min-h-[42px] px-3 py-2 text-sm bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] border border-[var(--theme-border)] rounded-lg focus:border-blue-500 focus:outline-none disabled:opacity-60"
               />
             </div>
@@ -214,7 +215,7 @@ export function AuthModal() {
               htmlFor="auth-email"
               className="block text-xs font-semibold text-[var(--theme-text-primary)] mb-1"
             >
-              Email Address
+              {t('auth.emailLabel')}
             </label>
             <input
               id="auth-email"
@@ -223,7 +224,7 @@ export function AuthModal() {
               disabled={busy}
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder="student@example.com"
+              placeholder={t('auth.emailPlaceholder')}
               className="w-full min-h-[42px] px-3 py-2 text-sm bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] border border-[var(--theme-border)] rounded-lg focus:border-blue-500 focus:outline-none disabled:opacity-60"
             />
           </div>
@@ -233,7 +234,7 @@ export function AuthModal() {
               htmlFor="auth-password"
               className="block text-xs font-semibold text-[var(--theme-text-primary)] mb-1"
             >
-              Password
+              {t('auth.passwordLabel')}
             </label>
             <input
               id="auth-password"
@@ -243,7 +244,7 @@ export function AuthModal() {
               disabled={busy}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="Minimum 6 characters"
+              placeholder={t('auth.passwordPlaceholder')}
               className="w-full min-h-[42px] px-3 py-2 text-sm bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] border border-[var(--theme-border)] rounded-lg focus:border-blue-500 focus:outline-none disabled:opacity-60"
             />
           </div>
@@ -258,17 +259,17 @@ export function AuthModal() {
             className="w-full min-h-[44px] py-2.5 px-4 disabled:opacity-60 text-sm font-semibold rounded-lg hover:opacity-90 transition-opacity"
           >
             {busy
-              ? busyLabel || 'Please wait...'
+              ? busyLabel || t('common.pleaseWait')
               : mode === 'login'
-                ? 'Sign In with Email'
-                : 'Create Free Account (Inactive)'}
+                ? t('auth.signInEmailBtn')
+                : t('auth.createAccountBtn')}
           </button>
         </form>
 
         <div className="relative my-4 flex items-center justify-center">
           <div className="border-t border-[var(--theme-border)] w-full" />
           <span className="bg-[var(--theme-card-bg)] px-3 text-[11px] text-[var(--theme-text-secondary)] uppercase font-semibold">
-            or
+            {t('common.or')}
           </span>
           <div className="border-t border-[var(--theme-border)] w-full" />
         </div>
@@ -279,12 +280,11 @@ export function AuthModal() {
           onClick={() => void handleGoogleSignIn()}
           className="w-full min-h-[44px] py-2.5 px-4 border border-[var(--theme-border)] bg-[var(--theme-card-bg)] hover:bg-[var(--theme-hover-bg)] disabled:opacity-60 text-[var(--theme-text-primary)] text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-3"
         >
-          <span>{busy ? busyLabel || 'Connecting...' : 'Continue with Google'}</span>
+          <span>{busy ? busyLabel || t('auth.connecting') : t('auth.continueGoogle')}</span>
         </button>
 
         <p className="mt-5 text-xs text-[var(--theme-text-secondary)] text-center">
-          Logging in alone does not unlock paid lessons. Submit your 10,000 MMK one-time transfer
-          for administrator verification.
+          {t('auth.footerNotice')}
         </p>
       </div>
     </div>

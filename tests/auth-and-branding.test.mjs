@@ -277,7 +277,7 @@ test('firebase auth helpers validate authDomain, platform redirect detection, an
 });
 
 test('BrandLogo maps Light/Dark website theme and fixed dark surface to transparent PNGs', () => {
-  assert.equal(BRAND_ASSET_VERSION, 'ep20261225');
+  assert.equal(BRAND_ASSET_VERSION, 'ep20261226');
   assert.equal(resolveBrandLogoSrc('light'), BRAND_LOGO_LIGHT);
   assert.equal(resolveBrandLogoSrc('dark'), BRAND_LOGO_DARK);
   assert.equal(resolveBrandLogoSrc('light', 'dark'), BRAND_LOGO_DARK);
@@ -317,10 +317,10 @@ test('Single PWA app icon assets, manifest, index.html, and push icons are align
 
   const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
   assert.doesNotMatch(html, /favicon-dark-|icon-dark-/, 'index.html must not declare dark favicon overrides');
-  assert.match(html, /manifest\.webmanifest\?v=ep20261225/);
-  assert.match(html, /apple-touch-icon\.png\?v=ep20261225/);
-  assert.match(html, /Weblightmode_8fcde112\.png\?v=ep20261225/);
-  assert.match(html, /WebDarkMode_96559ece\.png\?v=ep20261225/);
+  assert.match(html, /manifest\.webmanifest\?v=ep20261226/);
+  assert.match(html, /apple-touch-icon\.png\?v=ep20261226/);
+  assert.match(html, /Weblightmode_8fcde112\.png\?v=ep20261226/);
+  assert.match(html, /WebDarkMode_96559ece\.png\?v=ep20261226/);
 
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'public/manifest.webmanifest'), 'utf8'));
   assert.equal(manifest.id, '/');
@@ -328,14 +328,14 @@ test('Single PWA app icon assets, manifest, index.html, and push icons are align
   assert.equal(manifest.short_name, 'English Paradise');
   assert.equal(manifest.display, 'standalone');
   for (const icon of manifest.icons) {
-    assert.match(icon.src, /\?v=ep20261225$/);
+    assert.match(icon.src, /\?v=ep20261226$/);
     assert.doesNotMatch(icon.src, /dark/i);
     const diskPath = path.join(ROOT, 'public', icon.src.split('?')[0]);
     assert.equal(fs.existsSync(diskPath), true, `manifest icon missing: ${diskPath}`);
   }
 
   const sw = fs.readFileSync(path.join(ROOT, 'public/service-worker.js'), 'utf8');
-  assert.match(sw, /\/icons\/icon-192x192\.png\?v=ep20261225/);
+  assert.match(sw, /\/icons\/icon-192x192\.png\?v=ep20261226/);
   // Ensure zero caching calls (only comments mention them)
   const swWithoutComments = sw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
   assert.doesNotMatch(swWithoutComments, /respondWith|caches\.open|cache\.put|cache\.add/);
@@ -346,6 +346,6 @@ test('Single PWA app icon assets, manifest, index.html, and push icons are align
     'src/components/admin/AdminPushNotificationsPanel.tsx',
   ]) {
     const content = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    assert.match(content, /\/icons\/icon-192x192\.png\?v=ep20261225/, `${rel} icon version`);
+    assert.match(content, /\/icons\/icon-192x192\.png\?v=ep20261226/, `${rel} icon version`);
   }
 });

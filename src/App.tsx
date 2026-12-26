@@ -1,6 +1,8 @@
 import { useEffect } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { LanguageProvider, useLanguage } from './context/LanguageContext';
 import { AppProvider, useApp } from './context/AppContext';
+import { resolveApiUrl } from './utils/apiClient';
 import { Navbar, resolveNavTarget } from './components/Navbar';
 import { Footer } from './components/Footer';
 import { AuthModal } from './components/AuthModal';
@@ -16,9 +18,42 @@ import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { VisualWebsiteEditor } from './editor/VisualWebsiteEditor';
 
 import { fetchPushPublicConfig, syncSubscriptionWithBackend } from './utils/webPushClient';
+import { SplashScreen } from './components/SplashScreen';
 
 function AppShell() {
-  const { route, sitePages, isAdmin, firebaseUser, navigate } = useApp();
+  const {
+    route,
+    sitePages,
+    isAdmin,
+    firebaseUser,
+    navigate,
+    startupProgress,
+    retryStartup,
+    continueOfflineStartup,
+  } = useApp();
+  const { language } = useLanguage();
+
+  useEffect(() => {
+    if (!firebaseUser) return;
+    let cancelled = false;
+    void firebaseUser
+      .getIdToken()
+      .then((token) => {
+        if (cancelled || !token) return null;
+        return fetch(resolveApiUrl('/api/push/language'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ language }),
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser, language]);
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
@@ -102,23 +137,36 @@ function AppShell() {
     }
   };
 
+  const splashOverlay = (
+    <SplashScreen
+      state={startupProgress}
+      onRetry={retryStartup}
+      onContinueOffline={continueOfflineStartup}
+    />
+  );
+
   return (
-    <div className="min-h-screen flex flex-col bg-[var(--theme-page-bg)] text-[var(--theme-text-primary)] overflow-x-clip transition-colors duration-150">
-      <Navbar />
-      <div className="flex-1 min-w-0">{renderPage()}</div>
-      <Footer />
-      <AuthModal />
-      <PaymentSubmissionModal />
-    </div>
+    <>
+      <div className="min-h-screen flex flex-col bg-[var(--theme-page-bg)] text-[var(--theme-text-primary)] overflow-x-clip transition-colors duration-150">
+        <Navbar />
+        <div className="flex-1 min-w-0">{renderPage()}</div>
+        <Footer />
+        <AuthModal />
+        <PaymentSubmissionModal />
+      </div>
+      {splashOverlay}
+    </>
   );
 }
 
 export default function App() {
   return (
     <ErrorBoundary>
-      <AppProvider>
-        <AppShell />
-      </AppProvider>
+      <LanguageProvider>
+        <AppProvider>
+          <AppShell />
+        </AppProvider>
+      </LanguageProvider>
     </ErrorBoundary>
   );
 }

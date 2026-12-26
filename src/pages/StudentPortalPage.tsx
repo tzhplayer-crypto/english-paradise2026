@@ -10,6 +10,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { timestampToMillis, useApp } from '../context/AppContext';
+import { useLanguage } from '../context/LanguageContext';
 import { sanitizeDisplayUrl } from '../utils/mediaUpload';
 import { LearningProgressPanel } from '../components/portal/LearningProgressPanel';
 import { SavedLessonsPanel } from '../components/portal/SavedLessonsPanel';
@@ -34,6 +35,7 @@ export function StudentPortalPage({ initialTab }: { initialTab?: PortalTab }) {
     setAuthModalOpen,
     openPaymentModal,
   } = useApp();
+  const { t, translateCms } = useLanguage();
 
   const [tab, setTab] = useState<PortalTab>(initialTab || 'progress');
 
@@ -47,17 +49,17 @@ export function StudentPortalPage({ initialTab }: { initialTab?: PortalTab }) {
     return (
       <main className="max-w-[720px] mx-auto px-4 sm:px-6 py-14 sm:py-20 text-center space-y-4">
         <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[var(--theme-text-primary)]">
-          Student Portal
+          {t('portal.title')}
         </h1>
         <p className="text-sm text-[var(--theme-text-secondary)]">
-          Sign in to access your Student Profile, Learning Progress, Notifications, and Saved Lessons.
+          {t('portal.signInDesc')}
         </p>
         <button
           type="button"
           onClick={() => setAuthModalOpen(true)}
           className="min-h-[44px] px-5 py-2.5 bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] text-sm font-semibold rounded-lg hover:opacity-90 transition-opacity"
         >
-          Sign In to Continue
+          {t('portal.signInBtn')}
         </button>
       </main>
     );
@@ -93,15 +95,15 @@ export function StudentPortalPage({ initialTab }: { initialTab?: PortalTab }) {
     icon: typeof LineChart;
     badge?: number;
   }[] = [
-    { id: 'progress', label: 'Learning Progress', icon: LineChart },
-    { id: 'saved', label: 'My Saved Lessons', icon: Bookmark, badge: savedMaterials.length || undefined },
+    { id: 'progress', label: t('portal.tabProgress'), icon: LineChart },
+    { id: 'saved', label: t('portal.tabSaved'), icon: Bookmark, badge: savedMaterials.length || undefined },
     {
       id: 'notifications',
-      label: 'Notifications',
+      label: t('portal.tabNotifications'),
       icon: Bell,
       badge: unreadNotificationsCount > 0 ? unreadNotificationsCount : undefined,
     },
-    { id: 'profile', label: 'Student Profile', icon: User },
+    { id: 'profile', label: t('portal.tabProfile'), icon: User },
   ];
 
   const handleSelectTab = (nextTab: PortalTab) => {
@@ -128,32 +130,32 @@ export function StudentPortalPage({ initialTab }: { initialTab?: PortalTab }) {
           )}
 
           <div className="min-w-0 break-words">
-            <p className="text-xs font-semibold text-[var(--theme-accent)] mb-0.5">Student Learning Portal</p>
+            <p className="text-xs font-semibold text-[var(--theme-accent)] mb-0.5">{t('portal.badge')}</p>
             <h1 className="font-display text-[clamp(1.5rem,4vw,2.1rem)] leading-tight font-semibold text-[var(--theme-text-primary)] truncate">
-              Welcome back, {userProfile.displayName}
+              {t('portal.welcome', { name: userProfile.displayName })}
             </h1>
             <p className="text-xs sm:text-sm text-[var(--theme-text-secondary)] mt-1">
-              Level:{' '}
+              {t('portal.levelLabel')}{' '}
               <span className="font-semibold text-[var(--theme-text-primary)]">
                 {userProfile.currentLevel || 'Beginner'}
               </span>
-              {' · '}Membership:{' '}
+              {' · '}{t('portal.membershipLabel')}{' '}
               <span className="font-semibold text-[var(--theme-text-primary)]">
                 {isActive
-                  ? `Approved · ${userProfile.activePlanName || 'Active Plan'}${
+                  ? `${t('portal.statusApproved')} · ${translateCms(userProfile.activePlanName || 'Active Plan')}${
                       isPermanentLifetime
-                        ? ' (Lifetime)'
+                        ? ` (${t('portal.statusLifetime')})`
                         : expiryLabel
-                          ? ` (Until ${expiryLabel})`
+                          ? ` (${t('portal.statusUntil', { date: expiryLabel })})`
                           : ''
                     }`
                   : isMembershipExpired
-                    ? 'Expired'
+                    ? t('portal.statusExpired')
                     : membershipStatus === 'pending'
-                      ? 'Pending Admin Approval'
+                      ? t('portal.statusPending')
                       : membershipStatus === 'rejected'
-                        ? 'Payment Rejected'
-                        : 'Inactive'}
+                        ? t('portal.statusRejected')
+                        : t('portal.statusInactive')}
               </span>
             </p>
           </div>
@@ -167,7 +169,7 @@ export function StudentPortalPage({ initialTab }: { initialTab?: PortalTab }) {
               className="min-h-[44px] px-4 py-2.5 bg-[#0F2342] hover:bg-[#19355F] text-white text-xs font-semibold rounded-lg whitespace-nowrap inline-flex items-center gap-1.5 transition-colors"
             >
               <Shield className="w-3.5 h-3.5 shrink-0" />
-              <span>Admin Dashboard</span>
+              <span>{t('nav.adminDashboard')}</span>
             </button>
           )}
           {!isPermanentLifetime && membershipStatus !== 'pending' && (
@@ -176,13 +178,7 @@ export function StudentPortalPage({ initialTab }: { initialTab?: PortalTab }) {
               onClick={() => navigate({ name: 'membership' })}
               className="min-h-[44px] px-4 py-2.5 bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold rounded-lg whitespace-nowrap"
             >
-              {isActive
-                ? 'Upgrade Plan'
-                : isMembershipExpired
-                  ? 'Renew Membership'
-                  : membershipStatus === 'rejected'
-                    ? 'Resubmit Payment'
-                    : 'Choose Membership Plan'}
+              {isActive ? t('portal.upgradeBtn') : t('portal.viewMembershipBtn')}
             </button>
           )}
           <button
@@ -190,13 +186,13 @@ export function StudentPortalPage({ initialTab }: { initialTab?: PortalTab }) {
             onClick={() => navigate({ name: 'level-test' })}
             className="min-h-[44px] px-4 py-2.5 bg-[var(--theme-button-bg)] hover:opacity-90 text-[var(--theme-button-text)] text-xs font-semibold rounded-lg whitespace-nowrap transition-opacity"
           >
-            Retake Level Test
+            {t('levelTest.retake')}
           </button>
         </div>
       </div>
 
       {/* Student Portal Sub-Navigation */}
-      <nav aria-label="Student portal sections" className="flex flex-wrap gap-1.5 p-1.5 bg-[var(--theme-hover-bg)] border border-[var(--theme-border)] rounded-xl">
+      <nav aria-label={t('portal.sectionsAriaLabel')} className="flex flex-wrap gap-1.5 p-1.5 bg-[var(--theme-hover-bg)] border border-[var(--theme-border)] rounded-xl">
         {portalTabs.map((item) => {
           const Icon = item.icon;
           const isTabActive = tab === item.id;
@@ -253,21 +249,27 @@ export function StudentPortalPage({ initialTab }: { initialTab?: PortalTab }) {
             <div className="space-y-1">
               <h2 className="text-base font-semibold">
                 {membershipStatus === 'pending'
-                  ? 'Your payment is waiting for admin approval'
+                  ? t('portal.bannerPendingTitle')
                   : isMembershipExpired
-                    ? `Your ${userProfile.activePlanName || 'Membership'} has expired`
+                    ? t('portal.bannerExpiredTitle', {
+                        plan: translateCms(userProfile.activePlanName || 'Membership'),
+                      })
                     : membershipStatus === 'rejected'
-                      ? 'Payment verification was rejected'
-                      : 'Active Membership Required'}
+                      ? t('portal.bannerRejectedTitle')
+                      : t('portal.bannerInactiveTitle')}
               </h2>
               <p className="text-xs leading-relaxed opacity-90">
                 {membershipStatus === 'pending'
-                  ? 'An administrator will review your transaction ID and receipt shortly. Your selected plan activates upon approval.'
+                  ? t('portal.bannerPendingDesc')
                   : isMembershipExpired
-                    ? 'Choose any membership plan to renew or upgrade to permanent Lifetime Access.'
+                    ? t('portal.bannerExpiredDesc')
                     : membershipStatus === 'rejected'
-                      ? `${latestRejected?.rejectionReason ? `Reason: ${latestRejected.rejectionReason}. ` : ''}Please contact support or submit a corrected payment reference.`
-                      : 'Choose Starter (30 Days), Standard (180 Days), or Lifetime Membership to unlock structured lessons and interactive exercises.'}
+                      ? t('portal.bannerRejectedDesc', {
+                          reason: latestRejected?.rejectionReason
+                            ? t('payment.reasonPrefix', { reason: latestRejected.rejectionReason })
+                            : '',
+                        })
+                      : t('portal.bannerInactiveDesc')}
               </p>
             </div>
           </div>
@@ -282,10 +284,10 @@ export function StudentPortalPage({ initialTab }: { initialTab?: PortalTab }) {
               className="min-h-[42px] px-4 py-2 bg-[var(--theme-button-bg)] hover:opacity-90 text-[var(--theme-button-text)] text-xs font-semibold rounded-lg shrink-0 transition-opacity"
             >
               {membershipStatus === 'rejected'
-                ? 'Resubmit Payment'
+                ? t('portal.resubmitPaymentBtn')
                 : isMembershipExpired
-                  ? 'Renew or Upgrade'
-                  : 'View Membership Plans'}
+                  ? t('portal.renewUpgradeBtn')
+                  : t('portal.viewPlansBtn')}
             </button>
           )}
         </section>
