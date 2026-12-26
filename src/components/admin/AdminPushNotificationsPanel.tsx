@@ -10,8 +10,9 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
-import { timestampToMillis } from '../../context/AppContext';
+import { timestampToMillis, useApp } from '../../context/AppContext';
 import { useLanguage } from '../../context/LanguageContext';
+import { getPageDestinations } from '../../utils/pageRegistry';
 import {
   cancelAdminPushCampaign,
   createAdminPushCampaign,
@@ -37,17 +38,7 @@ interface AdminPushNotificationsPanelProps {
   onToast: (message: string, tone?: 'success' | 'error') => void;
 }
 
-const DESTINATION_PRESETS = [
-  { label: 'Home', url: '/' },
-  { label: 'Listening Lessons', url: '/listening' },
-  { label: 'Reading Lessons', url: '/reading' },
-  { label: 'Speaking Lessons', url: '/speaking' },
-  { label: 'Writing Lab', url: '/writing' },
-  { label: 'Grammar Reference', url: '/grammar' },
-  { label: 'Membership', url: '/membership' },
-  { label: 'Student Notifications', url: '/portal/notifications' },
-  { label: 'Level Test', url: '/level-test' },
-];
+// Destination options are sourced dynamically from sitePages via getPageDestinations().
 
 const STATUS_STYLES: Record<string, string> = {
   draft: 'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700',
@@ -72,6 +63,11 @@ export function AdminPushNotificationsPanel({
   onToast,
 }: AdminPushNotificationsPanelProps) {
   const { t } = useLanguage();
+  const { sitePages } = useApp();
+  const destinationOptions = useMemo(
+    () => getPageDestinations(sitePages, { includePortalRoutes: true }),
+    [sitePages]
+  );
   const [status, setStatus] = useState<AdminPushStatus | null>(null);
   const [campaigns, setCampaigns] = useState<PushCampaign[]>([]);
   const [loading, setLoading] = useState(true);
@@ -530,14 +526,18 @@ export function AdminPushNotificationsPanel({
                 className="w-full min-h-[42px] px-3 py-2 text-sm font-mono-tabular bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] border border-[var(--theme-border)] rounded-lg"
               />
               <div className="flex flex-wrap gap-1.5 pt-1">
-                {DESTINATION_PRESETS.slice(0, 6).map((preset) => (
+                {destinationOptions.map((preset) => (
                   <button
-                    key={preset.url}
+                    key={preset.id}
                     type="button"
-                    onClick={() => setDestinationUrl(preset.url)}
-                    className="px-2 py-0.5 rounded border border-[var(--theme-border)] text-[11px] text-[var(--theme-text-secondary)] hover:bg-[var(--theme-hover-bg)]"
+                    onClick={() => setDestinationUrl(preset.href)}
+                    className={`px-2 py-0.5 rounded border text-[11px] hover:bg-[var(--theme-hover-bg)] ${
+                      destinationUrl === preset.href
+                        ? 'border-[#1D4ED8] text-[#1D4ED8] dark:text-blue-300 bg-blue-50/70 dark:bg-blue-950/40'
+                        : 'border-[var(--theme-border)] text-[var(--theme-text-secondary)]'
+                    }`}
                   >
-                    {preset.label}
+                    {preset.title}
                   </button>
                 ))}
               </div>

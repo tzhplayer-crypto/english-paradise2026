@@ -20,14 +20,18 @@ import {
   getBurmesePlanText,
 } from '../i18n/burmeseCms';
 import { sanitizeDisplayUrl } from '../utils/mediaUpload';
+import {
+  resolveHrefToRoute,
+  stripInlineLinksToPlainText,
+} from '../utils/pageRegistry';
 import { LessonVideoPlayer } from './LessonVideoPlayer';
+import { navigateWithHref, RichInlineText } from './RichInlineText';
 import type {
   CanvasElement,
   ElementStyles,
   MembershipPlan,
   PageSection,
   SitePage,
-  SkillModule,
 } from '../types';
 
 export interface EditorCanvasHooks {
@@ -129,21 +133,7 @@ function navigateByHref(
   href: string | undefined,
   navigate: ReturnType<typeof useApp>['navigate']
 ) {
-  if (!href) return;
-  if (href.startsWith('http://') || href.startsWith('https://')) {
-    window.open(href, '_blank', 'noopener,noreferrer');
-    return;
-  }
-  const clean = href.replace(/^\/+/, '');
-  if (!clean || clean === 'home' || clean === 'courses') return navigate({ name: 'home' });
-  if (clean === 'level-test') return navigate({ name: 'level-test' });
-  if (clean === 'membership') return navigate({ name: 'membership' });
-  if (clean === 'about') return navigate({ name: 'about' });
-  if (clean === 'contact') return navigate({ name: 'contact' });
-  if (['listening', 'reading', 'speaking', 'writing', 'grammar'].includes(clean)) {
-    return navigate({ name: 'module', module: clean as SkillModule });
-  }
-  navigate({ name: 'custom-page', slug: clean });
+  navigateWithHref(href, navigate);
 }
 
 function getHoverClass(effect?: ElementStyles['hoverEffect']): string {
@@ -488,17 +478,23 @@ function EditableElementView({
               }}
               className={`mb-2 ${containsMyanmarScript(displayText(element.content)) ? 'myanmar-script' : ''}`}
             >
-              {displayText(element.content) || 'Card Title'}
+              <RichInlineText
+                text={displayText(element.content) || 'Card Title'}
+                disableClicks={Boolean(editorHooks)}
+              />
             </h3>
             {element.secondaryContent && (
               <p
-                className={`text-sm text-[var(--theme-text-secondary)] leading-relaxed ${
+                className={`text-sm text-[var(--theme-text-secondary)] leading-relaxed whitespace-pre-line ${
                   containsMyanmarScript(displayText(element.secondaryContent, 'secondaryContent'))
                     ? 'myanmar-script'
                     : ''
                 }`}
               >
-                {displayText(element.secondaryContent, 'secondaryContent')}
+                <RichInlineText
+                  text={displayText(element.secondaryContent, 'secondaryContent')}
+                  disableClicks={Boolean(editorHooks)}
+                />
               </p>
             )}
           </>
@@ -569,45 +565,49 @@ function EditableElementView({
         />
       ) : isHeading ? (
         <h2 style={textStyle} className="max-w-3xl">
-          {displayText(element.content)}
+          <RichInlineText text={renderedText} disableClicks={Boolean(editorHooks)} />
         </h2>
-      ) : element.href ? (
-        element.href.startsWith('http://') || element.href.startsWith('https://') ? (
-          <a
-            href={element.href}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(e) => {
-              if (editorHooks) {
+      ) : (() => {
+        const hasInlineLinks = renderedText.includes('](');
+        const resolvedWholeLink =
+          element.href && !hasInlineLinks ? resolveHrefToRoute(element.href) : null;
+
+        if (resolvedWholeLink && resolvedWholeLink.type !== 'invalid') {
+          const isExternal = resolvedWholeLink.type === 'external';
+          const isMailto = resolvedWholeLink.type === 'mailto';
+          return (
+            <a
+              href={resolvedWholeLink.href}
+              target={isExternal ? '_blank' : undefined}
+              rel={isExternal ? 'noopener noreferrer' : undefined}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (editorHooks) {
+                  e.preventDefault();
+                  selectThis(e);
+                  return;
+                }
+                if (isExternal || isMailto) return;
+                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                  return;
+                }
                 e.preventDefault();
-                selectThis(e);
-              }
-            }}
-            style={textStyle}
-            className="inline-block underline underline-offset-4 hover:opacity-80 transition-opacity cursor-pointer"
-          >
-            {displayText(element.content)}
-          </a>
-        ) : (
-          <a
-            href={element.href}
-            onClick={(e) => {
-              e.preventDefault();
-              if (editorHooks) {
-                selectThis(e);
-                return;
-              }
-              navigateByHref(element.href, navigate);
-            }}
-            style={textStyle}
-            className="inline-block underline underline-offset-4 hover:opacity-80 transition-opacity cursor-pointer"
-          >
-            {displayText(element.content)}
-          </a>
-        )
-      ) : (
-        <p style={textStyle}>{displayText(element.content)}</p>
-      )}
+                navigateByHref(resolvedWholeLink.href, navigate);
+              }}
+              style={textStyle}
+              className="inline underline underline-offset-4 hover:opacity-80 transition-opacity cursor-pointer pointer-events-auto relative z-[1] whitespace-pre-line"
+            >
+              {renderedText}
+            </a>
+          );
+        }
+
+        return (
+          <p style={textStyle} className="whitespace-pre-line">
+            <RichInlineText text={renderedText} disableClicks={Boolean(editorHooks)} />
+          </p>
+        );
+      })()}
     </div>
   );
 }
@@ -832,7 +832,9 @@ export function VisualPageRenderer({
                         : ''
                     }`}
                   >
-                    {resolveItemText(section.id, item.id, 'description', item.description, true)}
+                    {stripInlineLinksToPlainText(
+                      resolveItemText(section.id, item.id, 'description', item.description, true)
+                    )}
                   </p>
                   <div className="mt-4 pt-3 border-t border-[var(--theme-border)] flex items-center gap-1.5 text-xs font-semibold text-[#1D4ED8] dark:text-blue-400">
                     <span>{translateCms('Explore module')}</span>
@@ -1116,11 +1118,11 @@ export function VisualPageRenderer({
                     {titleText}
                   </h3>
                   <p
-                    className={`text-xs sm:text-sm text-[var(--theme-text-secondary)] leading-snug sm:leading-relaxed ${
+                    className={`text-xs sm:text-sm text-[var(--theme-text-secondary)] leading-snug sm:leading-relaxed whitespace-pre-line ${
                       containsMyanmarScript(descText) ? 'myanmar-script' : ''
                     }`}
                   >
-                    {descText}
+                    <RichInlineText text={descText} disableClicks={Boolean(editorHooks)} />
                   </p>
                 </div>
               );
@@ -1453,8 +1455,8 @@ export function VisualPageRenderer({
                   key={item.id}
                   className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-xl p-6 flex flex-col justify-between space-y-5"
                 >
-                  <p className={`text-sm text-[var(--theme-text-secondary)] leading-relaxed ${containsMyanmarScript(desc) ? 'myanmar-script' : ''}`}>
-                    “{desc}”
+                  <p className={`text-sm text-[var(--theme-text-secondary)] leading-relaxed whitespace-pre-line ${containsMyanmarScript(desc) ? 'myanmar-script' : ''}`}>
+                    “<RichInlineText text={desc} disableClicks={Boolean(editorHooks)} />”
                   </p>
                   <div className="pt-4 border-t border-[var(--theme-border)]">
                     <div className={`text-sm font-semibold text-[var(--theme-text-primary)] ${containsMyanmarScript(title) ? 'myanmar-script' : ''}`}>
@@ -1517,11 +1519,11 @@ export function VisualPageRenderer({
                   </button>
                   {open && (
                     <p
-                      className={`mt-1.5 sm:mt-3 text-xs sm:text-sm text-[var(--theme-text-secondary)] leading-snug sm:leading-relaxed ${
+                      className={`mt-1.5 sm:mt-3 text-xs sm:text-sm text-[var(--theme-text-secondary)] leading-snug sm:leading-relaxed whitespace-pre-line ${
                         containsMyanmarScript(aText) ? 'myanmar-script' : ''
                       }`}
                     >
-                      {aText}
+                      <RichInlineText text={aText} disableClicks={Boolean(editorHooks)} />
                     </p>
                   )}
                 </div>
@@ -1586,8 +1588,11 @@ export function VisualPageRenderer({
                       <h3 className="text-lg font-semibold text-[var(--theme-text-primary)]">
                         {resolveItemText(section.id, item.id, 'title', item.title)}
                       </h3>
-                      <p className="text-sm text-[var(--theme-text-secondary)] leading-relaxed flex-1">
-                        {resolveItemText(section.id, item.id, 'description', item.description)}
+                      <p className="text-sm text-[var(--theme-text-secondary)] leading-relaxed flex-1 whitespace-pre-line">
+                        <RichInlineText
+                          text={resolveItemText(section.id, item.id, 'description', item.description)}
+                          disableClicks={Boolean(editorHooks)}
+                        />
                       </p>
                       {item.href && (
                         <button

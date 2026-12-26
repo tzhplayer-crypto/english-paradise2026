@@ -2,6 +2,8 @@ import { useEffect } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LanguageProvider, useLanguage } from './context/LanguageContext';
 import { AppProvider, useApp } from './context/AppContext';
+import { isBurmeseCmsDoc } from './i18n/burmeseCms';
+import { normalizeCustomPageSlug } from './utils/pageRegistry';
 import { resolveApiUrl } from './utils/apiClient';
 import { Navbar, resolveNavTarget } from './components/Navbar';
 import { Footer } from './components/Footer';
@@ -126,10 +128,37 @@ function AppShell() {
       case 'admin':
         return <AdminDashboardPage initialTab={route.tab} />;
       case 'custom-page': {
-        const pg = sitePages.find((p) => p.slug === route.slug);
-        if (!pg) return <HomePage />;
+        const targetSlug = normalizeCustomPageSlug(route.slug);
+        const pg = sitePages.find(
+          (p) => !isBurmeseCmsDoc(p) && normalizeCustomPageSlug(p.slug) === targetSlug
+        );
+        const canView = pg && (pg.isPublished !== false || isAdmin);
+        if (!canView) {
+          return (
+            <main className="max-w-[720px] mx-auto px-4 sm:px-6 py-20 text-center space-y-4">
+              <h1 className="font-display text-2xl sm:text-3xl font-bold text-[var(--theme-text-primary)]">
+                Page not found
+              </h1>
+              <p className="text-sm text-[var(--theme-text-secondary)]">
+                This page may have been unpublished, renamed, or removed.
+              </p>
+              <button
+                type="button"
+                onClick={() => navigate({ name: 'home' })}
+                className="px-5 py-2.5 rounded-lg bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] text-sm font-semibold hover:opacity-90 transition-opacity"
+              >
+                Back to Home
+              </button>
+            </main>
+          );
+        }
         return (
           <main>
+            {isAdmin && pg.isPublished === false && (
+              <div className="bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-800 px-4 py-2 text-center text-xs font-medium text-amber-800 dark:text-amber-200">
+                Draft preview — this page is currently unpublished and hidden from visitors.
+              </div>
+            )}
             <VisualPageRenderer page={pg} />
           </main>
         );

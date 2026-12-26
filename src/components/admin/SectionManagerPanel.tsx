@@ -15,6 +15,13 @@ import {
 import { sanitizeId, useApp } from '../../context/AppContext';
 import { GENERATED_IMAGES } from '../../data/defaultSeed';
 import { sanitizeDisplayUrl, uploadScopedFile } from '../../utils/mediaUpload';
+import {
+  buildCustomPageHref,
+  validateCustomPageSlug,
+} from '../../utils/pageRegistry';
+import { isBurmeseCmsDoc } from '../../i18n/burmeseCms';
+import { DestinationSelector } from '../common/DestinationSelector';
+import { InlineHyperlinkEditor } from '../common/InlineHyperlinkEditor';
 import type {
   CanvasElement,
   PageSection,
@@ -444,19 +451,23 @@ export function SectionManagerPanel({
 
   const handleCreateCustomPage = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newPageTitle.trim()) return;
-    const rawSlug = (newPageSlug.trim() || newPageTitle.trim())
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
-      .replace(/^-|-$/g, '');
-    const slug = rawSlug || `page-${Date.now()}`;
+    const cleanTitle = newPageTitle.trim();
+    if (!cleanTitle) return;
+    const slugCheck = validateCustomPageSlug(newPageSlug.trim(), sitePages, {
+      fallbackTitle: cleanTitle,
+    });
+    if (!slugCheck.ok) {
+      onToast(slugCheck.error);
+      return;
+    }
+    const slug = slugCheck.slug;
     const id = sanitizeId(slug);
-    const firstSec = buildSectionPreset('rich_content', newPageTitle.trim());
+    const firstSec = buildSectionPreset('rich_content', cleanTitle);
     const newPage: SitePage = {
       id,
       slug,
-      title: newPageTitle.trim(),
-      description: `Custom page: ${newPageTitle.trim()}`,
+      title: cleanTitle,
+      description: `Custom page: ${cleanTitle}`,
       isPublished: true,
       isSystemPage: false,
       sections: [firstSec],
@@ -470,7 +481,7 @@ export function SectionManagerPanel({
       setNewPageTitle('');
       setNewPageSlug('');
       setShowNewPageForm(false);
-      onToast(`Created custom page "${newPage.title}" (/page/${newPage.slug}).`);
+      onToast(`Created custom page "${newPage.title}" (${buildCustomPageHref(newPage.slug)}).`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Unable to create custom page.');
     } finally {
@@ -611,7 +622,9 @@ export function SectionManagerPanel({
         {/* Page Tabs */}
         <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--theme-border)]">
           <span className="text-xs font-semibold text-[var(--theme-text-secondary)] mr-1">Editing Page:</span>
-          {sitePages.map((pg) => (
+          {sitePages
+            .filter((pg) => !isBurmeseCmsDoc(pg))
+            .map((pg) => (
             <button
               key={pg.id}
               type="button"
@@ -622,23 +635,46 @@ export function SectionManagerPanel({
                   : 'bg-[var(--theme-hover-bg)] text-[var(--theme-text-primary)] border-[var(--theme-border)] hover:opacity-85'
               }`}
             >
-              {pg.title} {!pg.isSystemPage ? `(/${pg.slug})` : ''}
+              {pg.title}{' '}
+              {!pg.isSystemPage ? `(${buildCustomPageHref(pg.slug)}${pg.isPublished === false ? ' · Draft' : ''})` : ''}
             </button>
           ))}
           {!activePage.isSystemPage && (
-            <button
-              type="button"
-              onClick={async () => {
-                const deletedTitle = activePage.title;
-                await deleteSitePage(activePage.id);
-                setSelectedPageId('home');
-                onToast(`Deleted custom page "${deletedTitle}".`);
-              }}
-              className="ml-auto px-3 py-1.5 rounded-lg text-xs font-semibold border border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 inline-flex items-center gap-1"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>Delete Page</span>
-            </button>
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  const nextPublished = activePage.isPublished === false;
+                  await saveSitePage({ ...activePage, isPublished: nextPublished });
+                  onToast(
+                    nextPublished
+                      ? `Published "${activePage.title}". It is now visible in destination selectors.`
+                      : `Set "${activePage.title}" to Draft. It is hidden from public destination selectors.`
+                  );
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold border inline-flex items-center gap-1 ${
+                  activePage.isPublished === false
+                    ? 'border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40'
+                    : 'border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40'
+                }`}
+              >
+                {activePage.isPublished === false ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                <span>{activePage.isPublished === false ? 'Publish Page' : 'Published'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const deletedTitle = activePage.title;
+                  await deleteSitePage(activePage.id);
+                  setSelectedPageId('home');
+                  onToast(`Deleted custom page "${deletedTitle}".`);
+                }}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 inline-flex items-center gap-1"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Page</span>
+              </button>
+            </div>
           )}
         </div>
 
@@ -1098,11 +1134,12 @@ export function SectionManagerPanel({
                             </button>
                           )}
                         </div>
-                        <textarea
+                        <InlineHyperlinkEditor
                           rows={el.type === 'heading' ? 2 : 3}
                           value={el.content || ''}
-                          onChange={(e) => updateDraftElement(el.id, { content: e.target.value })}
-                          className="w-full p-2.5 border border-[var(--theme-border)] rounded-lg bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] text-sm"
+                          onChange={(nextVal) => updateDraftElement(el.id, { content: nextVal })}
+                          textareaClassName="w-full p-2.5 border border-[var(--theme-border)] rounded-lg bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] text-sm"
+                          ariaLabel={label}
                         />
                       </div>
                     );
@@ -1112,20 +1149,23 @@ export function SectionManagerPanel({
                     return (
                       <div key={el.id} className="p-3 rounded-xl bg-[var(--theme-page-bg)] border border-[var(--theme-border)] space-y-2 text-xs">
                         <div className="font-semibold text-[var(--theme-text-primary)]">Action Button</div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div className="space-y-2">
                           <input
                             type="text"
                             placeholder="Button Label"
                             value={el.content || ''}
                             onChange={(e) => updateDraftElement(el.id, { content: e.target.value })}
-                            className="px-3 py-2 border border-[var(--theme-border)] rounded-lg bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)]"
+                            className="w-full px-3 py-2 border border-[var(--theme-border)] rounded-lg bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)]"
                           />
-                          <input
-                            type="text"
-                            placeholder="/membership or /listening"
+                          <DestinationSelector
                             value={el.href || ''}
-                            onChange={(e) => updateDraftElement(el.id, { href: e.target.value })}
-                            className="px-3 py-2 border border-[var(--theme-border)] rounded-lg bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] font-mono-tabular"
+                            onChange={(nextHref) => updateDraftElement(el.id, { href: nextHref })}
+                            allowEmpty={false}
+                            layout="inline"
+                            placeholder="/page/download or https://..."
+                            selectClassName="py-2"
+                            inputClassName="py-2"
+                            ariaLabel="Action button destination"
                           />
                         </div>
                       </div>
@@ -1392,19 +1432,21 @@ export function SectionManagerPanel({
                                   className="hidden"
                                 />
                               </label>
-                              <input
-                                type="text"
-                                placeholder="Link (e.g. /listening)"
+                              <DestinationSelector
                                 value={item.href || ''}
-                                onChange={(e) =>
+                                onChange={(nextHref) =>
                                   applyDraftChange((prev) => ({
                                     ...prev,
                                     items: (prev.items || []).map((x) =>
-                                      x.id === item.id ? { ...x, href: e.target.value } : x
+                                      x.id === item.id ? { ...x, href: nextHref } : x
                                     ),
                                   }))
                                 }
-                                className="flex-1 min-w-[140px] px-2.5 py-1.5 border border-[var(--theme-border)] rounded-lg bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] font-mono-tabular"
+                                allowEmpty
+                                layout="inline"
+                                className="flex-1 min-w-[200px]"
+                                placeholder="/page/download or https://..."
+                                ariaLabel={`Destination for ${item.title}`}
                               />
                             </div>
                           )}

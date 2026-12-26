@@ -12,13 +12,14 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { useApp, parseUrlToRoute } from '../context/AppContext';
+import { useApp } from '../context/AppContext';
 import { useLanguage } from '../context/LanguageContext';
-import { getBurmeseNavLabel } from '../i18n/burmeseCms';
+import { getBurmeseNavLabel, isBurmeseCmsDoc } from '../i18n/burmeseCms';
 import { BRAND_NAME } from '../constants/branding';
 import { BrandLogo } from './BrandLogo';
 import { LanguageSwitcher } from './LanguageSwitcher';
 import { DEFAULT_NAV_ITEMS } from '../data/defaultSeed';
+import { normalizeCustomPageSlug, resolveHrefToRoute } from '../utils/pageRegistry';
 import type { AppRoute, NavItemConfig, SkillModule, ThemeMode } from '../types';
 
 const MODULE_LINKS: { id: SkillModule; labelKey: string; descKey: string }[] = [
@@ -34,59 +35,26 @@ export function resolveNavTarget(
   navigate: (route: AppRoute) => void
 ) {
   const trimmed = (target || '/').trim();
-  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-    window.open(trimmed, '_blank', 'noopener,noreferrer');
-    return;
-  }
-  const clean = trimmed.replace(/^\/+/, '');
-  if (!clean || clean === 'home' || clean === 'courses') {
-    navigate({ name: 'home' });
-    return;
-  }
-  if (clean === 'skills') {
+  if (trimmed.toLowerCase() === 'skills') {
     navigate({ name: 'module', module: 'listening' });
     return;
   }
-  if (clean === 'membership') {
-    navigate({ name: 'membership' });
+  const resolved = resolveHrefToRoute(trimmed);
+  if (resolved.type === 'invalid') return;
+  if (resolved.type === 'external') {
+    window.open(resolved.href, '_blank', 'noopener,noreferrer');
     return;
   }
-  if (clean === 'about') {
-    navigate({ name: 'about' });
+  if (resolved.type === 'mailto') {
+    window.location.href = resolved.href;
     return;
   }
-  if (clean === 'contact') {
-    navigate({ name: 'contact' });
+  if (resolved.type === 'hash') {
+    const targetEl = document.getElementById(resolved.href.slice(1));
+    if (targetEl) targetEl.scrollIntoView({ behavior: 'smooth' });
     return;
   }
-  if (clean === 'level-test') {
-    navigate({ name: 'level-test' });
-    return;
-  }
-  if (clean === 'portal' || clean.startsWith('portal/')) {
-    const sub = clean.split('/')[1];
-    const validTab =
-      sub === 'progress' || sub === 'saved' || sub === 'notifications' || sub === 'profile'
-        ? sub
-        : undefined;
-    navigate({ name: 'portal', tab: validTab });
-    return;
-  }
-  if (clean === 'admin' || clean.startsWith('admin/')) {
-    const sub = clean.split('/')[1];
-    navigate({ name: 'admin', tab: sub || undefined });
-    return;
-  }
-  const [first, second] = clean.split('/').filter(Boolean);
-  if (first && ['listening', 'reading', 'speaking', 'writing', 'grammar'].includes(first)) {
-    navigate(parseUrlToRoute(`/${clean}`));
-    return;
-  }
-  if (second) {
-    navigate(parseUrlToRoute(`/${clean}`));
-    return;
-  }
-  navigate({ name: 'custom-page', slug: clean.replace(/^page\//, '') });
+  navigate(resolved.route);
 }
 
 function isNavItemActive(item: NavItemConfig, route: AppRoute): boolean {
@@ -96,20 +64,18 @@ function isNavItemActive(item: NavItemConfig, route: AppRoute): boolean {
   if (item.kind === 'about_dropdown') {
     return route.name === 'about' || route.name === 'custom-page';
   }
-  const clean = (item.target || '/').replace(/^\/+/, '');
-  if (!clean || clean === 'home') return route.name === 'home';
-  if (clean === 'membership') return route.name === 'membership';
-  if (clean === 'about') return route.name === 'about';
-  if (clean === 'contact') return route.name === 'contact';
-  if (clean === 'level-test') return route.name === 'level-test';
-  if (clean === 'admin' || clean.startsWith('admin/')) return route.name === 'admin';
-  if (['listening', 'reading', 'speaking', 'writing', 'grammar'].includes(clean)) {
-    return route.name === 'module' && route.module === clean;
+  const resolved = resolveHrefToRoute(item.target || '/');
+  if (resolved.type !== 'internal') return false;
+  if (resolved.route.name === 'home') return route.name === 'home';
+  if (resolved.route.name === 'custom-page' && route.name === 'custom-page') {
+    return (
+      normalizeCustomPageSlug(route.slug) === normalizeCustomPageSlug(resolved.route.slug)
+    );
   }
-  if (route.name === 'custom-page') {
-    return route.slug === clean.replace(/^page\//, '');
+  if (resolved.route.name === 'module' && route.name === 'module') {
+    return route.module === resolved.route.module;
   }
-  return false;
+  return route.name === resolved.route.name;
 }
 
 export function Navbar() {
@@ -165,7 +131,9 @@ export function Navbar() {
     };
   }, []);
 
-  const customPages = sitePages.filter((p) => !p.isSystemPage && p.isPublished);
+  const customPages = sitePages.filter(
+    (p) => !p.isSystemPage && !isBurmeseCmsDoc(p) && p.isPublished !== false
+  );
   const navItems = (
     siteSettings.navItems && siteSettings.navItems.length > 0
       ? siteSettings.navItems

@@ -23,6 +23,8 @@ import {
   getBurmesePlanFeatures,
   getBurmesePlanText,
 } from '../../i18n/burmeseCms';
+import { InlineHyperlinkEditor } from '../common/InlineHyperlinkEditor';
+import { RichInlineText } from '../RichInlineText';
 import type {
   BurmeseContactOverride,
   BurmeseContentStore,
@@ -911,16 +913,16 @@ export function BilingualContentEditorPanel({
                                 </div>
                               )}
                               {isMultiline ? (
-                                <textarea
+                                <InlineHyperlinkEditor
                                   rows={3}
                                   value={contentLang === 'my' ? myVal : enVal}
                                   placeholder={contentLang === 'my' ? 'မြန်မာဘာသာဖြင့် ရေးသားပါ (ကွက်လပ်ထားပါက Fallback သုံးမည်)...' : ''}
-                                  onChange={(e) =>
+                                  onChange={(nextVal) =>
                                     contentLang === 'my'
-                                      ? setMyElementField(activePage.id, section.id, el.id, 'content', e.target.value)
-                                      : setEnElementField(activePage.id, section.id, el.id, 'content', e.target.value)
+                                      ? setMyElementField(activePage.id, section.id, el.id, 'content', nextVal)
+                                      : setEnElementField(activePage.id, section.id, el.id, 'content', nextVal)
                                   }
-                                  className="w-full px-3 py-2 text-sm rounded-lg border border-[var(--theme-border)] bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] focus:border-amber-500 focus:outline-none myanmar-input"
+                                  textareaClassName="w-full px-3 py-2 text-sm rounded-lg border border-[var(--theme-border)] bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] focus:border-amber-500 focus:outline-none myanmar-input"
                                 />
                               ) : (
                                 <input
@@ -984,16 +986,16 @@ export function BilingualContentEditorPanel({
                                     EN: {item.description}
                                   </div>
                                 )}
-                                <textarea
+                                <InlineHyperlinkEditor
                                   rows={2}
                                   value={contentLang === 'my' ? myItem?.description || '' : item.description || ''}
                                   placeholder={contentLang === 'my' ? 'မြန်မာ အသေးစိတ် / အဖြေ...' : ''}
-                                  onChange={(e) =>
+                                  onChange={(nextVal) =>
                                     contentLang === 'my'
-                                      ? setMyItemField(activePage.id, section.id, item.id, 'description', e.target.value)
-                                      : setEnItemField(activePage.id, section.id, item.id, 'description', e.target.value)
+                                      ? setMyItemField(activePage.id, section.id, item.id, 'description', nextVal)
+                                      : setEnItemField(activePage.id, section.id, item.id, 'description', nextVal)
                                   }
-                                  className={`w-full px-3 py-1.5 text-sm rounded-lg border border-[var(--theme-border)] bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] myanmar-input`}
+                                  textareaClassName="w-full px-3 py-1.5 text-sm rounded-lg border border-[var(--theme-border)] bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] myanmar-input"
                                 />
                               </div>
                             </div>
@@ -1336,7 +1338,7 @@ export function BilingualContentEditorPanel({
                                 isMy ? 'myanmar-script' : 'font-display'
                               }`}
                             >
-                              {val}
+                              <RichInlineText text={val} disableClicks />
                             </h4>
                           ) : el.type === 'button' ? (
                             <span
@@ -1350,11 +1352,11 @@ export function BilingualContentEditorPanel({
                           ) : (
                             <p
                               key={el.id}
-                              className={`text-xs text-[var(--theme-text-secondary)] ${
+                              className={`text-xs text-[var(--theme-text-secondary)] whitespace-pre-line ${
                                 isMy ? 'myanmar-script' : ''
                               }`}
                             >
-                              {val}
+                              <RichInlineText text={val} disableClicks />
                             </p>
                           );
                         })}
@@ -1371,8 +1373,8 @@ export function BilingualContentEditorPanel({
                                 {tVal}
                               </div>
                               {dVal && (
-                                <p className={`text-[11px] text-[var(--theme-text-secondary)] ${containsMyanmarScript(dVal) ? 'myanmar-script' : ''}`}>
-                                  {dVal}
+                                <p className={`text-[11px] text-[var(--theme-text-secondary)] whitespace-pre-line ${containsMyanmarScript(dVal) ? 'myanmar-script' : ''}`}>
+                                  <RichInlineText text={dVal} disableClicks />
                                 </p>
                               )}
                             </div>

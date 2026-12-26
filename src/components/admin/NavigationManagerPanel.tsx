@@ -11,28 +11,16 @@ import {
 } from 'lucide-react';
 import { sanitizeId, useApp } from '../../context/AppContext';
 import { DEFAULT_NAV_ITEMS } from '../../data/defaultSeed';
+import { DestinationSelector } from '../common/DestinationSelector';
+import { sanitizeLinkUrl } from '../../utils/pageRegistry';
 import type { NavItemConfig } from '../../types';
-
-const COMMON_TARGETS = [
-  { label: 'Home (/)', value: '/' },
-  { label: 'Skills Hub (skills)', value: 'skills' },
-  { label: 'Membership (/membership)', value: '/membership' },
-  { label: 'About Us (/about)', value: '/about' },
-  { label: 'Contact Us (/contact)', value: '/contact' },
-  { label: 'Level Test (/level-test)', value: '/level-test' },
-  { label: 'Listening (/listening)', value: '/listening' },
-  { label: 'Reading (/reading)', value: '/reading' },
-  { label: 'Speaking (/speaking)', value: '/speaking' },
-  { label: 'Writing (/writing)', value: '/writing' },
-  { label: 'Grammar (/grammar)', value: '/grammar' },
-];
 
 export function NavigationManagerPanel({
   onToast,
 }: {
   onToast: (msg: string) => void;
 }) {
-  const { siteSettings, sitePages, saveSiteSettings, loadingPublic } = useApp();
+  const { siteSettings, saveSiteSettings, loadingPublic } = useApp();
   const [items, setItems] = useState<NavItemConfig[]>(() =>
     (siteSettings.navItems && siteSettings.navItems.length > 0
       ? siteSettings.navItems
@@ -57,15 +45,6 @@ export function NavigationManagerPanel({
         : DEFAULT_NAV_ITEMS;
     setItems(source.slice().sort((a, b) => a.order - b.order));
   }, [siteSettings.navItems, dirty]);
-
-  const customPageRoutes = sitePages
-    .filter((p) => !p.isSystemPage)
-    .map((p) => ({
-      label: `Custom Page: ${p.title} (/page/${p.slug})`,
-      value: `/page/${p.slug}`,
-    }));
-
-  const targetOptions = [...COMMON_TARGETS, ...customPageRoutes];
 
   const moveItem = (index: number, delta: -1 | 1) => {
     const nextIdx = index + delta;
@@ -94,10 +73,21 @@ export function NavigationManagerPanel({
   const handleAdd = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newLabel.trim()) return;
+    const checked = sanitizeLinkUrl(newTarget.trim() || '/', {
+      allowExternal: true,
+      allowMailto: true,
+      allowHash: true,
+    });
+    if (!checked.valid) {
+      setSaveError(checked.error);
+      onToast(checked.error);
+      return;
+    }
+    setSaveError('');
     const nextItem: NavItemConfig = {
       id: sanitizeId(`nav_${newLabel.toLowerCase()}_${Date.now()}`),
       label: newLabel.trim(),
-      target: newTarget.trim() || '/',
+      target: checked.href,
       kind: newKind || 'link',
       visible: true,
       order: items.length + 1,
@@ -111,15 +101,30 @@ export function NavigationManagerPanel({
 
   const handleSave = async (nextItems = items) => {
     if (loadingPublic && !dirty) return;
-    setSaving(true);
     setSaveError('');
-    try {
-      const normalized = nextItems.map((item, idx) => ({
+    const normalized: NavItemConfig[] = [];
+    for (let idx = 0; idx < nextItems.length; idx++) {
+      const item = nextItems[idx];
+      const checked = sanitizeLinkUrl(item.target.trim() || '/', {
+        allowExternal: true,
+        allowMailto: true,
+        allowHash: true,
+      });
+      if (!checked.valid) {
+        const msg = `"${item.label || 'Menu Item'}": ${checked.error}`;
+        setSaveError(msg);
+        onToast(msg);
+        return;
+      }
+      normalized.push({
         ...item,
         label: item.label.trim() || 'Menu Item',
-        target: item.target.trim() || '/',
+        target: checked.href,
         order: idx + 1,
-      }));
+      });
+    }
+    setSaving(true);
+    try {
       await saveSiteSettings({
         ...siteSettings,
         navItems: normalized,
@@ -204,35 +209,18 @@ export function NavigationManagerPanel({
                   <label className="block text-[11px] font-semibold text-[var(--theme-text-secondary)] mb-1">
                     Target Page / URL
                   </label>
-                  <div className="flex flex-col sm:flex-row gap-1.5">
-                    <select
-                      value={
-                        targetOptions.some((opt) => opt.value === item.target)
-                          ? item.target
-                          : '__custom__'
-                      }
-                      onChange={(e) => {
-                        if (e.target.value !== '__custom__') {
-                          updateItem(item.id, { target: e.target.value });
-                        }
-                      }}
-                      className="px-2.5 py-2 text-xs text-[var(--theme-text-primary)] border border-[var(--theme-border)] rounded-lg bg-[var(--theme-input-bg)] min-w-0 sm:w-1/2"
-                    >
-                      {targetOptions.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                      <option value="__custom__">Custom URL / Slug</option>
-                    </select>
-                    <input
-                      type="text"
-                      value={item.target}
-                      onChange={(e) => updateItem(item.id, { target: e.target.value })}
-                      placeholder="/about or https://..."
-                      className="px-2.5 py-2 text-xs font-mono-tabular text-[var(--theme-text-primary)] border border-[var(--theme-border)] rounded-lg bg-[var(--theme-input-bg)] min-w-0 sm:w-1/2"
-                    />
-                  </div>
+                  <DestinationSelector
+                    value={item.target}
+                    onChange={(nextTarget) => updateItem(item.id, { target: nextTarget })}
+                    includePortalRoutes
+                    includeSkillsHub
+                    allowEmpty={false}
+                    layout="inline"
+                    placeholder="/page/download or https://..."
+                    selectClassName="py-2"
+                    inputClassName="py-2"
+                    ariaLabel={`Destination for ${item.label}`}
+                  />
                 </div>
 
                 <div className="md:col-span-2">
@@ -324,13 +312,17 @@ export function NavigationManagerPanel({
               <label className="block text-[11px] font-semibold text-[var(--theme-text-secondary)] mb-1">
                 Destination Route or URL
               </label>
-              <input
-                type="text"
-                required
-                placeholder="/level-test or /page/my-page or https://..."
+              <DestinationSelector
                 value={newTarget}
-                onChange={(e) => setNewTarget(e.target.value)}
-                className="w-full px-3 py-2 text-xs text-[var(--theme-text-primary)] border border-[var(--theme-border)] rounded-lg bg-[var(--theme-input-bg)]"
+                onChange={setNewTarget}
+                includePortalRoutes
+                includeSkillsHub
+                allowEmpty={false}
+                layout="inline"
+                placeholder="/page/download or https://..."
+                selectClassName="py-2"
+                inputClassName="py-2"
+                ariaLabel="New navigation item destination"
               />
             </div>
             <div className="sm:col-span-3">

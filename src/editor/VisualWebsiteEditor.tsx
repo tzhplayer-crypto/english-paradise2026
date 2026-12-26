@@ -33,6 +33,13 @@ import { ThemeCustomizerPanel } from '../components/admin/ThemeCustomizerPanel';
 import { GENERATED_IMAGES } from '../data/defaultSeed';
 import { ImageCropModal } from './ImageCropModal';
 import { sanitizeDisplayUrl, uploadImageAsset, uploadScopedFile } from '../utils/mediaUpload';
+import {
+  buildCustomPageHref,
+  validateCustomPageSlug,
+} from '../utils/pageRegistry';
+import { isBurmeseCmsDoc } from '../i18n/burmeseCms';
+import { DestinationSelector } from '../components/common/DestinationSelector';
+import { InlineHyperlinkEditor } from '../components/common/InlineHyperlinkEditor';
 import { parseVideoSource } from '../utils/youtube';
 import type {
   CanvasElement,
@@ -69,18 +76,7 @@ const COLOR_SWATCHES = [
   '#059669',
 ];
 
-const INTERNAL_ROUTES = [
-  { label: 'Home (/)', value: '/' },
-  { label: 'Listening (/listening)', value: '/listening' },
-  { label: 'Reading (/reading)', value: '/reading' },
-  { label: 'Speaking (/speaking)', value: '/speaking' },
-  { label: 'Writing (/writing)', value: '/writing' },
-  { label: 'Grammar (/grammar)', value: '/grammar' },
-  { label: 'Level Test (/level-test)', value: '/level-test' },
-  { label: 'Membership (/membership)', value: '/membership' },
-  { label: 'About Us (/about)', value: '/about' },
-  { label: 'Contact Us (/contact)', value: '/contact' },
-];
+// Page destinations are sourced dynamically from sitePages via DestinationSelector & pageRegistry.ts.
 
 function createDefaultElement(type: CanvasElementType): CanvasElement {
   const id = `el_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
@@ -639,17 +635,20 @@ export function VisualWebsiteEditor({ initialPageId }: { initialPageId?: string 
   };
 
   const handleCreatePage = async () => {
-    if (!newPageTitle.trim()) return;
-    const slug = newPageTitle
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '');
-    const id = sanitizeId(`page_${slug || Date.now()}`);
+    const cleanTitle = newPageTitle.trim();
+    if (!cleanTitle) return;
+    const slugCheck = validateCustomPageSlug('', sitePages, { fallbackTitle: cleanTitle });
+    if (!slugCheck.ok) {
+      setSavedToast(slugCheck.error);
+      setTimeout(() => setSavedToast(''), 4000);
+      return;
+    }
+    const slug = slugCheck.slug;
+    const id = sanitizeId(`page_${slug}`);
     const newPage: SitePage = {
       id,
-      slug: slug || id,
-      title: newPageTitle.trim(),
+      slug,
+      title: cleanTitle,
       description: 'Custom page created with Visual Website Editor',
       isPublished: true,
       isSystemPage: false,
@@ -658,6 +657,23 @@ export function VisualWebsiteEditor({ initialPageId }: { initialPageId?: string 
     await saveSitePage(newPage);
     setNewPageTitle('');
     switchPage(newPage);
+    setSavedToast(`Created page "${newPage.title}" (${buildCustomPageHref(newPage.slug)}).`);
+    setTimeout(() => setSavedToast(''), 3500);
+  };
+
+  const handleTogglePagePublished = async (pg: SitePage) => {
+    if (pg.isSystemPage) return;
+    const updated: SitePage = { ...pg, isPublished: pg.isPublished === false };
+    await saveSitePage(updated);
+    if (draftPage.id === pg.id) {
+      setDraftPage(updated);
+    }
+    setSavedToast(
+      updated.isPublished
+        ? `Published "${updated.title}".`
+        : `Set "${updated.title}" to Draft (hidden from public destination selectors).`
+    );
+    setTimeout(() => setSavedToast(''), 3500);
   };
 
   const handleUploadFile = async (
@@ -1000,7 +1016,9 @@ export function VisualWebsiteEditor({ initialPageId }: { initialPageId?: string 
 
                   <div className="space-y-2 pt-2 border-t border-[var(--theme-border)]">
                     <div className="text-xs font-semibold text-[var(--theme-text-secondary)]">Website Pages</div>
-                    {sitePages.map((pg) => (
+                    {sitePages
+                      .filter((pg) => !isBurmeseCmsDoc(pg))
+                      .map((pg) => (
                       <div
                         key={pg.id}
                         className={`p-2.5 rounded-lg border flex items-center justify-between gap-2 ${
@@ -1016,20 +1034,39 @@ export function VisualWebsiteEditor({ initialPageId }: { initialPageId?: string 
                         >
                           <div className="text-xs font-semibold text-[var(--theme-text-primary)] truncate">
                             {pg.title}
+                            {!pg.isSystemPage && pg.isPublished === false && (
+                              <span className="ml-1.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+                                (Draft)
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] text-[var(--theme-text-secondary)] font-mono-tabular">
-                            /{pg.slug}
+                            {pg.isSystemPage ? `/${pg.slug}` : buildCustomPageHref(pg.slug)}
                           </div>
                         </button>
                         {!pg.isSystemPage && (
-                          <button
-                            type="button"
-                            onClick={() => deleteSitePage(pg.id)}
-                            title="Delete custom page"
-                            className="p-1 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleTogglePagePublished(pg)}
+                              title={pg.isPublished === false ? 'Publish page' : 'Unpublish (set as Draft)'}
+                              className="p-1 text-[var(--theme-text-secondary)] hover:bg-[var(--theme-hover-bg)] rounded"
+                            >
+                              {pg.isPublished === false ? (
+                                <EyeOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => deleteSitePage(pg.id)}
+                              title="Delete custom page"
+                              className="p-1 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         )}
                       </div>
                     ))}
@@ -1376,13 +1413,13 @@ export function VisualWebsiteEditor({ initialPageId }: { initialPageId?: string 
                       <label className="block font-semibold text-[var(--theme-text-secondary)] mb-1">
                         Text Content
                       </label>
-                      <textarea
+                      <InlineHyperlinkEditor
                         rows={4}
                         value={selectedElement.content || ''}
-                        onChange={(e) =>
-                          updateSelectedElement((el) => ({ ...el, content: e.target.value }))
+                        onChange={(nextVal) =>
+                          updateSelectedElement((el) => ({ ...el, content: nextVal }))
                         }
-                        className="w-full p-2.5 bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] border border-[var(--theme-border)] rounded-lg text-xs"
+                        ariaLabel="Text Content"
                       />
                     </div>
 
@@ -1582,14 +1619,14 @@ export function VisualWebsiteEditor({ initialPageId }: { initialPageId?: string 
                         <label className="block font-semibold text-[var(--theme-text-secondary)] mb-1">
                           Link URL (Optional)
                         </label>
-                        <input
-                          type="text"
+                        <DestinationSelector
                           value={selectedElement.href || ''}
-                          onChange={(e) =>
-                            updateSelectedElement((el) => ({ ...el, href: e.target.value }))
+                          onChange={(nextHref) =>
+                            updateSelectedElement((el) => ({ ...el, href: nextHref }))
                           }
-                          placeholder="https://... or /membership"
-                          className="w-full px-2.5 py-1.5 bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] border border-[var(--theme-border)] rounded-lg"
+                          allowEmpty
+                          placeholder="/page/download, https://..., or mailto:..."
+                          ariaLabel="Text element link destination"
                         />
                       </div>
                     )}
@@ -1795,27 +1832,14 @@ export function VisualWebsiteEditor({ initialPageId }: { initialPageId?: string 
                     <label className="block font-semibold text-[var(--theme-text-secondary)] mb-1">
                       Destination Page / URL
                     </label>
-                    <select
-                      value={selectedElement.href || '/listening'}
-                      onChange={(e) =>
-                        updateSelectedElement((el) => ({ ...el, href: e.target.value }))
-                      }
-                      className="w-full px-2.5 py-1.5 bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] border border-[var(--theme-border)] rounded-lg mb-2"
-                    >
-                      {INTERNAL_ROUTES.map((r) => (
-                        <option key={r.value} value={r.value}>
-                          {r.label}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
+                    <DestinationSelector
                       value={selectedElement.href || ''}
-                      onChange={(e) =>
-                        updateSelectedElement((el) => ({ ...el, href: e.target.value }))
+                      onChange={(nextHref) =>
+                        updateSelectedElement((el) => ({ ...el, href: nextHref }))
                       }
-                      placeholder="/listening or https://..."
-                      className="w-full px-2.5 py-1.5 bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] border border-[var(--theme-border)] rounded-lg"
+                      allowEmpty={false}
+                      placeholder="/page/download or https://..."
+                      ariaLabel="Button destination page"
                     />
                   </div>
 
