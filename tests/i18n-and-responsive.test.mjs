@@ -369,7 +369,11 @@ test('Payment submission backend enforces authoritative identity, idempotency, f
   assert.ok(submitFnBody.includes("resolveApiUrl('/api/membership/status')"), 'Timeout must verify uncertain backend outcome via /api/membership/status');
   assert.ok(submitFnBody.includes('65_000'), 'Submission timeout must be generous for image uploads');
   assert.ok(submitFnBody.includes("payload.onProgress?.('confirming')"), 'Must emit confirming stage before completing');
-  assert.ok(submitFnBody.includes("? 'sent'\n          : data.telegramNotificationStatus === 'failed'\n            ? 'failed'\n            : 'pending'"), 'Must never coerce pending Telegram status into failed');
+  assert.match(
+    submitFnBody,
+    /data\.telegramNotificationStatus\s*===\s*'sent'[\s\S]*?data\.telegramNotificationStatus\s*===\s*'failed'[\s\S]*?:\s*'pending'/,
+    'Must never coerce pending Telegram status into failed'
+  );
 });
 
 test('Automatic membership renewal notification is idempotent, localized, and sent strictly after approval commit', () => {
