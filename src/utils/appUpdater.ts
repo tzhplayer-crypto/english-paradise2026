@@ -5,6 +5,7 @@ declare const __APP_BUILD_VERSION__: string | undefined;
 const RELOAD_GUARD_PREFIX = 'ep_pwa_reload_';
 const RELOAD_COOLDOWN_MS = 30_000;
 const VERSION_CHECK_TIMEOUT_MS = 3_500;
+const LEGACY_CACHE_PREFIXES = ['eclub4u-', 'english-paradise-'];
 
 export const APP_BUILD_VERSION = ((): string => {
   try {
@@ -117,7 +118,11 @@ export async function clearLegacyAppCaches(): Promise<void> {
     const names = await caches.keys();
     await Promise.all(
       names
-        .filter((name) => !name.startsWith('ep-keep-'))
+        .filter(
+          (name) =>
+            !name.startsWith('ep-keep-') &&
+            LEGACY_CACHE_PREFIXES.some((prefix) => name.startsWith(prefix))
+        )
         .map((name) => caches.delete(name))
     );
   } catch {

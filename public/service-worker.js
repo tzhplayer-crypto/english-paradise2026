@@ -11,6 +11,7 @@
  */
 
 const SW_BUILD_VERSION = '__EP_SW_BUILD_VERSION__';
+const LEGACY_CACHE_PREFIXES = ['eclub4u-', 'english-paradise-'];
 const DEFAULT_NOTIFICATION_ICON = '/icons/icon-192x192.png?v=ep20261226';
 
 function sanitizeRelativeUrl(rawUrl) {

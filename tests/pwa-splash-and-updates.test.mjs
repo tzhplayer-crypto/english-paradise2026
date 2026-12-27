@@ -190,6 +190,9 @@ test('service worker has zero fetch interception, cleans all legacy caches, and 
   assert.match(codeOnly, /SW_ACTIVATED/);
   assert.match(codeOnly, /SW_BUILD_VERSION/);
   assert.match(codeOnly, /!name\.startsWith\('ep-keep-'\)/);
+  assert.match(codeOnly, /LEGACY_CACHE_PREFIXES/);
+  assert.match(codeOnly, /'eclub4u-'/);
+  assert.match(codeOnly, /'english-paradise-'/);
   assert.match(codeOnly, /\/icons\/icon-192x192\.png\?v=ep20261226/);
 });
 
