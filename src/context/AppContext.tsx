@@ -235,6 +235,10 @@ interface AppContextValue {
     promptTitle: string;
     content: string;
     attachmentUrl?: string;
+    attachmentFilename?: string;
+    attachmentMimeType?: string;
+    attachmentSizeBytes?: number;
+    attachmentStorageProvider?: 'imagekit' | 'cloudflare-r2' | 'server-private';
     status: 'draft' | 'submitted';
   }) => Promise<void>;
   reviewWritingSubmission: (
@@ -2649,46 +2653,144 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       promptTitle: string;
       content: string;
       attachmentUrl?: string;
+      attachmentFilename?: string;
+      attachmentMimeType?: string;
+      attachmentSizeBytes?: number;
+      attachmentStorageProvider?: 'imagekit' | 'cloudflare-r2' | 'server-private';
       status: 'draft' | 'submitted';
     }) => {
-      if (!firebaseUser || !userProfile) {
+      if (!firebaseUser) {
         setAuthModalOpen(true);
         return;
       }
-      const id = sanitizeId(payload.id || `ws_${firebaseUser.uid.slice(0, 8)}_${Date.now()}`);
-      const wordCount = payload.content.trim() ? payload.content.trim().split(/\s+/).length : 0;
-      const ref = doc(db, 'writingSubmissions', id);
-      try {
-        const existingSnap = await getDoc(ref);
-        if (existingSnap.exists()) {
-          await updateDoc(ref, {
-            content: payload.content.slice(0, 20000),
-            wordCount,
-            attachmentUrl: (payload.attachmentUrl || '').slice(0, 500),
-            status: payload.status,
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          await setDoc(ref, {
-            id,
-            lessonId: sanitizeId(payload.lessonId),
-            lessonTitle: payload.lessonTitle.slice(0, 200),
-            studentId: firebaseUser.uid,
-            studentName: userProfile.displayName.slice(0, 120),
-            studentEmail: userProfile.email.slice(0, 200),
-            writingType: payload.writingType.slice(0, 80),
-            promptTitle: payload.promptTitle.slice(0, 240),
-            content: payload.content.slice(0, 20000),
-            wordCount,
-            attachmentUrl: (payload.attachmentUrl || '').slice(0, 500),
-            status: payload.status,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+      const isExistingDraft = Boolean(payload.id && payload.id.trim());
+      const id = sanitizeId(
+        isExistingDraft
+          ? payload.id!.trim()
+          : `ws_${firebaseUser.uid.slice(0, 8)}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+      );
+      const safeContent = payload.content.trim().slice(0, 20000);
+      if (!safeContent) {
+        throw new Error('Please write your response before saving or submitting.');
+      }
+      const wordCount = safeContent.split(/\s+/).length;
+      const safeName = (
+        userProfile?.displayName ||
+        firebaseUser.displayName ||
+        firebaseUser.email?.split('@')[0] ||
+        'Student'
+      )
+        .trim()
+        .slice(0, 120) || 'Student';
+      const safeEmail = (userProfile?.email || firebaseUser.email || '').trim().slice(0, 200);
+      if (safeEmail.length < 3) {
+        throw new Error('Your account is missing a valid email address. Please sign in again.');
+      }
+
+      const safeAttachmentUrl = (payload.attachmentUrl || '').trim().slice(0, 1000);
+      const attachmentFields: Record<string, string | number> = {};
+      if (safeAttachmentUrl) {
+        attachmentFields.attachmentUrl = safeAttachmentUrl;
+        if (payload.attachmentFilename) {
+          attachmentFields.attachmentFilename = payload.attachmentFilename.trim().slice(0, 255);
         }
+        if (payload.attachmentMimeType) {
+          attachmentFields.attachmentMimeType = payload.attachmentMimeType.trim().slice(0, 120);
+        }
+        if (
+          typeof payload.attachmentSizeBytes === 'number' &&
+          Number.isFinite(payload.attachmentSizeBytes) &&
+          payload.attachmentSizeBytes >= 0
+        ) {
+          attachmentFields.attachmentSizeBytes = Math.round(payload.attachmentSizeBytes);
+        }
+        if (payload.attachmentStorageProvider) {
+          attachmentFields.attachmentStorageProvider = payload.attachmentStorageProvider;
+        }
+      }
+
+      const ref = doc(db, 'writingSubmissions', id);
+      const notifyWritingTelegramNonFatal = () => {
+        if (payload.status !== 'submitted') return;
+        void (async () => {
+          try {
+            const token = await firebaseUser.getIdToken();
+            await fetch(resolveApiUrl('/api/writing/notify-telegram'), {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ submissionId: id }),
+            });
+          } catch {
+            // Non-fatal: the writing submission is already persisted in Firestore.
+          }
+        })();
+      };
+
+      try {
+        if (isExistingDraft) {
+          const existingSnap = await getDoc(ref);
+          if (existingSnap.exists()) {
+            await updateDoc(ref, {
+              content: safeContent,
+              wordCount,
+              attachmentUrl: safeAttachmentUrl,
+              ...(safeAttachmentUrl
+                ? {
+                    ...(attachmentFields.attachmentFilename
+                      ? { attachmentFilename: attachmentFields.attachmentFilename }
+                      : {}),
+                    ...(attachmentFields.attachmentMimeType
+                      ? { attachmentMimeType: attachmentFields.attachmentMimeType }
+                      : {}),
+                    ...(attachmentFields.attachmentSizeBytes !== undefined
+                      ? { attachmentSizeBytes: attachmentFields.attachmentSizeBytes }
+                      : {}),
+                    ...(attachmentFields.attachmentStorageProvider
+                      ? { attachmentStorageProvider: attachmentFields.attachmentStorageProvider }
+                      : {}),
+                  }
+                : {
+                    attachmentFilename: '',
+                    attachmentMimeType: '',
+                    attachmentSizeBytes: 0,
+                  }),
+              status: payload.status,
+              updatedAt: serverTimestamp(),
+            });
+            notifyWritingTelegramNonFatal();
+            await refreshUserAndAdminData();
+            return;
+          }
+        }
+
+        await setDoc(ref, {
+          id,
+          lessonId: sanitizeId(payload.lessonId),
+          lessonTitle: payload.lessonTitle.trim().slice(0, 200) || 'Writing Lesson',
+          studentId: firebaseUser.uid,
+          userId: firebaseUser.uid,
+          studentName: safeName,
+          studentEmail: safeEmail,
+          writingType: payload.writingType.trim().slice(0, 80) || 'essay',
+          promptTitle: payload.promptTitle.trim().slice(0, 240) || 'Writing Assignment',
+          content: safeContent,
+          wordCount,
+          ...attachmentFields,
+          status: payload.status,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        notifyWritingTelegramNonFatal();
         await refreshUserAndAdminData();
       } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, `writingSubmissions/${id}`);
+        handleFirestoreError(
+          error,
+          isExistingDraft ? OperationType.UPDATE : OperationType.CREATE,
+          `writingSubmissions/${id}`
+        );
       }
     },
     [firebaseUser, refreshUserAndAdminData, userProfile]

@@ -60,6 +60,10 @@ import {
 } from './server/paymentOcr.ts';
 import { diagnoseDecisionRuleFailures } from './server/decisionRuleDiagnostics.ts';
 import {
+  MAX_WRITING_ATTACHMENT_BYTES,
+  validateWritingAttachmentBytes,
+} from './worker/paymentValidation.ts';
+import {
   GMAIL_CALLBACK_PATH,
   GMAIL_START_PATH,
   GMAIL_STATE_COOKIE_NAME,
@@ -97,6 +101,18 @@ import {
   getTelegramStatus,
   sendPaymentScreenshotToTelegram,
 } from './server/telegram.ts';
+import {
+  buildWritingTelegramMessages,
+  extractPrivateImageKitWritingPath,
+  getPublicWritingTelegramStatus,
+  resolveWritingTelegramConfig,
+  sanitizeWritingTelegramError,
+  sendWritingAttachmentBufferToTelegram,
+  sendWritingAttachmentFallbackNoticeToTelegram,
+  sendWritingTextMessagesToTelegram,
+  type WritingSubmissionForTelegram,
+  type WritingTelegramLogRecord,
+} from './server/writingTelegram.ts';
 import { getCfoStatus, sendPaymentToCfo } from './server/cfo.ts';
 import {
   buildMembershipArchiveWrites,
@@ -843,6 +859,98 @@ export async function createServerApp(): Promise<express.Express> {
         }
 
         if (scope === 'public') {
+          const rawMime = (req.file.mimetype || '').toLowerCase();
+          const isPdfCandidate =
+            ext === '.pdf' || rawMime === 'application/pdf' || rawMime === 'application/x-pdf';
+          let effectiveMime = rawMime || 'application/octet-stream';
+
+          if (isPdfCandidate) {
+            const buf = req.file.buffer;
+            if (!buf || buf.length === 0) {
+              res.status(400).json({ error: 'The selected PDF file is empty.' });
+              return;
+            }
+            if (buf.length > 20 * 1024 * 1024) {
+              res
+                .status(400)
+                .json({ error: 'PDF file exceeds the 20 MB maximum upload size limit.' });
+              return;
+            }
+            if (ext !== '.pdf') {
+              res.status(400).json({ error: 'Only PDF files (.pdf) are allowed.' });
+              return;
+            }
+            if (
+              rawMime &&
+              rawMime !== 'application/pdf' &&
+              rawMime !== 'application/x-pdf' &&
+              rawMime !== 'application/octet-stream'
+            ) {
+              res
+                .status(400)
+                .json({ error: 'Invalid PDF MIME type. Please select a valid PDF document.' });
+              return;
+            }
+            const isPdfHeader =
+              buf.length >= 5 &&
+              buf[0] === 0x25 && // %
+              buf[1] === 0x50 && // P
+              buf[2] === 0x44 && // D
+              buf[3] === 0x46 && // F
+              buf[4] === 0x2d;   // -
+            if (!isPdfHeader) {
+              res
+                .status(400)
+                .json({ error: 'The uploaded file is not a valid PDF document.' });
+              return;
+            }
+            effectiveMime = 'application/pdf';
+          }
+
+          if (hasPartialImageKitConfig()) {
+            res.status(500).json({
+              error:
+                'ImageKit configuration is incomplete. Set IMAGEKIT_URL_ENDPOINT, IMAGEKIT_PUBLIC_KEY, and IMAGEKIT_PRIVATE_KEY on the server.',
+            });
+            return;
+          }
+
+          if (isImageKitConfigured()) {
+            try {
+              const isPdf = effectiveMime === 'application/pdf';
+              const ikResult = await uploadBufferToImageKit({
+                buffer: req.file.buffer,
+                fileName: uniqueName,
+                mimeType: effectiveMime,
+                folder: isPdf ? '/eclub4u/documents' : '/eclub4u/public',
+                isPrivateFile: false,
+                tags: isPdf ? ['public', 'pdf', 'cms-document'] : ['public'],
+              });
+              res.json({
+                url: ikResult.url,
+                filename: req.file.originalname,
+                storedName: path.basename(ikResult.filePath),
+                fileId: ikResult.fileId,
+                filePath: ikResult.filePath,
+                mimeType: effectiveMime,
+                sizeBytes: req.file.size,
+                category: inferCategory(effectiveMime),
+                storageProvider: 'imagekit',
+              });
+              return;
+            } catch (ikErr) {
+              const safeErr = sanitizeImageKitError(ikErr);
+              console.error('[upload] ImageKit public upload failed', {
+                reason: safeErr,
+                isPdf: effectiveMime === 'application/pdf',
+              });
+              res.status(502).json({
+                error: `ImageKit upload failed: ${safeErr}`,
+              });
+              return;
+            }
+          }
+
           const dest = resolveSafePath(PUBLIC_UPLOAD_DIR, uniqueName);
           if (!dest) {
             res.status(400).json({ error: 'Invalid upload path.' });
@@ -853,9 +961,9 @@ export async function createServerApp(): Promise<express.Express> {
             url: `/uploads/public/${uniqueName}`,
             filename: req.file.originalname,
             storedName: uniqueName,
-            mimeType: req.file.mimetype,
+            mimeType: effectiveMime,
             sizeBytes: req.file.size,
-            category: inferCategory(req.file.mimetype),
+            category: inferCategory(effectiveMime),
             storageProvider: 'server-public',
           });
           return;
@@ -905,6 +1013,59 @@ export async function createServerApp(): Promise<express.Express> {
               });
               res.status(502).json({
                 error: `ImageKit lesson audio upload failed: ${safeErr}`,
+              });
+              return;
+            }
+          }
+        }
+
+        if (scope === 'writing-attachment') {
+          const check = validateWritingAttachmentBytes(
+            new Uint8Array(req.file.buffer),
+            req.file.originalname,
+            req.file.mimetype
+          );
+          if (!check.valid) {
+            res.status(400).json({ error: check.error });
+            return;
+          }
+          if (hasPartialImageKitConfig()) {
+            res.status(500).json({
+              error:
+                'ImageKit configuration is incomplete. Set IMAGEKIT_URL_ENDPOINT, IMAGEKIT_PUBLIC_KEY, and IMAGEKIT_PRIVATE_KEY on the server.',
+            });
+            return;
+          }
+          if (isImageKitConfigured()) {
+            try {
+              const ikResult = await uploadBufferToImageKit({
+                buffer: req.file.buffer,
+                fileName: uniqueName,
+                mimeType: check.normalizedMime,
+                folder: '/eclub4u/writing-attachments',
+                isPrivateFile: true,
+                tags: ['writing-attachment'],
+              });
+              const normalizedFilePath = ikResult.filePath.replace(/^\/+/, '');
+              res.json({
+                url: `/api/private/writing-attachments/ik-${encodeURIComponent(normalizedFilePath)}`,
+                filename: req.file.originalname,
+                storedName: path.basename(ikResult.filePath),
+                fileId: ikResult.fileId,
+                filePath: ikResult.filePath,
+                mimeType: check.normalizedMime,
+                sizeBytes: req.file.size,
+                category: inferCategory(check.normalizedMime),
+                storageProvider: 'imagekit',
+              });
+              return;
+            } catch (ikErr) {
+              const safeErr = sanitizeImageKitError(ikErr);
+              console.error('[upload] ImageKit writing-attachment upload failed', {
+                reason: safeErr,
+              });
+              res.status(502).json({
+                error: `ImageKit writing attachment upload failed: ${safeErr}`,
               });
               return;
             }
@@ -5008,6 +5169,72 @@ export async function createServerApp(): Promise<express.Express> {
         }
         const filename = String(req.params.filename || '');
         const ownerPrefix = `${caller.uid.slice(0, 12)}-`;
+
+        if (filename.startsWith('ik-')) {
+          const decodedPath = safeDecodeSegment(filename.slice(3));
+          if (
+            !decodedPath ||
+            decodedPath.includes('..') ||
+            decodedPath.includes('\\') ||
+            /^https?:\/\//i.test(decodedPath)
+          ) {
+            res.status(400).json({ error: 'Invalid ImageKit attachment path.' });
+            return;
+          }
+          const normalizedPath = `/${decodedPath.replace(/^\/+/, '')}`;
+          if (!normalizedPath.startsWith('/eclub4u/writing-attachments/')) {
+            res.status(400).json({ error: 'Invalid writing attachment location.' });
+            return;
+          }
+          const baseName = path.basename(normalizedPath);
+          if (!sanitizeStrictSegment(baseName)) {
+            res.status(400).json({ error: 'Invalid attachment filename.' });
+            return;
+          }
+          if (!membership.isTeacher && !membership.isAdmin && !baseName.startsWith(ownerPrefix)) {
+            res.status(403).json({ error: 'You may only access your own writing attachments.' });
+            return;
+          }
+          if (!isImageKitConfigured()) {
+            res.status(503).json({
+              error: 'ImageKit storage is not configured on this server.',
+            });
+            return;
+          }
+          const delivery = String(req.query.delivery || '').trim().toLowerCase();
+          if (delivery === 'stream') {
+            try {
+              const downloaded = await downloadPrivateImageKitFile(normalizedPath, {
+                maxBytes: MAX_WRITING_ATTACHMENT_BYTES,
+                timeoutMs: 25_000,
+              });
+              const safeDownloadName = baseName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'attachment';
+              res.setHeader('Content-Type', downloaded.contentType || 'application/octet-stream');
+              res.setHeader('Content-Disposition', `attachment; filename="${safeDownloadName}"`);
+              res.setHeader('X-Content-Type-Options', 'nosniff');
+              res.setHeader('Cache-Control', 'private, no-store');
+              res.send(downloaded.bytes);
+            } catch (dlErr) {
+              console.error('[private/writing-attachments] ImageKit stream failed', {
+                reason: sanitizeImageKitError(dlErr),
+              });
+              res.status(502).json({ error: 'Unable to retrieve private attachment from ImageKit.' });
+            }
+            return;
+          }
+          try {
+            const signedUrl = getSignedImageKitUrl(normalizedPath, 300);
+            res.setHeader('Cache-Control', 'private, no-store');
+            res.redirect(302, signedUrl);
+          } catch (signErr) {
+            console.error('[private/writing-attachments] ImageKit signing failed', {
+              reason: sanitizeImageKitError(signErr),
+            });
+            res.status(502).json({ error: 'Unable to sign private attachment URL.' });
+          }
+          return;
+        }
+
         if (
           !membership.isTeacher &&
           !membership.isAdmin &&
@@ -5058,6 +5285,372 @@ export async function createServerApp(): Promise<express.Express> {
       }
     }
   );
+
+  // --- Writing Assignments Telegram Notifications (isolated from Payment Telegram) ---
+  const writingTgInFlight = new Set<string>();
+  const writingTgMemLogs = new Map<string, WritingTelegramLogRecord>();
+
+  const persistWritingTgLogNode = async (record: WritingTelegramLogRecord) => {
+    writingTgMemLogs.set(record.submissionId, record);
+    if (!hasServiceAccountSecret()) return;
+    try {
+      const saToken = await mintServiceAccountFirestoreToken();
+      if (!saToken) return;
+      const fields: Record<string, unknown> = {
+        id: record.submissionId,
+        submissionId: record.submissionId,
+        studentId: record.studentId.slice(0, 128),
+        studentName: record.studentName.slice(0, 120),
+        lessonTitle: record.lessonTitle.slice(0, 200),
+        status: record.status,
+        textStatus: record.textStatus,
+        attachmentStatus: record.attachmentStatus,
+        messageIds: record.messageIds.slice(0, 20),
+        attemptCount: record.attemptCount,
+      };
+      if (record.attachmentFilename) fields.attachmentFilename = record.attachmentFilename.slice(0, 255);
+      if (record.attachmentMessageId) fields.attachmentMessageId = record.attachmentMessageId.slice(0, 64);
+      if (record.lastError) fields.lastError = record.lastError.slice(0, 400);
+      if (record.attachmentError) fields.attachmentError = record.attachmentError.slice(0, 400);
+      if (record.sentAt) fields.sentAt = record.sentAt.slice(0, 64);
+      await fsCommit(
+        [
+          {
+            collection: 'writingTelegramLogs',
+            docId: record.submissionId,
+            fields,
+            serverTimestampFields: record.createdAt ? ['updatedAt'] : ['createdAt', 'updatedAt'],
+          },
+        ],
+        saToken
+      );
+    } catch (err) {
+      console.error('[writing-telegram] Failed to write Firestore log', {
+        submissionId: record.submissionId,
+        reason: err instanceof Error ? err.message.slice(0, 160) : 'Firestore write error',
+      });
+    }
+  };
+
+  const deliverWritingTelegramNode = async (
+    submission: WritingSubmissionForTelegram,
+    appUrl: string
+  ) => {
+    const submissionId = submission.id.trim();
+    if (writingTgInFlight.has(submissionId)) {
+      return {
+        ok: false,
+        status: 'locked' as const,
+        duplicatePrevented: true,
+        log: writingTgMemLogs.get(submissionId),
+        error: 'A Telegram delivery attempt for this submission is already in progress.',
+      };
+    }
+
+    writingTgInFlight.add(submissionId);
+    const hasAttachment = Boolean(submission.attachmentUrl && submission.attachmentUrl.trim());
+    const nowIso = new Date().toISOString();
+
+    try {
+      let existing: WritingTelegramLogRecord | null = writingTgMemLogs.get(submissionId) || null;
+      if (!existing && hasServiceAccountSecret()) {
+        try {
+          const saToken = await mintServiceAccountFirestoreToken();
+          if (saToken) {
+            existing = await fsGetDoc<WritingTelegramLogRecord>(
+              'writingTelegramLogs',
+              submissionId,
+              saToken
+            );
+          }
+        } catch {
+          existing = null;
+        }
+      }
+
+      if (
+        existing &&
+        existing.status === 'sent' &&
+        existing.textStatus === 'sent' &&
+        (!hasAttachment || existing.attachmentStatus === 'sent')
+      ) {
+        return { ok: true, status: 'already_sent' as const, duplicatePrevented: true, log: existing };
+      }
+
+      const baseLog: WritingTelegramLogRecord = {
+        id: submissionId,
+        submissionId,
+        studentId: submission.studentId,
+        studentName: submission.studentName.slice(0, 120),
+        lessonTitle: submission.lessonTitle.slice(0, 200),
+        status: 'sending',
+        textStatus: existing?.textStatus === 'sent' ? 'sent' : 'pending',
+        attachmentStatus: !hasAttachment
+          ? 'none'
+          : existing?.attachmentStatus === 'sent'
+            ? 'sent'
+            : 'pending',
+        ...(submission.attachmentFilename
+          ? { attachmentFilename: submission.attachmentFilename.slice(0, 255) }
+          : {}),
+        messageIds: Array.isArray(existing?.messageIds) ? [...existing.messageIds] : [],
+        ...(existing?.attachmentMessageId ? { attachmentMessageId: existing.attachmentMessageId } : {}),
+        attemptCount: (existing?.attemptCount || 0) + 1,
+        createdAt: existing?.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+
+      const cfg = resolveWritingTelegramConfig(
+        process.env.TELEGRAM_BOT_TOKEN,
+        process.env.TELEGRAM_WRITING_GROUP_ID
+      );
+      if (!cfg.configured) {
+        const failedLog: WritingTelegramLogRecord = {
+          ...baseLog,
+          status: 'failed',
+          textStatus: baseLog.textStatus === 'sent' ? 'sent' : 'failed',
+          attachmentStatus:
+            hasAttachment && baseLog.attachmentStatus !== 'sent' ? 'failed' : baseLog.attachmentStatus,
+          lastError: cfg.configError || 'Writing Telegram group is not configured.',
+          updatedAt: new Date().toISOString(),
+        };
+        await persistWritingTgLogNode(failedLog);
+        return { ok: false, status: 'failed' as const, log: failedLog, error: failedLog.lastError };
+      }
+
+      if (baseLog.textStatus !== 'sent') {
+        const textRes = await sendWritingTextMessagesToTelegram({
+          botToken: cfg.botToken,
+          chatId: cfg.chatId,
+          messages: buildWritingTelegramMessages(submission),
+        });
+        if (!textRes.ok) {
+          const safeErr = sanitizeWritingTelegramError(
+            textRes.error || 'Failed to send writing notification.',
+            cfg.botToken,
+            cfg.chatId
+          );
+          const failedLog: WritingTelegramLogRecord = {
+            ...baseLog,
+            status: 'failed',
+            textStatus: 'failed',
+            messageIds: [...baseLog.messageIds, ...textRes.messageIds],
+            lastError: safeErr,
+            updatedAt: new Date().toISOString(),
+          };
+          await persistWritingTgLogNode(failedLog);
+          return { ok: false, status: 'failed' as const, log: failedLog, error: safeErr };
+        }
+        baseLog.textStatus = 'sent';
+        baseLog.messageIds = [...baseLog.messageIds, ...textRes.messageIds];
+        baseLog.lastError = undefined;
+      }
+
+      if (hasAttachment && baseLog.attachmentStatus !== 'sent') {
+        let attachmentFailureReason = '';
+        const pathCheck = extractPrivateImageKitWritingPath(
+          submission.attachmentUrl,
+          submission.studentId
+        );
+        if (!pathCheck.ok) {
+          attachmentFailureReason = pathCheck.error;
+        } else if (!isImageKitConfigured()) {
+          attachmentFailureReason = 'ImageKit storage is not configured on the server.';
+        } else {
+          try {
+            const downloaded = await downloadPrivateImageKitFile(pathCheck.normalizedPath, {
+              maxBytes: MAX_WRITING_ATTACHMENT_BYTES,
+              timeoutMs: 25_000,
+            });
+            const sendAttRes = await sendWritingAttachmentBufferToTelegram({
+              botToken: cfg.botToken,
+              chatId: cfg.chatId,
+              bytes: new Uint8Array(downloaded.bytes),
+              filename: submission.attachmentFilename || pathCheck.baseName,
+              mimeType: submission.attachmentMimeType || downloaded.contentType,
+              submissionId,
+              studentName: submission.studentName,
+            });
+            if (sendAttRes.ok) {
+              baseLog.attachmentStatus = 'sent';
+              if (sendAttRes.messageId) baseLog.attachmentMessageId = sendAttRes.messageId;
+              baseLog.attachmentError = undefined;
+            } else {
+              attachmentFailureReason = sendAttRes.error || 'Telegram attachment upload failed.';
+            }
+          } catch (err) {
+            attachmentFailureReason = `Could not retrieve private attachment: ${sanitizeImageKitError(err)}`;
+          }
+        }
+
+        if (attachmentFailureReason) {
+          const safeAttErr = sanitizeWritingTelegramError(
+            attachmentFailureReason,
+            cfg.botToken,
+            cfg.chatId
+          );
+          baseLog.attachmentStatus = 'failed';
+          baseLog.attachmentError = safeAttErr;
+          baseLog.lastError = safeAttErr;
+          await sendWritingAttachmentFallbackNoticeToTelegram({
+            botToken: cfg.botToken,
+            chatId: cfg.chatId,
+            submissionId,
+            studentName: submission.studentName,
+            filename: submission.attachmentFilename,
+            reason: safeAttErr,
+            appUrl,
+          }).catch(() => {});
+        }
+      }
+
+      const finalStatus: 'sent' | 'partial' =
+        hasAttachment && baseLog.attachmentStatus !== 'sent' ? 'partial' : 'sent';
+      const finalLog: WritingTelegramLogRecord = {
+        ...baseLog,
+        status: finalStatus,
+        ...(finalStatus === 'sent' ? { sentAt: new Date().toISOString() } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+      await persistWritingTgLogNode(finalLog);
+      return {
+        ok: finalStatus === 'sent',
+        status: finalStatus,
+        log: finalLog,
+        ...(finalStatus !== 'sent' && finalLog.attachmentError ? { error: finalLog.attachmentError } : {}),
+      };
+    } finally {
+      writingTgInFlight.delete(submissionId);
+    }
+  };
+  app.post('/api/writing/notify-telegram', requireAuthMiddleware, async (req: Request, res: Response) => {
+    try {
+      const caller = (req as AuthedRequest).verifiedCaller!;
+      const submissionId = typeof req.body?.submissionId === 'string' ? req.body.submissionId.trim() : '';
+      if (!submissionId || !/^[a-zA-Z0-9_-]{1,128}$/.test(submissionId)) {
+        res.status(400).json({ error: 'A valid submissionId is required.' });
+        return;
+      }
+      const submission = await fsGetDoc<WritingSubmissionForTelegram>(
+        'writingSubmissions',
+        submissionId,
+        caller.idToken
+      );
+      if (!submission) {
+        res.status(404).json({ error: 'Writing submission not found.' });
+        return;
+      }
+      const membership = await resolveCallerMembership(caller);
+      if (submission.studentId !== caller.uid && !membership.isTeacher && !membership.isAdmin) {
+        res.status(403).json({ error: 'You are not authorized to notify for this submission.' });
+        return;
+      }
+      if (submission.status !== 'submitted') {
+        res.json({ ok: false, skipped: true, reason: 'Only submitted assignments trigger Telegram notifications.' });
+        return;
+      }
+      const outcome = await deliverWritingTelegramNode(
+        { ...submission, id: submission.id || submissionId },
+        resolveAppBaseUrl(req)
+      );
+      res.status(outcome.status === 'locked' ? 409 : 200).json({
+        ok: outcome.ok,
+        status: outcome.status,
+        duplicatePrevented: Boolean(outcome.duplicatePrevented),
+        textStatus: outcome.log?.textStatus,
+        attachmentStatus: outcome.log?.attachmentStatus,
+        ...(outcome.error ? { error: outcome.error } : {}),
+      });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      res.status(status).json({ error: err instanceof HttpError ? err.message : 'Unable to send writing Telegram notification.' });
+    }
+  });
+
+  app.get('/api/admin/writing/telegram-status', requireAuthMiddleware, async (req: Request, res: Response) => {
+    try {
+      const caller = (req as AuthedRequest).verifiedCaller!;
+      const membership = await resolveCallerMembership(caller);
+      if (!membership.isTeacher && !membership.isAdmin) {
+        res.status(403).json({ error: 'Instructor or administrator access required.' });
+        return;
+      }
+      res.json(
+        getPublicWritingTelegramStatus(
+          process.env.TELEGRAM_BOT_TOKEN,
+          process.env.TELEGRAM_WRITING_GROUP_ID
+        )
+      );
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      res.status(status).json({ error: err instanceof HttpError ? err.message : 'Unable to load Writing Telegram status.' });
+    }
+  });
+
+  app.get('/api/admin/writing/telegram-logs', requireAuthMiddleware, async (req: Request, res: Response) => {
+    try {
+      const caller = (req as AuthedRequest).verifiedCaller!;
+      const membership = await resolveCallerMembership(caller);
+      if (!membership.isTeacher && !membership.isAdmin) {
+        res.status(403).json({ error: 'Instructor or administrator access required.' });
+        return;
+      }
+      const merged = new Map<string, WritingTelegramLogRecord>();
+      const fsLogs = await fsListDocs<WritingTelegramLogRecord>('writingTelegramLogs', caller.idToken, 50).catch(() => []);
+      for (const item of fsLogs) {
+        if (item?.submissionId) merged.set(item.submissionId, item);
+      }
+      for (const item of writingTgMemLogs.values()) {
+        if (!merged.has(item.submissionId)) merged.set(item.submissionId, item);
+      }
+      const logs = Array.from(merged.values())
+        .sort((a, b) => Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || ''))
+        .slice(0, 50);
+      res.json({ logs });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      res.status(status).json({ error: err instanceof HttpError ? err.message : 'Unable to load Writing Telegram logs.' });
+    }
+  });
+
+  app.post('/api/admin/writing/telegram-retry', requireAuthMiddleware, async (req: Request, res: Response) => {
+    try {
+      const caller = (req as AuthedRequest).verifiedCaller!;
+      const membership = await resolveCallerMembership(caller);
+      if (!membership.isTeacher && !membership.isAdmin) {
+        res.status(403).json({ error: 'Instructor or administrator access required.' });
+        return;
+      }
+      const submissionId = typeof req.body?.submissionId === 'string' ? req.body.submissionId.trim() : '';
+      if (!submissionId || !/^[a-zA-Z0-9_-]{1,128}$/.test(submissionId)) {
+        res.status(400).json({ error: 'A valid submissionId is required.' });
+        return;
+      }
+      const submission = await fsGetDoc<WritingSubmissionForTelegram>(
+        'writingSubmissions',
+        submissionId,
+        caller.idToken
+      );
+      if (!submission) {
+        res.status(404).json({ error: 'Writing submission not found.' });
+        return;
+      }
+      const outcome = await deliverWritingTelegramNode(
+        { ...submission, id: submission.id || submissionId },
+        resolveAppBaseUrl(req)
+      );
+      res.status(outcome.status === 'locked' ? 409 : 200).json({
+        ok: outcome.ok,
+        status: outcome.status,
+        duplicatePrevented: Boolean(outcome.duplicatePrevented),
+        log: outcome.log,
+        ...(outcome.error ? { error: outcome.error } : {}),
+      });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      res.status(status).json({ error: err instanceof HttpError ? err.message : 'Unable to retry Writing Telegram notification.' });
+    }
+  });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const status = err instanceof HttpError ? err.status : 400;

@@ -1,0 +1,386 @@
+import { useEffect, useRef, useState } from 'react';
+import { AlertCircle, Bell, CheckCircle2, Loader2, Share, X } from 'lucide-react';
+import { useApp } from '../context/AppContext';
+import { useLanguage } from '../context/LanguageContext';
+import {
+  computeEndpointHashId,
+  detectPushEnvironment,
+  fetchPushPublicConfig,
+  fetchUserPushPreferences,
+  getActiveBrowserSubscription,
+  subscribeCurrentDevice,
+  syncSubscriptionWithBackend,
+} from '../utils/webPushClient';
+
+type PromptView = 'prompt' | 'ios_install' | 'success' | 'denied' | 'error';
+
+const SESSION_DISMISS_PREFIX = 'ep_push_prompt_dismissed:';
+
+function isDismissedThisSession(uid: string): boolean {
+  try {
+    return window.sessionStorage.getItem(`${SESSION_DISMISS_PREFIX}${uid}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markDismissedThisSession(uid: string): void {
+  try {
+    window.sessionStorage.setItem(`${SESSION_DISMISS_PREFIX}${uid}`, '1');
+  } catch {
+    // Non-fatal in private browsing contexts
+  }
+}
+
+export function PushPromptModal() {
+  const { firebaseUser, authReady, authModalOpen, startupProgress } = useApp();
+  const { t } = useLanguage();
+
+  const [open, setOpen] = useState(false);
+  const [view, setView] = useState<PromptView>('prompt');
+  const [busy, setBusy] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [vapidPublicKey, setVapidPublicKey] = useState('');
+
+  const checkedUidRef = useRef<string | null>(null);
+  const autoCloseTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (autoCloseTimerRef.current !== null) {
+        window.clearTimeout(autoCloseTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!authReady || !firebaseUser) {
+      checkedUidRef.current = null;
+      setOpen(false);
+      setView('prompt');
+      setErrorMsg('');
+      return;
+    }
+
+    // Wait until splash screen and auth modal are out of the way
+    if (authModalOpen || !startupProgress.isReady) {
+      return;
+    }
+
+    const uid = firebaseUser.uid;
+    if (checkedUidRef.current === uid) return;
+    if (isDismissedThisSession(uid)) {
+      checkedUidRef.current = uid;
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const env = detectPushEnvironment();
+
+        // Skip automatically on preview hosts or browsers where notifications are already denied
+        if (env.isPreviewHost || env.permission === 'denied') {
+          checkedUidRef.current = uid;
+          return;
+        }
+
+        const cfg = await fetchPushPublicConfig().catch(() => null);
+        if (cancelled) return;
+        if (!cfg?.configured || !cfg.vapidPublicKey) {
+          checkedUidRef.current = uid;
+          return;
+        }
+
+        setVapidPublicKey(cfg.vapidPublicKey);
+
+        // Respect iOS/iPadOS Home Screen PWA requirement without bypassing Safari rules
+        if (env.requiresHomeScreenInstall) {
+          checkedUidRef.current = uid;
+          setView('ios_install');
+          setOpen(true);
+          return;
+        }
+
+        if (!env.supportsPushApi) {
+          checkedUidRef.current = uid;
+          return;
+        }
+
+        const [localSub, prefRes] = await Promise.all([
+          getActiveBrowserSubscription().catch(() => null),
+          fetchUserPushPreferences().catch(() => null),
+        ]);
+        if (cancelled) return;
+
+        const localId = localSub
+          ? await computeEndpointHashId(localSub.endpoint).catch(() => null)
+          : null;
+        if (cancelled) return;
+
+        const devices = prefRes?.devices || [];
+        const syncedOnBackend = Boolean(
+          localId && devices.some((d) => d.id === localId && d.enabled)
+        );
+
+        // Already granted: silently repair/sync expired or missing subscription; never prompt again
+        if (env.permission === 'granted') {
+          checkedUidRef.current = uid;
+          if (!localSub || !syncedOnBackend) {
+            await syncSubscriptionWithBackend(cfg.vapidPublicKey).catch(() => null);
+          }
+          return;
+        }
+
+        // If already subscribed on this device & backend, skip prompting
+        if (localSub && syncedOnBackend) {
+          checkedUidRef.current = uid;
+          return;
+        }
+
+        checkedUidRef.current = uid;
+        setView('prompt');
+        setErrorMsg('');
+        setOpen(true);
+      })();
+    }, 650);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [authModalOpen, authReady, firebaseUser, startupProgress.isReady]);
+
+  const handleDismiss = () => {
+    if (autoCloseTimerRef.current !== null) {
+      window.clearTimeout(autoCloseTimerRef.current);
+      autoCloseTimerRef.current = null;
+    }
+    if (firebaseUser) {
+      markDismissedThisSession(firebaseUser.uid);
+    }
+    setOpen(false);
+  };
+
+  const handleAllowNotifications = async () => {
+    if (busy || !vapidPublicKey) return;
+    setBusy(true);
+    setErrorMsg('');
+    try {
+      await subscribeCurrentDevice(vapidPublicKey);
+      setView('success');
+      if (firebaseUser) {
+        markDismissedThisSession(firebaseUser.uid);
+      }
+      autoCloseTimerRef.current = window.setTimeout(() => {
+        setOpen(false);
+      }, 2400);
+    } catch (err) {
+      const latestPermission =
+        typeof Notification !== 'undefined' ? Notification.permission : 'default';
+      if (latestPermission === 'denied') {
+        setView('denied');
+        if (firebaseUser) {
+          markDismissedThisSession(firebaseUser.uid);
+        }
+      } else {
+        setErrorMsg(
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : t('pushPrompt.genericError')
+        );
+        setView('error');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!open) return null;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="push-prompt-title"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-4 bg-black/45 backdrop-blur-[2px]"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) {
+          handleDismiss();
+        }
+      }}
+    >
+      <div className="relative w-full max-w-[400px] rounded-2xl border border-[var(--theme-border)] bg-[var(--theme-card-bg)] text-[var(--theme-text-primary)] shadow-2xl p-5 sm:p-6 space-y-4">
+        <button
+          type="button"
+          onClick={handleDismiss}
+          disabled={busy}
+          aria-label={t('pushPrompt.closeAria')}
+          className="absolute top-3.5 right-3.5 p-1.5 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-hover-bg)] hover:text-[var(--theme-text-primary)] disabled:opacity-50"
+        >
+          <X className="w-4 h-4" />
+        </button>
+
+        {view === 'prompt' && (
+          <>
+            <div className="w-11 h-11 rounded-xl bg-[var(--theme-accent)]/12 text-[var(--theme-accent)] flex items-center justify-center">
+              <Bell className="w-5 h-5" />
+            </div>
+            <div className="space-y-1.5 pr-6">
+              <h2
+                id="push-prompt-title"
+                className="font-display text-lg font-semibold text-[var(--theme-text-primary)]"
+              >
+                {t('pushPrompt.title')}
+              </h2>
+              <p className="text-sm leading-relaxed text-[var(--theme-text-secondary)]">
+                {t('pushPrompt.description')}
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleAllowNotifications()}
+                className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] text-sm font-semibold hover:opacity-90 disabled:opacity-60 inline-flex items-center justify-center gap-2"
+              >
+                {busy && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
+                <span>{busy ? t('pushPrompt.allowingBtn') : t('pushPrompt.allowBtn')}</span>
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleDismiss}
+                className="sm:w-auto min-h-[44px] px-4 py-2.5 rounded-xl border border-[var(--theme-border)] text-sm font-semibold text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] disabled:opacity-60"
+              >
+                {t('pushPrompt.maybeLaterBtn')}
+              </button>
+            </div>
+          </>
+        )}
+
+        {view === 'ios_install' && (
+          <>
+            <div className="w-11 h-11 rounded-xl bg-[var(--theme-accent)]/12 text-[var(--theme-accent)] flex items-center justify-center">
+              <Share className="w-5 h-5" />
+            </div>
+            <div className="space-y-1.5 pr-6">
+              <h2
+                id="push-prompt-title"
+                className="font-display text-lg font-semibold text-[var(--theme-text-primary)]"
+              >
+                {t('pushPrompt.iosTitle')}
+              </h2>
+              <p className="text-sm leading-relaxed text-[var(--theme-text-secondary)]">
+                {t('pushPrompt.iosBody')}
+              </p>
+            </div>
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={handleDismiss}
+                className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] text-sm font-semibold hover:opacity-90"
+              >
+                {t('pushPrompt.gotItBtn')}
+              </button>
+            </div>
+          </>
+        )}
+
+        {view === 'success' && (
+          <>
+            <div className="w-11 h-11 rounded-xl bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+              <CheckCircle2 className="w-5 h-5" />
+            </div>
+            <div className="space-y-1.5 pr-6">
+              <h2
+                id="push-prompt-title"
+                className="font-display text-lg font-semibold text-[var(--theme-text-primary)]"
+              >
+                {t('pushPrompt.successTitle')}
+              </h2>
+              <p className="text-sm leading-relaxed text-[var(--theme-text-secondary)]">
+                {t('pushPrompt.successBody')}
+              </p>
+            </div>
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={handleDismiss}
+                className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] text-sm font-semibold hover:opacity-90"
+              >
+                {t('pushPrompt.doneBtn')}
+              </button>
+            </div>
+          </>
+        )}
+
+        {view === 'denied' && (
+          <>
+            <div className="w-11 h-11 rounded-xl bg-amber-500/15 text-amber-700 dark:text-amber-300 flex items-center justify-center">
+              <AlertCircle className="w-5 h-5" />
+            </div>
+            <div className="space-y-1.5 pr-6">
+              <h2
+                id="push-prompt-title"
+                className="font-display text-lg font-semibold text-[var(--theme-text-primary)]"
+              >
+                {t('pushPrompt.deniedTitle')}
+              </h2>
+              <p className="text-sm leading-relaxed text-[var(--theme-text-secondary)]">
+                {t('pushPrompt.deniedBody')}
+              </p>
+            </div>
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={handleDismiss}
+                className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-[var(--theme-border)] text-sm font-semibold text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)]"
+              >
+                {t('pushPrompt.gotItBtn')}
+              </button>
+            </div>
+          </>
+        )}
+
+        {view === 'error' && (
+          <>
+            <div className="w-11 h-11 rounded-xl bg-rose-500/12 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+              <AlertCircle className="w-5 h-5" />
+            </div>
+            <div className="space-y-1.5 pr-6">
+              <h2
+                id="push-prompt-title"
+                className="font-display text-lg font-semibold text-[var(--theme-text-primary)]"
+              >
+                {t('pushPrompt.title')}
+              </h2>
+              <p className="text-sm leading-relaxed text-[var(--theme-text-secondary)]">
+                {errorMsg || t('pushPrompt.genericError')}
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleAllowNotifications()}
+                className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] text-sm font-semibold hover:opacity-90 disabled:opacity-60 inline-flex items-center justify-center gap-2"
+              >
+                {busy && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
+                <span>{t('pushPrompt.retryBtn')}</span>
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleDismiss}
+                className="sm:w-auto min-h-[44px] px-4 py-2.5 rounded-xl border border-[var(--theme-border)] text-sm font-semibold text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] disabled:opacity-60"
+              >
+                {t('pushPrompt.maybeLaterBtn')}
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

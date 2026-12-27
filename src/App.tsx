@@ -20,6 +20,7 @@ import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { VisualWebsiteEditor } from './editor/VisualWebsiteEditor';
 
 import { fetchPushPublicConfig, syncSubscriptionWithBackend } from './utils/webPushClient';
+import { PushPromptModal } from './components/PushPromptModal';
 import { SplashScreen } from './components/SplashScreen';
 
 function AppShell() {
@@ -182,6 +183,7 @@ function AppShell() {
         <Footer />
         <AuthModal />
         <PaymentSubmissionModal />
+        <PushPromptModal />
       </div>
       {splashOverlay}
     </>

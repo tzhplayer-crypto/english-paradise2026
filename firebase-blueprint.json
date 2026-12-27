@@ -145,13 +145,18 @@
         "lessonId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "lessonTitle": { "type": "string", "maxLength": 200 },
         "studentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "studentName": { "type": "string", "maxLength": 120 },
         "studentEmail": { "type": "string", "format": "email", "maxLength": 200 },
         "writingType": { "type": "string", "maxLength": 80 },
         "promptTitle": { "type": "string", "maxLength": 240 },
         "content": { "type": "string", "minLength": 1, "maxLength": 20000 },
         "wordCount": { "type": "number" },
-        "attachmentUrl": { "type": "string", "maxLength": 500 },
+        "attachmentUrl": { "type": "string", "maxLength": 1000 },
+        "attachmentFilename": { "type": "string", "maxLength": 255 },
+        "attachmentMimeType": { "type": "string", "maxLength": 120 },
+        "attachmentSizeBytes": { "type": "number" },
+        "attachmentStorageProvider": { "type": "string", "enum": ["imagekit", "cloudflare-r2", "server-private"] },
         "status": { "type": "string", "enum": ["draft", "submitted", "reviewed", "needs_revision"] },
         "teacherFeedback": { "type": "string", "maxLength": 5000 },
         "overallScore": { "type": "number" },
@@ -161,6 +166,31 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "lessonId", "lessonTitle", "studentId", "studentName", "studentEmail", "writingType", "promptTitle", "content", "wordCount", "status", "createdAt", "updatedAt"]
+    },
+    "WritingTelegramLog": {
+      "title": "WritingTelegramLog",
+      "description": "Server-managed Telegram delivery log for submitted writing assignments (separate from payment logs)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "submissionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "studentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "lessonTitle": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["pending", "sending", "sent", "partial", "failed"] },
+        "textStatus": { "type": "string", "enum": ["pending", "sent", "failed"] },
+        "attachmentStatus": { "type": "string", "enum": ["none", "pending", "sent", "failed", "skipped"] },
+        "attachmentFilename": { "type": "string", "maxLength": 255 },
+        "messageIds": { "type": "array", "items": { "type": "string" } },
+        "attachmentMessageId": { "type": "string", "maxLength": 64 },
+        "attemptCount": { "type": "number" },
+        "lastError": { "type": "string", "maxLength": 400 },
+        "attachmentError": { "type": "string", "maxLength": 400 },
+        "sentAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "submissionId", "status", "textStatus", "attachmentStatus", "attemptCount", "updatedAt"]
     },
     "StudentProgress": {
       "title": "StudentProgress",
@@ -523,6 +553,10 @@
     "/writingSubmissions/{submissionId}": {
       "schema": { "$ref": "#/entities/WritingSubmission" },
       "description": "Student writing assignment submissions and teacher feedback"
+    },
+    "/writingTelegramLogs/{logId}": {
+      "schema": { "$ref": "#/entities/WritingTelegramLog" },
+      "description": "Server-managed Telegram delivery logs for writing assignments (read-only for teachers/admins)"
     },
     "/studentProgress/{progressId}": {
       "schema": { "$ref": "#/entities/StudentProgress" },

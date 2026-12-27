@@ -33,6 +33,7 @@ export interface WorkerEnv {
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_GROUP_ID?: string;
   TELEGRAM_CHAT_ID?: string;
+  TELEGRAM_WRITING_GROUP_ID?: string;
 
   // CFO Google Apps Script & Auto Approval
     // Android KPay Notification Listener authentication

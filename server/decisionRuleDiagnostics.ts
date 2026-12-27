@@ -136,7 +136,11 @@ export function diagnoseDecisionRuleFailures(input: {
       'paymentOcrStatus', 'paymentOcrProvider', 'paymentOcrModel',
       'paymentOcrResult', 'paymentOcrError', 'paymentOcrProcessedAt',
       'paymentOcrMatchedEventId', 'verifiedBy', 'verifiedByUid',
-      'verifiedAt', 'rejectionReason',
+      'verifiedAt', 'rejectionReason', 'idempotencyKey',
+      'archived', 'archivedAt', 'archivedBy', 'archivedByUid',
+      'restoredAt', 'restoredBy', 'restoredByUid',
+      'revocationStatus', 'revokedAt', 'revokedBy', 'revokedByUid',
+      'revocationReason', 'previousStatus',
     ]);
     for (const req of subRequired) {
       if (!(req in sub)) issues.push(`sub.missing:${req}`);
@@ -232,6 +236,20 @@ export function diagnoseDecisionRuleFailures(input: {
     checkStr('verifiedByUid', 0, 128);
     checkStr('verifiedAt', 0, 64);
     checkStr('rejectionReason', 0, 400);
+    checkStr('idempotencyKey', 0, 80);
+    checkBool('archived');
+    checkStr('archivedAt', 0, 64);
+    checkStr('archivedBy', 0, 200);
+    checkStr('archivedByUid', 0, 128);
+    checkStr('restoredAt', 0, 64);
+    checkStr('restoredBy', 0, 200);
+    checkStr('restoredByUid', 0, 128);
+    checkEnum('revocationStatus', ['revoked']);
+    checkStr('revokedAt', 0, 64);
+    checkStr('revokedBy', 0, 200);
+    checkStr('revokedByUid', 0, 128);
+    checkStr('revocationReason', 0, 400);
+    checkEnum('previousStatus', ['pending_verification', 'verified', 'rejected', 'active', 'cancelled']);
     checkEnum('status', ['pending_verification', 'verified', 'rejected', 'active', 'cancelled']);
     if (!isTimestamp(sub.createdAt)) issues.push(`sub.badType:createdAt:${fieldKind(sub.createdAt)}`);
     if (!isTimestamp(sub.updatedAt)) issues.push(`sub.badType:updatedAt:${fieldKind(sub.updatedAt)}`);

@@ -378,6 +378,24 @@ export const MY_MESSAGES: Record<TranslationKey, string> = {
   'push.cat.announcement.label': 'ပလက်ဖောင်း ကြေညာချက်များ',
   'push.cat.announcement.desc': 'English Paradise ၏ အရေးကြီးသတင်းနှင့် အပ်ဒိတ်များ။',
 
+  // Post-Sign-In Notification Prompt
+  'pushPrompt.title': 'နောက်ဆုံးရ သတင်းများကို ရယူပါ!',
+  'pushPrompt.description': 'သင်ခန်းစာအသစ်များ၊ Writing စစ်ဆေးချက်များ၊ အသင်းဝင်အခြေအနေနှင့် အရေးကြီး ကြေညာချက်များကို အချိန်မီ လက်ခံရယူပါ။',
+  'pushPrompt.allowBtn': 'အသိပေးချက်များ ခွင့်ပြုရန်',
+  'pushPrompt.allowingBtn': 'ဖွင့်နေပါသည်...',
+  'pushPrompt.maybeLaterBtn': 'နောက်မှ ပြုလုပ်မည်',
+  'pushPrompt.successTitle': 'အသိပေးချက်များ ဖွင့်ပြီးပါပြီ',
+  'pushPrompt.successBody': 'ဤစက်တွင် English Paradise မှ အရေးကြီး အသိပေးချက်များကို လက်ခံရယူနိုင်ပါပြီ။',
+  'pushPrompt.doneBtn': 'ပြီးပြီ',
+  'pushPrompt.deniedTitle': 'အသိပေးချက်များ ပိတ်ပင်ထားပါသည်',
+  'pushPrompt.deniedBody': 'နောင်တွင် ပြန်ဖွင့်လိုပါက သင်၏ Browser သို့မဟုတ် စက်ပစ္စည်း Settings တွင် English Paradise အတွက် Notifications ကို Allow ပြုလုပ်ပြီး စာမျက်နှာကို ပြန်လည်ဖွင့်ပါ။',
+  'pushPrompt.iosTitle': 'iPhone နှင့် iPad တွင် အသိပေးချက် ဖွင့်နည်း',
+  'pushPrompt.iosBody': 'iPhone နှင့် iPad တွင် Share ကိုနှိပ်ပြီး Add to Home Screen ရွေးချယ်ပါ။ ထို့နောက် Home Screen မှ English Paradise ကို ဖွင့်ပြီး အသိပေးချက်များ ဖွင့်နိုင်ပါသည်။',
+  'pushPrompt.gotItBtn': 'နားလည်ပါပြီ',
+  'pushPrompt.closeAria': 'အသိပေးချက် ပေါ့ပ်အပ်ပိတ်ရန်',
+  'pushPrompt.retryBtn': 'ပြန်လည်ကြိုးစားရန်',
+  'pushPrompt.genericError': 'ယခုအချိန်တွင် အသိပေးချက်များကို ဖွင့်၍မရသေးပါ။ ထပ်မံကြိုးစားပါ သို့မဟုတ် Student Portal မှတစ်ဆင့် ဖွင့်ပါ။',
+
   // About & Contact Pages
   'about.fallbackTitle': 'English Paradise အကြောင်း',
   'about.fallbackDesc': 'English Paradise သည် ဆရာကိုယ်တိုင် စစ်ဆေးပေးသော Writing လေ့ကျင့်ခန်းများနှင့်အတူ စနစ်ကျသော CEFR A1–C2 သင်ရိုးကို ပေးစွမ်းပါသည်။',

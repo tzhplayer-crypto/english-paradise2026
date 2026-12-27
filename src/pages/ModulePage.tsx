@@ -13,8 +13,10 @@ import {
   Lock,
   MessageSquare,
   PenTool,
+  RotateCcw,
   Send,
   Sparkles,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { sanitizeId, useApp } from '../context/AppContext';
@@ -22,9 +24,14 @@ import { useLanguage } from '../context/LanguageContext';
 import { getBurmeseModuleText } from '../i18n/burmeseCms';
 import { AudioLessonPlayer } from '../components/AudioLessonPlayer';
 import { LessonVideoPlayer } from '../components/LessonVideoPlayer';
-import { uploadScopedFile } from '../utils/mediaUpload';
-import { resolveMediaUrl } from '../utils/apiClient';
-import type { Lesson, LessonPreview, SkillModule } from '../types';
+import {
+  formatFileSize,
+  sanitizeDisplayUrl,
+  uploadWritingAttachmentAsset,
+  type WritingAttachmentUploadResult,
+} from '../utils/mediaUpload';
+import { resolveApiUrl, resolveMediaUrl } from '../utils/apiClient';
+import type { Lesson, LessonPreview, SkillModule, WritingSubmission } from '../types';
 
 const MODULE_META: Record<
   SkillModule,
@@ -182,10 +189,16 @@ export function ModulePage({
 
   // Writing LMS states
   const [writingDraft, setWritingDraft] = useState('');
-  const [writingAttachment, setWritingAttachment] = useState('');
+  const [writingAttachmentMeta, setWritingAttachmentMeta] =
+    useState<WritingAttachmentUploadResult | null>(null);
+  const [writingSelectedFile, setWritingSelectedFile] = useState<File | null>(null);
+  const [writingUploadProgress, setWritingUploadProgress] = useState(0);
+  const [writingUploadError, setWritingUploadError] = useState('');
   const [uploadingDoc, setUploadingDoc] = useState(false);
   const [submittingWriting, setSubmittingWriting] = useState(false);
   const [writingStatusMsg, setWritingStatusMsg] = useState('');
+  const [downloadingAttachmentId, setDownloadingAttachmentId] = useState<string | null>(null);
+  const writingFileInputRef = React.useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setQuizAnswers({});
@@ -195,6 +208,8 @@ export function ModulePage({
     setShowSampleEssay(false);
     setShowAnswerKey(false);
     setWritingStatusMsg('');
+    setWritingUploadError('');
+    setWritingUploadProgress(0);
   }, [activePreview?.id]);
 
   const meta = {
@@ -252,17 +267,101 @@ export function ModulePage({
     });
   };
 
-  const handleAttachmentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const performAttachmentUpload = async (file: File) => {
+    setWritingSelectedFile(file);
+    setWritingUploadError('');
+    setWritingUploadProgress(0);
     setUploadingDoc(true);
     try {
-      const uploaded = await uploadScopedFile(file, 'writing-attachment');
-      setWritingAttachment(uploaded.url);
+      const uploaded = await uploadWritingAttachmentAsset(file, (pct) => {
+        setWritingUploadProgress(pct);
+      });
+      setWritingAttachmentMeta(uploaded);
+      setWritingUploadError('');
+      setWritingStatusMsg('');
     } catch (err) {
-      setWritingStatusMsg(err instanceof Error ? err.message : 'File upload failed.');
+      setWritingUploadProgress(0);
+      setWritingUploadError(
+        err instanceof Error ? err.message : 'Unable to upload attachment. Please try again.'
+      );
     } finally {
       setUploadingDoc(false);
+    }
+  };
+
+  const handleAttachmentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!firebaseUser) {
+      setAuthModalOpen(true);
+      return;
+    }
+    await performAttachmentUpload(file);
+  };
+
+  const handleRemoveAttachment = () => {
+    setWritingAttachmentMeta(null);
+    setWritingSelectedFile(null);
+    setWritingUploadProgress(0);
+    setWritingUploadError('');
+    if (writingFileInputRef.current) {
+      writingFileInputRef.current.value = '';
+    }
+  };
+
+  const handleDownloadOwnAttachment = async (sub: WritingSubmission) => {
+    const safeUrl = sanitizeDisplayUrl(sub.attachmentUrl);
+    if (!safeUrl || !firebaseUser) return;
+    setDownloadingAttachmentId(sub.id);
+    setWritingStatusMsg('');
+    try {
+      const isPrivate =
+        safeUrl.includes('/api/private/') ||
+        (sub.attachmentUrl || '').trim().startsWith('/api/private/');
+      if (!isPrivate) {
+        const link = document.createElement('a');
+        link.href = safeUrl;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.download = sub.attachmentFilename || 'attachment';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        return;
+      }
+
+      const token = await firebaseUser.getIdToken();
+      const resolvedUrl = resolveApiUrl((sub.attachmentUrl || '').trim());
+      const fetchUrl =
+        resolvedUrl.includes('/api/private/writing-attachments/ik-') &&
+        !resolvedUrl.includes('delivery=')
+          ? `${resolvedUrl}${resolvedUrl.includes('?') ? '&' : '?'}delivery=stream`
+          : resolvedUrl;
+      const res = await fetch(fetchUrl, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData?.error || 'Unable to download attachment.');
+      }
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download =
+        (sub.attachmentFilename || 'writing-attachment').replace(/[^a-zA-Z0-9._-]/g, '_') ||
+        'writing-attachment';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+    } catch (err) {
+      setWritingStatusMsg(
+        err instanceof Error ? err.message : 'Unable to download writing attachment.'
+      );
+    } finally {
+      setDownloadingAttachmentId(null);
     }
   };
 
@@ -276,6 +375,10 @@ export function ModulePage({
       setWritingStatusMsg('Please write your response before saving or submitting.');
       return;
     }
+    if (uploadingDoc) {
+      setWritingStatusMsg('Please wait for your file attachment upload to finish.');
+      return;
+    }
     setSubmittingWriting(true);
     setWritingStatusMsg('');
     try {
@@ -285,18 +388,27 @@ export function ModulePage({
         writingType: activeLesson.contentBlocks.writingType || 'essay',
         promptTitle: activeLesson.contentBlocks.writingPrompt || activeLesson.title,
         content: writingDraft.trim(),
-        attachmentUrl: writingAttachment,
+        attachmentUrl: writingAttachmentMeta?.url,
+        attachmentFilename: writingAttachmentMeta?.filename,
+        attachmentMimeType: writingAttachmentMeta?.mimeType,
+        attachmentSizeBytes: writingAttachmentMeta?.sizeBytes,
+        attachmentStorageProvider: writingAttachmentMeta?.storageProvider,
         status,
       });
-      await recordProgress({
-        lessonId: activeLesson.id,
-        lessonTitle: activeLesson.title,
-        module: 'writing',
-        completed: status === 'submitted',
-        score: status === 'submitted' ? 1 : 0,
-        totalQuestions: 1,
-        durationMinutes: activeLesson.durationMinutes,
-      });
+      try {
+        await recordProgress({
+          lessonId: activeLesson.id,
+          lessonTitle: activeLesson.title,
+          module: 'writing',
+          completed: status === 'submitted',
+          score: status === 'submitted' ? 1 : 0,
+          totalQuestions: 1,
+          durationMinutes: activeLesson.durationMinutes,
+        });
+      } catch {
+        // Non-fatal: studentProgress requires approved membership on non-free-preview lessons,
+        // while the writing submission itself has already been saved.
+      }
       setWritingStatusMsg(
         status === 'submitted'
           ? 'Assignment submitted! An authorized teacher will review your writing and post rubric feedback.'
@@ -304,7 +416,7 @@ export function ModulePage({
       );
       if (status === 'submitted') {
         setWritingDraft('');
-        setWritingAttachment('');
+        handleRemoveAttachment();
       }
     } catch (err) {
       setWritingStatusMsg(err instanceof Error ? err.message : 'Submission failed.');
@@ -1005,44 +1117,142 @@ export function ModulePage({
                       className="w-full p-4 text-sm text-[var(--theme-text-primary)] bg-[var(--theme-input-bg)] border border-[var(--theme-border)] rounded-xl leading-relaxed focus:border-[var(--theme-accent)] focus:outline-none"
                     />
 
-                    <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
-                      <label className="inline-flex items-center gap-2 min-h-[44px] px-3.5 py-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-card-bg)] hover:bg-[var(--theme-hover-bg)] text-xs font-semibold text-[var(--theme-text-primary)] cursor-pointer max-w-full">
-                        <Upload className="w-3.5 h-3.5 shrink-0" />
-                        <span>
-                          {uploadingDoc
-                            ? 'Uploading...'
-                            : writingAttachment
-                              ? 'Attachment Ready (Replace)'
-                              : 'Attach PDF / DOCX (Optional)'}
-                        </span>
-                        <input
-                          type="file"
-                          accept=".pdf,.doc,.docx,.txt,.jpg,.png"
-                          onChange={handleAttachmentUpload}
-                          className="hidden"
-                        />
-                      </label>
+                    <div className="space-y-3">
+                      <input
+                        ref={writingFileInputRef}
+                        type="file"
+                        accept=".pdf,.doc,.docx,.jpg,.jpeg,.png,.webp,.gif,.txt"
+                        onChange={handleAttachmentUpload}
+                        className="hidden"
+                      />
 
-                      <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
-                        <button
-                          type="button"
-                          disabled={submittingWriting}
-                          onClick={() => handleWritingSubmit('draft')}
-                          className="flex-1 sm:flex-initial min-h-[44px] px-4 py-2.5 text-xs font-semibold border border-[var(--theme-border)] rounded-lg text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] disabled:opacity-60"
-                        >
-                          Save Draft
-                        </button>
-                        <button
-                          type="button"
-                          disabled={submittingWriting}
-                          onClick={() => handleWritingSubmit('submitted')}
-                          className="flex-1 sm:flex-initial min-h-[44px] px-5 py-2.5 text-xs font-semibold bg-[var(--theme-button-bg)] hover:opacity-90 text-[var(--theme-button-text)] rounded-lg inline-flex items-center justify-center gap-2 disabled:opacity-60"
-                        >
-                          <Send className="w-3.5 h-3.5 shrink-0" />
-                          <span>
-                            {submittingWriting ? 'Submitting...' : 'Submit for Teacher Review'}
-                          </span>
-                        </button>
+                      {writingAttachmentMeta && !uploadingDoc && (
+                        <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/30">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <FileText className="w-4 h-4 text-emerald-700 dark:text-emerald-300 shrink-0" />
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-emerald-950 dark:text-emerald-100 truncate">
+                                {writingAttachmentMeta.filename}
+                              </div>
+                              <div className="text-[11px] text-emerald-800/80 dark:text-emerald-200/80 font-mono-tabular">
+                                {formatFileSize(writingAttachmentMeta.sizeBytes)} · Uploaded
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => writingFileInputRef.current?.click()}
+                              className="px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-100 hover:bg-emerald-100/70 dark:hover:bg-emerald-900/40"
+                            >
+                              Replace
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleRemoveAttachment}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {uploadingDoc && (
+                        <div className="p-3 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-hover-bg)] space-y-2">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-[var(--theme-text-primary)] truncate">
+                              Uploading {writingSelectedFile?.name || 'attachment'}...
+                            </span>
+                            <span className="font-mono-tabular text-[var(--theme-text-secondary)] shrink-0">
+                              {writingUploadProgress}%
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-[var(--theme-border)] overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-[var(--theme-accent)] transition-all duration-150"
+                              style={{ width: `${Math.max(2, Math.min(100, writingUploadProgress))}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {writingUploadError && !uploadingDoc && (
+                        <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl border border-rose-200 dark:border-rose-800/70 bg-rose-50/70 dark:bg-rose-950/35 text-xs text-rose-900 dark:text-rose-200">
+                          <div className="flex items-start gap-2 min-w-0">
+                            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                            <span>{writingUploadError}</span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {writingSelectedFile && (
+                              <button
+                                type="button"
+                                onClick={() => void performAttachmentUpload(writingSelectedFile)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border border-rose-300 dark:border-rose-700 hover:bg-rose-100/70 dark:hover:bg-rose-900/40"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                Retry
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={handleRemoveAttachment}
+                              className="px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border border-rose-300 dark:border-rose-700 hover:bg-rose-100/70 dark:hover:bg-rose-900/40"
+                            >
+                              Clear
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
+                        <div className="space-y-1">
+                          <button
+                            type="button"
+                            disabled={uploadingDoc || submittingWriting}
+                            onClick={() => writingFileInputRef.current?.click()}
+                            className="inline-flex items-center gap-2 min-h-[44px] px-3.5 py-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-card-bg)] hover:bg-[var(--theme-hover-bg)] text-xs font-semibold text-[var(--theme-text-primary)] disabled:opacity-60 max-w-full"
+                          >
+                            {uploadingDoc ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            ) : (
+                              <Upload className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span>
+                              {uploadingDoc
+                                ? 'Uploading...'
+                                : writingAttachmentMeta
+                                  ? 'Replace Attachment'
+                                  : 'Attach File (Optional)'}
+                            </span>
+                          </button>
+                          <p className="text-[11px] text-[var(--theme-text-secondary)]">
+                            PDF, DOC, DOCX, TXT, JPG, PNG, WebP, or GIF · Max 20 MB
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
+                          <button
+                            type="button"
+                            disabled={submittingWriting || uploadingDoc}
+                            onClick={() => handleWritingSubmit('draft')}
+                            className="flex-1 sm:flex-initial min-h-[44px] px-4 py-2.5 text-xs font-semibold border border-[var(--theme-border)] rounded-lg text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)] disabled:opacity-60"
+                          >
+                            Save Draft
+                          </button>
+                          <button
+                            type="button"
+                            disabled={submittingWriting || uploadingDoc}
+                            onClick={() => handleWritingSubmit('submitted')}
+                            className="flex-1 sm:flex-initial min-h-[44px] px-5 py-2.5 text-xs font-semibold bg-[var(--theme-button-bg)] hover:opacity-90 text-[var(--theme-button-text)] rounded-lg inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                          >
+                            <Send className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {submittingWriting ? 'Submitting...' : 'Submit for Teacher Review'}
+                            </span>
+                          </button>
+                        </div>
                       </div>
                     </div>
 
@@ -1095,6 +1305,30 @@ export function ModulePage({
                             <p className="text-xs text-[var(--theme-text-primary)] whitespace-pre-line bg-[var(--theme-card-bg)] p-3.5 rounded-lg border border-[var(--theme-border)]">
                               {sub.content}
                             </p>
+
+                            {sub.attachmentUrl && (
+                              <button
+                                type="button"
+                                disabled={downloadingAttachmentId === sub.id}
+                                onClick={() => void handleDownloadOwnAttachment(sub)}
+                                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-card-bg)] hover:bg-[var(--theme-hover-bg)] text-xs font-semibold text-[#1D4ED8] dark:text-blue-400 disabled:opacity-60"
+                              >
+                                {downloadingAttachmentId === sub.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                                ) : (
+                                  <Download className="w-3.5 h-3.5 shrink-0" />
+                                )}
+                                <span className="truncate max-w-[260px]">
+                                  {sub.attachmentFilename || 'Download Attachment'}
+                                </span>
+                                {typeof sub.attachmentSizeBytes === 'number' &&
+                                  sub.attachmentSizeBytes > 0 && (
+                                    <span className="text-[11px] font-mono-tabular text-[var(--theme-text-secondary)]">
+                                      ({formatFileSize(sub.attachmentSizeBytes)})
+                                    </span>
+                                  )}
+                              </button>
+                            )}
 
                             {sub.teacherFeedback && (
                               <div className="p-4 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 space-y-2">

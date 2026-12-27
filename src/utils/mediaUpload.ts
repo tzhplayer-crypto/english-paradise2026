@@ -41,7 +41,25 @@ const ALLOWED_PAYMENT_SCREENSHOT_TYPES = new Set([
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_PAYMENT_SCREENSHOT_BYTES = 5 * 1024 * 1024;
+export const MAX_PDF_UPLOAD_BYTES = 20 * 1024 * 1024;
+export const MAX_WRITING_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 25 * 1024 * 1024;
+
+const ALLOWED_PDF_MIMES = new Set(['application/pdf', 'application/x-pdf', 'application/octet-stream']);
+export const ALLOWED_WRITING_ATTACHMENT_EXT_RE = /\.(pdf|doc|docx|jpg|jpeg|png|webp|gif|txt)$/i;
+const ALLOWED_WRITING_ATTACHMENT_MIMES = new Set([
+  'application/pdf',
+  'application/x-pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'text/plain',
+  'application/octet-stream',
+]);
 
 export function sanitizeDisplayUrl(url?: string): string {
   if (!url) return '';
@@ -93,6 +111,73 @@ export function validatePaymentScreenshotFile(file: File): void {
   if (file.size > MAX_PAYMENT_SCREENSHOT_BYTES) {
     throw new Error('Payment screenshot exceeds the 5 MB size limit.');
   }
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function suggestPdfDisplayLabel(fileName: string): string {
+  const withoutExt = String(fileName || '')
+    .trim()
+    .replace(/\.pdf$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return withoutExt || 'Download PDF';
+}
+
+export function validatePdfFile(file: File): void {
+  if (!file || file.size === 0) {
+    throw new Error('Please choose a non-empty PDF file.');
+  }
+  const type = (file.type || '').toLowerCase();
+  const extOk = /\.pdf$/i.test(file.name || '');
+  if (!extOk) {
+    throw new Error('Only PDF files (.pdf) are allowed.');
+  }
+  if (type && !ALLOWED_PDF_MIMES.has(type)) {
+    throw new Error('Invalid PDF file type. Please choose a valid .pdf document.');
+  }
+  if (file.size > MAX_PDF_UPLOAD_BYTES) {
+    throw new Error(
+      `PDF exceeds the 20 MB upload limit (selected file is ${formatFileSize(file.size)}).`
+    );
+  }
+}
+
+export async function validatePdfMagicBytes(file: File): Promise<void> {
+  const slice = file.slice(0, 5);
+  const buffer = await slice.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const isPdfHeader =
+    bytes.length >= 5 &&
+    bytes[0] === 0x25 && // %
+    bytes[1] === 0x50 && // P
+    bytes[2] === 0x44 && // D
+    bytes[3] === 0x46 && // F
+    bytes[4] === 0x2d;   // -
+  if (!isPdfHeader) {
+    throw new Error('The selected file is not a valid PDF document.');
+  }
+}
+
+function isSafeUploadedPdfUrl(rawUrl: string): boolean {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/uploads/')) return true;
+  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+    try {
+      const parsed = new URL(trimmed);
+      return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && Boolean(parsed.hostname);
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 async function getBearerHeaders(): Promise<Record<string, string>> {
@@ -264,3 +349,239 @@ export async function uploadImageAsset(
     }
   }
 }
+
+export interface PdfUploadResult {
+  url: string;
+  filename: string;
+  mimeType: 'application/pdf';
+  sizeBytes: number;
+  storageProvider: 'imagekit' | 'cloudflare-r2' | 'server-public' | 'server-uploads';
+}
+
+export async function uploadPublicPdfAsset(
+  file: File,
+  onProgress?: (pct: number) => void
+): Promise<PdfUploadResult> {
+  validatePdfFile(file);
+  await validatePdfMagicBytes(file);
+
+  const headers = await getBearerHeaders();
+  const fd = new FormData();
+  fd.append('scope', 'public');
+  fd.append('file', file);
+
+  const targetUrl = resolveApiUrl('/api/upload');
+
+  return new Promise<PdfUploadResult>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', targetUrl, true);
+    xhr.timeout = 120_000;
+
+    for (const [key, val] of Object.entries(headers)) {
+      xhr.setRequestHeader(key, val);
+    }
+
+    if (onProgress) {
+      onProgress(1);
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && evt.total > 0) {
+          const pct = Math.max(1, Math.min(99, Math.round((evt.loaded / evt.total) * 100)));
+          onProgress(pct);
+        }
+      };
+    }
+
+    xhr.onerror = () => {
+      reject(new Error('Network error while uploading PDF. Please check your connection and try again.'));
+    };
+
+    xhr.ontimeout = () => {
+      reject(new Error('PDF upload timed out. Please try again with a stable connection.'));
+    };
+
+    xhr.onload = () => {
+      let data: Record<string, unknown> = {};
+      try {
+        data = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        data = {};
+      }
+
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const message =
+          typeof data.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : `PDF upload failed (HTTP ${xhr.status}).`;
+        reject(new Error(message));
+        return;
+      }
+
+      const uploadedUrl = typeof data.url === 'string' ? data.url.trim() : '';
+      if (!isSafeUploadedPdfUrl(uploadedUrl)) {
+        reject(new Error('Upload succeeded but returned an invalid or unsafe file URL.'));
+        return;
+      }
+
+      if (onProgress) onProgress(100);
+      const rawProvider = data.storageProvider;
+      const storageProvider: PdfUploadResult['storageProvider'] =
+        rawProvider === 'imagekit'
+          ? 'imagekit'
+          : rawProvider === 'cloudflare-r2'
+            ? 'cloudflare-r2'
+            : rawProvider === 'server-public'
+              ? 'server-public'
+              : 'server-uploads';
+
+      resolve({
+        url: uploadedUrl,
+        filename: typeof data.filename === 'string' && data.filename ? data.filename : file.name,
+        mimeType: 'application/pdf',
+        sizeBytes: Number(data.sizeBytes || file.size),
+        storageProvider,
+      });
+    };
+
+    xhr.send(fd);
+  });
+}
+
+export interface WritingAttachmentUploadResult {
+  url: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  storageProvider: 'imagekit' | 'cloudflare-r2' | 'server-private';
+}
+
+export function validateWritingAttachmentFile(file: File): void {
+  if (!file || file.size === 0) {
+    throw new Error('Please choose a non-empty file to attach.');
+  }
+  const extOk = ALLOWED_WRITING_ATTACHMENT_EXT_RE.test(file.name || '');
+  if (!extOk) {
+    throw new Error(
+      'Unsupported file format. Allowed: PDF, DOC, DOCX, TXT, JPG, JPEG, PNG, WebP, or GIF.'
+    );
+  }
+  const mime = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (mime && !ALLOWED_WRITING_ATTACHMENT_MIMES.has(mime)) {
+    throw new Error(
+      'Invalid attachment file type. Allowed: PDF, DOC, DOCX, TXT, JPG, JPEG, PNG, WebP, or GIF.'
+    );
+  }
+  if (file.size > MAX_WRITING_ATTACHMENT_BYTES) {
+    throw new Error(
+      `Attachment exceeds the 20 MB upload limit (selected file is ${formatFileSize(file.size)}).`
+    );
+  }
+}
+
+function isSafeWritingAttachmentUrl(rawUrl: string): boolean {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/api/private/writing-attachments/')) return true;
+  if (trimmed.startsWith('https://')) {
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === 'https:' && Boolean(parsed.hostname);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function uploadWritingAttachmentAsset(
+  file: File,
+  onProgress?: (pct: number) => void
+): Promise<WritingAttachmentUploadResult> {
+  validateWritingAttachmentFile(file);
+  if (/\.pdf$/i.test(file.name || '')) {
+    await validatePdfMagicBytes(file);
+  }
+
+  const headers = await getBearerHeaders();
+  const fd = new FormData();
+  fd.append('scope', 'writing-attachment');
+  fd.append('file', file);
+
+  const targetUrl = resolveApiUrl('/api/upload');
+
+  return new Promise<WritingAttachmentUploadResult>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', targetUrl, true);
+    xhr.timeout = 120_000;
+
+    for (const [key, val] of Object.entries(headers)) {
+      xhr.setRequestHeader(key, val);
+    }
+
+    if (onProgress) {
+      onProgress(1);
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && evt.total > 0) {
+          const pct = Math.max(1, Math.min(99, Math.round((evt.loaded / evt.total) * 100)));
+          onProgress(pct);
+        }
+      };
+    }
+
+    xhr.onerror = () => {
+      reject(
+        new Error('Network error while uploading attachment. Please check your connection and try again.')
+      );
+    };
+
+    xhr.ontimeout = () => {
+      reject(new Error('Attachment upload timed out. Please try again with a stable connection.'));
+    };
+
+    xhr.onload = () => {
+      let data: Record<string, unknown> = {};
+      try {
+        data = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        data = {};
+      }
+
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const message =
+          typeof data.error === 'string' && data.error.trim()
+            ? data.error.trim()
+            : `Attachment upload failed (HTTP ${xhr.status}).`;
+        reject(new Error(message));
+        return;
+      }
+
+      const uploadedUrl = typeof data.url === 'string' ? data.url.trim() : '';
+      if (!isSafeWritingAttachmentUrl(uploadedUrl)) {
+        reject(new Error('Upload succeeded but returned an invalid or unsafe attachment URL.'));
+        return;
+      }
+
+      if (onProgress) onProgress(100);
+      const rawProvider = data.storageProvider;
+      const storageProvider: WritingAttachmentUploadResult['storageProvider'] =
+        rawProvider === 'imagekit'
+          ? 'imagekit'
+          : rawProvider === 'cloudflare-r2'
+            ? 'cloudflare-r2'
+            : 'server-private';
+
+      resolve({
+        url: uploadedUrl,
+        filename: typeof data.filename === 'string' && data.filename ? data.filename : file.name,
+        mimeType:
+          typeof data.mimeType === 'string' && data.mimeType
+            ? data.mimeType
+            : file.type || 'application/octet-stream',
+        sizeBytes: Number(data.sizeBytes || file.size),
+        storageProvider,
+      });
+    };
+
+    xhr.send(fd);
+  });
+}
+

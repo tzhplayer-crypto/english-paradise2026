@@ -200,6 +200,147 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
   });
   const [teacherFeedback, setTeacherFeedback] = useState('');
   const [reviewStatus, setReviewStatus] = useState<'reviewed' | 'needs_revision'>('reviewed');
+  const [writingTgStatus, setWritingTgStatus] = useState<{
+    configured: boolean;
+    botTokenConfigured: boolean;
+    writingGroupIdConfigured: boolean;
+    configError?: string;
+  } | null>(null);
+  const [writingTgLogs, setWritingTgLogs] = useState<
+    Record<
+      string,
+      {
+        submissionId: string;
+        status: 'pending' | 'sending' | 'sent' | 'partial' | 'failed';
+        textStatus: string;
+        attachmentStatus: string;
+        attemptCount: number;
+        lastError?: string;
+        attachmentError?: string;
+      }
+    >
+  >({});
+  const [retryingWritingTgId, setRetryingWritingTgId] = useState<string | null>(null);
+  const [writingTgActionMsg, setWritingTgActionMsg] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
+  const loadWritingTelegramOverview = React.useCallback(async () => {
+    if (!firebaseUser || (!isAdmin && !isTeacher)) return;
+    try {
+      const token = await firebaseUser.getIdToken();
+      const [statusRes, logsRes] = await Promise.all([
+        fetch(resolveApiUrl('/api/admin/writing/telegram-status'), {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        fetch(resolveApiUrl('/api/admin/writing/telegram-logs'), {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      ]);
+      if (statusRes.ok) {
+        const sJson = (await statusRes.json()) as {
+          configured: boolean;
+          botTokenConfigured: boolean;
+          writingGroupIdConfigured: boolean;
+          configError?: string;
+        };
+        setWritingTgStatus(sJson);
+      }
+      if (logsRes.ok) {
+        const lJson = (await logsRes.json()) as {
+          logs?: Array<{
+            submissionId: string;
+            status: 'pending' | 'sending' | 'sent' | 'partial' | 'failed';
+            textStatus: string;
+            attachmentStatus: string;
+            attemptCount: number;
+            lastError?: string;
+            attachmentError?: string;
+          }>;
+        };
+        const map: Record<string, NonNullable<typeof lJson.logs>[number]> = {};
+        for (const item of lJson.logs || []) {
+          if (item?.submissionId) map[item.submissionId] = item;
+        }
+        setWritingTgLogs(map);
+      }
+    } catch {
+      // Non-fatal UI status refresh error
+    }
+  }, [firebaseUser, isAdmin, isTeacher]);
+
+  const handleRetryWritingTelegram = React.useCallback(
+    async (submissionId: string) => {
+      if (!firebaseUser || (!isAdmin && !isTeacher) || retryingWritingTgId) return;
+      setRetryingWritingTgId(submissionId);
+      setWritingTgActionMsg(null);
+      try {
+        const token = await firebaseUser.getIdToken();
+        const res = await fetch(resolveApiUrl('/api/admin/writing/telegram-retry'), {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ submissionId }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          status?: string;
+          duplicatePrevented?: boolean;
+          error?: string;
+          log?: {
+            submissionId: string;
+            status: 'pending' | 'sending' | 'sent' | 'partial' | 'failed';
+            textStatus: string;
+            attachmentStatus: string;
+            attemptCount: number;
+            lastError?: string;
+            attachmentError?: string;
+          };
+        };
+        if (data.log?.submissionId) {
+          setWritingTgLogs((prev) => ({
+            ...prev,
+            [data.log!.submissionId]: data.log!,
+          }));
+        }
+        if (res.ok && (data.status === 'sent' || data.status === 'already_sent')) {
+          setWritingTgActionMsg({
+            type: 'ok',
+            text:
+              data.status === 'already_sent'
+                ? 'Already delivered to Writing Telegram group.'
+                : 'Delivered to Writing Telegram group.',
+          });
+        } else {
+          setWritingTgActionMsg({
+            type: 'err',
+            text:
+              data.error ||
+              (data.status === 'partial'
+                ? 'Text was delivered, but attachment could not be sent.'
+                : 'Unable to deliver to Writing Telegram group.'),
+          });
+        }
+      } catch {
+        setWritingTgActionMsg({
+          type: 'err',
+          text: 'Network error while retrying Telegram delivery.',
+        });
+      } finally {
+        setRetryingWritingTgId(null);
+      }
+    },
+    [firebaseUser, isAdmin, isTeacher, retryingWritingTgId]
+  );
+
+  React.useEffect(() => {
+    if (tab === 'writing' && firebaseUser && (isAdmin || isTeacher)) {
+      void loadWritingTelegramOverview();
+    }
+  }, [tab, firebaseUser, isAdmin, isTeacher, loadWritingTelegramOverview]);
 
   // Settings Form
   const [settingsForm, setSettingsForm] = useState(siteSettings);
@@ -306,7 +447,8 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
       const token = await firebaseUser.getIdToken();
       const resolvedUrl = resolveApiUrl(safeUrl);
       const fetchUrl =
-        resolvedUrl.includes('/api/private/payment-proofs/ik-') &&
+        (resolvedUrl.includes('/api/private/payment-proofs/ik-') ||
+          resolvedUrl.includes('/api/private/writing-attachments/ik-')) &&
         !resolvedUrl.includes('delivery=')
           ? `${resolvedUrl}${resolvedUrl.includes('?') ? '&' : '?'}delivery=stream`
           : resolvedUrl;
@@ -1862,71 +2004,172 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
 
       {/* TAB 4: WRITING REVIEW */}
       {tab === 'writing' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-          <div className="lg:col-span-5 bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-4 sm:p-6 space-y-3">
-            <h2 className="text-lg font-semibold text-[var(--theme-text-primary)]">
-              Student Writing Submissions ({allSubmissions.length})
-            </h2>
-            {allSubmissions.length === 0 ? (
-              <p className="text-sm text-[var(--theme-text-secondary)]">No student writing assignments submitted yet.</p>
-            ) : (
-              <div className="divide-y divide-[var(--theme-border)]">
-                {allSubmissions.map((sub) => (
-                  <button
-                    key={sub.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveSub(sub);
-                      setTeacherFeedback(sub.teacherFeedback || '');
-                      setRubric(
-                        sub.rubricScores || {
-                          taskAchievement: 20,
-                          coherence: 20,
-                          lexicalResource: 20,
-                          grammar: 20,
-                        }
-                      );
-                      setReviewStatus(sub.status === 'needs_revision' ? 'needs_revision' : 'reviewed');
-                    }}
-                    className={`w-full text-left py-3 px-3 rounded-lg transition-colors ${
-                      activeSub?.id === sub.id ? 'bg-[var(--theme-hover-bg)]' : 'hover:bg-[var(--theme-hover-bg)]/60'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between text-xs mb-1">
-                      <span className="font-semibold text-[var(--theme-text-primary)]">{sub.studentName}</span>
-                      <span className="capitalize font-mono-tabular text-amber-700 dark:text-amber-300">
-                        {sub.status.replace('_', ' ')}
-                      </span>
-                    </div>
-                    <div className="text-xs text-[var(--theme-text-secondary)] truncate">{sub.lessonTitle}</div>
-                    <div className="text-[11px] text-[var(--theme-text-secondary)] opacity-80 font-mono-tabular">
-                      {sub.wordCount} words
-                    </div>
-                  </button>
-                ))}
+        <div className="space-y-4">
+          {writingTgStatus && (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[var(--theme-card-bg)] border border-[var(--theme-border)] text-xs">
+              <div className="flex items-center gap-2 text-[var(--theme-text-secondary)]">
+                <Send className="w-3.5 h-3.5 shrink-0" />
+                <span className="font-semibold text-[var(--theme-text-primary)]">
+                  Writing Telegram Group:
+                </span>
+                {writingTgStatus.configured ? (
+                  <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                    Connected (dedicated group)
+                  </span>
+                ) : (
+                  <span className="text-amber-700 dark:text-amber-400 font-medium">
+                    {writingTgStatus.configError || 'TELEGRAM_WRITING_GROUP_ID not configured'}
+                  </span>
+                )}
               </div>
-            )}
-          </div>
+              <button
+                type="button"
+                onClick={() => void loadWritingTelegramOverview()}
+                className="inline-flex items-center gap-1 text-[var(--theme-text-secondary)] hover:text-[var(--theme-text-primary)] font-medium"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Refresh
+              </button>
+            </div>
+          )}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+            <div className="lg:col-span-5 bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-4 sm:p-6 space-y-3">
+              <h2 className="text-lg font-semibold text-[var(--theme-text-primary)]">
+                Student Writing Submissions ({allSubmissions.length})
+              </h2>
+              {allSubmissions.length === 0 ? (
+                <p className="text-sm text-[var(--theme-text-secondary)]">No student writing assignments submitted yet.</p>
+              ) : (
+                <div className="divide-y divide-[var(--theme-border)]">
+                  {allSubmissions.map((sub) => {
+                    const tgLog = writingTgLogs[sub.id];
+                    return (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        onClick={() => {
+                          setActiveSub(sub);
+                          setWritingTgActionMsg(null);
+                          setTeacherFeedback(sub.teacherFeedback || '');
+                          setRubric(
+                            sub.rubricScores || {
+                              taskAchievement: 20,
+                              coherence: 20,
+                              lexicalResource: 20,
+                              grammar: 20,
+                            }
+                          );
+                          setReviewStatus(sub.status === 'needs_revision' ? 'needs_revision' : 'reviewed');
+                        }}
+                        className={`w-full text-left py-3 px-3 rounded-lg transition-colors ${
+                          activeSub?.id === sub.id ? 'bg-[var(--theme-hover-bg)]' : 'hover:bg-[var(--theme-hover-bg)]/60'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-xs mb-1 gap-2">
+                          <span className="font-semibold text-[var(--theme-text-primary)] truncate">{sub.studentName}</span>
+                          <span className="capitalize font-mono-tabular text-amber-700 dark:text-amber-300 shrink-0">
+                            {sub.status.replace('_', ' ')}
+                          </span>
+                        </div>
+                        <div className="text-xs text-[var(--theme-text-secondary)] truncate">{sub.lessonTitle}</div>
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--theme-text-secondary)] opacity-80 font-mono-tabular">
+                          <span>{sub.wordCount} words</span>
+                          {tgLog && (
+                            <span
+                              className={
+                                tgLog.status === 'sent'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : tgLog.status === 'partial'
+                                    ? 'text-amber-700 dark:text-amber-400'
+                                    : 'text-red-600 dark:text-red-400'
+                              }
+                            >
+                              TG: {tgLog.status}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
-          <div className="lg:col-span-7 bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-4 sm:p-6 space-y-5">
-            {!activeSub ? (
-              <p className="text-sm text-[var(--theme-text-secondary)]">
-                Select a student writing submission on the left to review, score across the four rubric criteria, and post feedback.
-              </p>
-            ) : (
-              <>
-                <div className="border-b border-[var(--theme-border)] pb-3">
-                  <div className="text-xs text-[var(--theme-text-secondary)]">
-                    {activeSub.studentName} ({activeSub.studentEmail}) · {activeSub.wordCount} words
+            <div className="lg:col-span-7 bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-4 sm:p-6 space-y-5">
+              {!activeSub ? (
+                <p className="text-sm text-[var(--theme-text-secondary)]">
+                  Select a student writing submission on the left to review, score across the four rubric criteria, and post feedback.
+                </p>
+              ) : (
+                <>
+                  <div className="border-b border-[var(--theme-border)] pb-3 flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <div className="text-xs text-[var(--theme-text-secondary)]">
+                        {activeSub.studentName} ({activeSub.studentEmail}) · {activeSub.wordCount} words
+                      </div>
+                      <h3 className="text-lg font-semibold text-[var(--theme-text-primary)] mt-1">
+                        {activeSub.lessonTitle}
+                      </h3>
+                    </div>
+                    {activeSub.status !== 'draft' && (() => {
+                      const activeTgLog = writingTgLogs[activeSub.id];
+                      const needsRetry = !activeTgLog || activeTgLog.status !== 'sent';
+                      return (
+                        <div className="flex flex-col items-end gap-1">
+                          <div className="flex items-center gap-2 text-xs">
+                            {activeTgLog && (
+                              <span
+                                className={`font-medium capitalize ${
+                                  activeTgLog.status === 'sent'
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : activeTgLog.status === 'partial'
+                                      ? 'text-amber-700 dark:text-amber-400'
+                                      : 'text-red-600 dark:text-red-400'
+                                }`}
+                              >
+                                Telegram: {activeTgLog.status}
+                              </span>
+                            )}
+                            {needsRetry && (
+                              <button
+                                type="button"
+                                disabled={retryingWritingTgId === activeSub.id}
+                                onClick={() => void handleRetryWritingTelegram(activeSub.id)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-hover-bg)] text-[var(--theme-text-primary)] hover:opacity-90 disabled:opacity-50 font-semibold"
+                              >
+                                <Send className="w-3 h-3" />
+                                {retryingWritingTgId === activeSub.id
+                                  ? 'Sending...'
+                                  : activeTgLog?.status === 'partial'
+                                    ? 'Retry Attachment'
+                                    : 'Retry Telegram'}
+                              </button>
+                            )}
+                          </div>
+                          {writingTgActionMsg && (
+                            <span
+                              className={`text-[11px] ${
+                                writingTgActionMsg.type === 'ok'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-red-600 dark:text-red-400'
+                              }`}
+                            >
+                              {writingTgActionMsg.text}
+                            </span>
+                          )}
+                          {!writingTgActionMsg && (activeTgLog?.attachmentError || activeTgLog?.lastError) && activeTgLog.status !== 'sent' && (
+                            <span className="text-[11px] text-amber-700 dark:text-amber-400 max-w-xs text-right">
+                              {activeTgLog.attachmentError || activeTgLog.lastError}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
-                  <h3 className="text-lg font-semibold text-[var(--theme-text-primary)] mt-1">
-                    {activeSub.lessonTitle}
-                  </h3>
-                </div>
 
-                <div className="p-4 bg-[var(--theme-hover-bg)] border border-[var(--theme-border)] rounded-xl text-sm text-[var(--theme-text-primary)] whitespace-pre-line leading-relaxed max-h-64 overflow-y-auto">
-                  {activeSub.content}
-                </div>
+                  <div className="p-4 bg-[var(--theme-hover-bg)] border border-[var(--theme-border)] rounded-xl text-sm text-[var(--theme-text-primary)] whitespace-pre-line leading-relaxed max-h-64 overflow-y-auto">
+                    {activeSub.content}
+                  </div>
 
                 {activeSub.attachmentUrl && (
                   <button
@@ -1934,13 +2177,23 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                     onClick={() =>
                       openProtectedImageOrFile(
                         activeSub.attachmentUrl || '',
-                        `Writing Attachment - ${activeSub.studentName}`,
+                        activeSub.attachmentFilename ||
+                          `Writing Attachment - ${activeSub.studentName}`,
                         true
                       )
                     }
-                    className="inline-block text-xs font-semibold text-[#1D4ED8] dark:text-blue-400 hover:underline"
+                    className="inline-flex items-center gap-2 text-xs font-semibold text-[#1D4ED8] dark:text-blue-400 hover:underline"
                   >
-                    Open / Download Student Attachment
+                    <span>
+                      Open / Download Student Attachment
+                      {activeSub.attachmentFilename ? `: ${activeSub.attachmentFilename}` : ''}
+                    </span>
+                    {typeof activeSub.attachmentSizeBytes === 'number' &&
+                      activeSub.attachmentSizeBytes > 0 && (
+                        <span className="font-mono-tabular text-[var(--theme-text-secondary)] font-normal">
+                          ({Math.max(1, Math.round(activeSub.attachmentSizeBytes / 1024))} KB)
+                        </span>
+                      )}
                   </button>
                 )}
 
@@ -2026,6 +2279,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
               </>
             )}
           </div>
+        </div>
         </div>
       )}
 

@@ -371,6 +371,24 @@ export const EN_MESSAGES = {
   'push.cat.announcement.label': 'Platform Announcements',
   'push.cat.announcement.desc': 'Important English Paradise news and feature updates.',
 
+  // Post-Sign-In Notification Prompt
+  'pushPrompt.title': 'Stay Updated!',
+  'pushPrompt.description': 'Receive important updates about new lessons, writing feedback, membership status, and announcements.',
+  'pushPrompt.allowBtn': 'Allow Notifications',
+  'pushPrompt.allowingBtn': 'Enabling...',
+  'pushPrompt.maybeLaterBtn': 'Maybe Later',
+  'pushPrompt.successTitle': 'Notifications Enabled',
+  'pushPrompt.successBody': 'You are all set to receive important updates from English Paradise on this device.',
+  'pushPrompt.doneBtn': 'Done',
+  'pushPrompt.deniedTitle': 'Notifications Are Blocked',
+  'pushPrompt.deniedBody': 'To receive alerts later, open your browser or device settings for English Paradise, change Notifications to Allow, and refresh the page.',
+  'pushPrompt.iosTitle': 'Enable Notifications on iPhone & iPad',
+  'pushPrompt.iosBody': 'On iPhone and iPad, tap Share and choose Add to Home Screen. Open English Paradise from your Home Screen to enable notifications.',
+  'pushPrompt.gotItBtn': 'Got It',
+  'pushPrompt.closeAria': 'Close notification prompt',
+  'pushPrompt.retryBtn': 'Try Again',
+  'pushPrompt.genericError': 'Could not enable notifications right now. Please try again or enable them from your Student Portal.',
+
   // About & Contact Pages
   'about.fallbackTitle': 'About English Paradise',
   'about.fallbackDesc': 'English Paradise delivers structured CEFR A1–C2 education with real teacher-reviewed writing assignments.',

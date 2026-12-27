@@ -169,6 +169,7 @@ export interface WritingSubmission {
   lessonId: string;
   lessonTitle: string;
   studentId: string;
+  userId?: string;
   studentName: string;
   studentEmail: string;
   writingType: string;
@@ -176,6 +177,10 @@ export interface WritingSubmission {
   content: string;
   wordCount: number;
   attachmentUrl?: string;
+  attachmentFilename?: string;
+  attachmentMimeType?: string;
+  attachmentSizeBytes?: number;
+  attachmentStorageProvider?: 'imagekit' | 'cloudflare-r2' | 'server-private';
   status: 'draft' | 'submitted' | 'reviewed' | 'needs_revision';
   teacherFeedback?: string;
   overallScore?: number;

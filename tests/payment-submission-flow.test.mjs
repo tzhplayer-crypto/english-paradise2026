@@ -73,6 +73,7 @@ async function createAuthAndServiceAccountHarness() {
     email = 'verified.student@example.com',
     name,
     emailVerified = true,
+    signInProvider = 'password',
   } = {}) {
     const enc = new TextEncoder();
     const now = Math.floor(Date.now() / 1000);
@@ -87,7 +88,7 @@ async function createAuthAndServiceAccountHarness() {
       iat: now - 10,
       exp: now + 3600,
       auth_time: now - 10,
-      firebase: { sign_in_provider: 'password' },
+      firebase: { sign_in_provider: signInProvider },
     };
     if (name !== undefined) claims.name = name;
     const payload = base64UrlEncode(enc.encode(JSON.stringify(claims)));
@@ -660,3 +661,305 @@ test('Worker POST /api/payments/submit: duplicate OCR transactionId stays pendin
     globalThis.fetch = originalFetch;
   }
 });
+
+test('Worker POST /api/admin/memberships/:subId/decision (Reject): commits via service-account with currentUpdateTime even when caller token returns 403', async () => {
+  const { jwksPayload, saPrivateKeyPem, signIdToken } = await getHarness();
+  const adminToken = await signIdToken({
+    uid: 'admin_uid_1',
+    email: TEST_ADMIN_EMAIL,
+    name: 'Admin User',
+    emailVerified: true,
+    signInProvider: 'google.com',
+  });
+  const env = makeEnv(saPrivateKeyPem);
+  const commitCalls = [];
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input.url;
+    const headers = new Headers(init.headers || {});
+    const authHeader = headers.get('Authorization') || '';
+    if (url.includes('robot/v1/metadata/jwk/securetoken@system.gserviceaccount.com')) {
+      return Response.json(jwksPayload);
+    }
+    if (url === 'https://oauth2.googleapis.com/token') {
+      return Response.json({ access_token: 'mock-sa-token', expires_in: 3600 });
+    }
+    if (url.includes('/documents/users/admin_uid_1')) {
+      return Response.json(
+        toFirestoreDoc('users', 'admin_uid_1', {
+          uid: 'admin_uid_1',
+          email: TEST_ADMIN_EMAIL,
+          displayName: 'Admin User',
+          role: 'admin',
+          membershipStatus: 'approved',
+        })
+      );
+    }
+    if (url.includes('/documents/membershipSubscriptions/sub_reject_001')) {
+      return Response.json({
+        ...toFirestoreDoc('membershipSubscriptions', 'sub_reject_001', {
+          id: 'sub_reject_001',
+          userId: 'student_reject_1',
+          userEmail: 'student.reject@example.com',
+          fullName: 'Reject Student',
+          planId: 'plan_lifetime',
+          planName: 'Lifetime Membership',
+          billingType: 'one_time',
+          amount: 10000,
+          currency: 'MMK',
+          paymentVerified: false,
+          status: 'pending_verification',
+          idempotencyKey: 'idem_modern_worker_sub_001',
+          archived: false,
+        }),
+        updateTime: '2026-12-27T01:23:45.678Z',
+      });
+    }
+    if (url.includes('/documents/users/student_reject_1')) {
+      return Response.json(
+        toFirestoreDoc('users', 'student_reject_1', {
+          uid: 'student_reject_1',
+          email: 'student.reject@example.com',
+          displayName: 'Reject Student',
+          role: 'student',
+          membershipTier: 'free',
+          membershipStatus: 'pending',
+          lifetimeAccess: false,
+          pendingSubscriptionId: 'sub_reject_001',
+        })
+      );
+    }
+    if (url.includes('/documents:commit')) {
+      commitCalls.push({ authHeader, body: JSON.parse(String(init.body || '{}')) });
+      if (authHeader !== 'Bearer mock-sa-token') {
+        return new Response(
+          JSON.stringify({ error: { message: 'Missing or insufficient permissions.' } }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return Response.json({ writeResults: [{}, {}] });
+    }
+    throw new Error(`Unexpected fetch URL in Reject test: ${url}`);
+  };
+
+  try {
+    const res = await worker.fetch(
+      new Request(`${API_ORIGIN}/api/admin/memberships/sub_reject_001/decision`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          approve: false,
+          rejectionReason: 'Receipt amount does not match plan.',
+        }),
+      }),
+      env,
+      makeExecCtx()
+    );
+    const data = await res.json();
+    assert.equal(res.status, 200, `Expected 200, got ${res.status}: ${JSON.stringify(data)}`);
+    assert.equal(data.ok, true);
+    assert.equal(data.membershipStatus, 'rejected');
+    assert.equal(data.authMode, 'service-account');
+    assert.equal(commitCalls.length, 1);
+    assert.equal(commitCalls[0].authHeader, 'Bearer mock-sa-token');
+
+    const subWrite = commitCalls[0].body.writes.find((w) =>
+      String(w.update?.name || '').includes('/membershipSubscriptions/sub_reject_001')
+    );
+    assert.ok(subWrite, 'Expected membershipSubscriptions write');
+    assert.equal(subWrite.update.fields.status.stringValue, 'rejected');
+    assert.equal(
+      subWrite.update.fields.rejectionReason.stringValue,
+      'Receipt amount does not match plan.'
+    );
+    assert.equal(subWrite.currentDocument?.updateTime, '2026-12-27T01:23:45.678Z');
+
+    const userWrite = commitCalls[0].body.writes.find((w) =>
+      String(w.update?.name || '').includes('/users/student_reject_1')
+    );
+    assert.ok(userWrite, 'Expected users write');
+    assert.equal(userWrite.update.fields.membershipStatus.stringValue, 'rejected');
+    assert.equal(userWrite.update.fields.pendingSubscriptionId.stringValue, '');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Worker POST /api/admin/memberships/:subId/decision (Reject): propagates 409 conflict and supports caller-token fallback', async () => {
+  const { jwksPayload, saPrivateKeyPem, signIdToken } = await getHarness();
+  const adminToken = await signIdToken({
+    uid: 'admin_uid_2',
+    email: TEST_ADMIN_EMAIL,
+    name: 'Admin User',
+    emailVerified: true,
+    signInProvider: 'google.com',
+  });
+
+  const makeMockFetch = (commitHandler) => async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input.url;
+    const headers = new Headers(init.headers || {});
+    const authHeader = headers.get('Authorization') || '';
+    if (url.includes('robot/v1/metadata/jwk/securetoken@system.gserviceaccount.com')) {
+      return Response.json(jwksPayload);
+    }
+    if (url === 'https://oauth2.googleapis.com/token') {
+      return Response.json({ access_token: 'mock-sa-token', expires_in: 3600 });
+    }
+    if (url.includes('/documents/users/admin_uid_2')) {
+      return Response.json(
+        toFirestoreDoc('users', 'admin_uid_2', {
+          uid: 'admin_uid_2',
+          email: TEST_ADMIN_EMAIL,
+          role: 'admin',
+        })
+      );
+    }
+    if (url.includes('/documents/membershipSubscriptions/sub_reject_002')) {
+      return Response.json({
+        ...toFirestoreDoc('membershipSubscriptions', 'sub_reject_002', {
+          id: 'sub_reject_002',
+          userId: 'student_reject_2',
+          userEmail: 'student2@example.com',
+          planId: 'plan_lifetime',
+          planName: 'Lifetime Membership',
+          billingType: 'one_time',
+          amount: 10000,
+          currency: 'MMK',
+          paymentVerified: false,
+          status: 'pending_verification',
+          idempotencyKey: 'idem_modern_worker_sub_002',
+        }),
+        updateTime: '2026-12-27T02:00:00.000Z',
+      });
+    }
+    if (url.includes('/documents/users/student_reject_2')) {
+      return Response.json(
+        toFirestoreDoc('users', 'student_reject_2', {
+          uid: 'student_reject_2',
+          email: 'student2@example.com',
+          role: 'student',
+          membershipTier: 'free',
+          membershipStatus: 'pending',
+          lifetimeAccess: false,
+        })
+      );
+    }
+    if (url.includes('/documents:commit')) {
+      return commitHandler(authHeader);
+    }
+    throw new Error(`Unexpected fetch URL in Reject conflict/fallback test: ${url}`);
+  };
+
+  const originalFetch = globalThis.fetch;
+  try {
+    // 1. 409 precondition conflict must NOT fall back to caller token
+    let conflictAttempts = 0;
+    globalThis.fetch = makeMockFetch(() => {
+      conflictAttempts += 1;
+      return new Response(
+        JSON.stringify({
+          error: { status: 'FAILED_PRECONDITION', message: 'Document updateTime mismatch' },
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+    const conflictRes = await worker.fetch(
+      new Request(`${API_ORIGIN}/api/admin/memberships/sub_reject_002/decision`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ approve: false, rejectionReason: 'Duplicate' }),
+      }),
+      makeEnv(saPrivateKeyPem),
+      makeExecCtx()
+    );
+    assert.equal(conflictRes.status, 409);
+    assert.equal(conflictAttempts, 1, '409 conflict must not retry with caller token');
+
+    // 2. When service account is absent, Reject falls back cleanly to caller token
+    let fallbackAuth = '';
+    globalThis.fetch = makeMockFetch((authHeader) => {
+      fallbackAuth = authHeader;
+      return Response.json({ writeResults: [{}, {}] });
+    });
+    const fallbackRes = await worker.fetch(
+      new Request(`${API_ORIGIN}/api/admin/memberships/sub_reject_002/decision`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ approve: false, rejectionReason: 'Invalid slip' }),
+      }),
+      makeEnv(saPrivateKeyPem, { FIREBASE_SERVICE_ACCOUNT_JSON: '' }),
+      makeExecCtx()
+    );
+    const fallbackData = await fallbackRes.json();
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(fallbackData.authMode, 'caller-token');
+    assert.equal(fallbackAuth, `Bearer ${adminToken}`);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Contract: firestore.rules, diagnostics, and ModulePage keep Reject fields synced and writing submissions safe', () => {
+  const rules = readRepoFile('firestore.rules');
+  const diagnostics = readRepoFile('server/decisionRuleDiagnostics.ts');
+  const modulePage = readRepoFile('src/pages/ModulePage.tsx');
+  const appContext = readRepoFile('src/context/AppContext.tsx');
+
+  const expectedSubFields = [
+    'idempotencyKey',
+    'archived',
+    'archivedAt',
+    'archivedBy',
+    'archivedByUid',
+    'restoredAt',
+    'restoredBy',
+    'restoredByUid',
+    'revocationStatus',
+    'revokedAt',
+    'revokedBy',
+    'revokedByUid',
+    'revocationReason',
+    'previousStatus',
+  ];
+  for (const field of expectedSubFields) {
+    assert.ok(rules.includes(`'${field}'`), `firestore.rules must allow '${field}'`);
+    assert.ok(diagnostics.includes(`'${field}'`), `decisionRuleDiagnostics.ts must allow '${field}'`);
+  }
+
+  // Admin-only update guard remains intact on membershipSubscriptions
+  assert.match(
+    rules,
+    /match \/membershipSubscriptions\/\{subId\}[\s\S]*?allow update:[\s\S]*?isAdmin\(\)/
+  );
+
+  // Writing submissions: signed-in owner without grading fields; logs teacher-only read
+  assert.match(
+    rules,
+    /match \/writingSubmissions\/\{submissionId\}[\s\S]*?allow create:[\s\S]*?isSignedIn\(\)[\s\S]*?!\('teacherFeedback' in incoming\(\)\)[\s\S]*?!\('overallScore' in incoming\(\)\)[\s\S]*?!\('rubricScores' in incoming\(\)\)[\s\S]*?!\('reviewedBy' in incoming\(\)\)/
+  );
+  assert.match(
+    rules,
+    /match \/writingTelegramLogs\/\{logId\}[\s\S]*?allow get: if isValidId\(logId\) && isTeacher\(\);[\s\S]*?allow list: if isTeacher\(\);[\s\S]*?allow create, update, delete: if false;/
+  );
+
+  // ModulePage isolates non-fatal recordProgress permission errors after saving writing submission
+  assert.match(
+    modulePage,
+    /await submitWritingAssignment\([\s\S]*?\);\s*try \{\s*await recordProgress\(/
+  );
+  assert.ok(
+    appContext.includes('const safeContent = payload.content.trim().slice(0, 20000);'),
+    'AppContext must trim and clamp writing submission content'
+  );
+});
+

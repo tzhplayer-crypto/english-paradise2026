@@ -1,7 +1,24 @@
 import React from 'react';
 import { useApp } from '../context/AppContext';
+import { resolveMediaUrl } from '../utils/apiClient';
 import { parseInlineLinks, resolveHrefToRoute } from '../utils/pageRegistry';
 import type { AppRoute } from '../types';
+
+export function isPdfOrUploadedAssetHref(rawHref: string | undefined | null): boolean {
+  const trimmed = String(rawHref || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/uploads/')) return true;
+  const pathPart = trimmed.split(/[?#]/)[0].toLowerCase();
+  return pathPart.endsWith('.pdf');
+}
+
+function resolveAssetOpenHref(rawHref: string): string {
+  const trimmed = rawHref.trim();
+  if (trimmed.startsWith('/uploads/')) {
+    return resolveMediaUrl(trimmed);
+  }
+  return trimmed;
+}
 
 export function navigateWithHref(
   rawHref: string | undefined | null,
@@ -21,6 +38,10 @@ export function navigateWithHref(
     const id = resolved.href.slice(1);
     const target = document.getElementById(id);
     if (target) target.scrollIntoView({ behavior: 'smooth' });
+    return true;
+  }
+  if (isPdfOrUploadedAssetHref(resolved.href)) {
+    window.open(resolveAssetOpenHref(resolved.href), '_blank', 'noopener,noreferrer');
     return true;
   }
   navigate(resolved.route);
@@ -54,11 +75,12 @@ export function RichInlineText({
           return <React.Fragment key={`${idx}_${seg.rawStart}`}>{seg.text}</React.Fragment>;
         }
 
-        if (seg.kind === 'external') {
+        if (seg.kind === 'external' || isPdfOrUploadedAssetHref(seg.href)) {
+          const openHref = resolveAssetOpenHref(seg.href);
           return (
             <a
               key={`${idx}_${seg.rawStart}`}
-              href={seg.href}
+              href={openHref}
               target="_blank"
               rel="noopener noreferrer"
               onClick={(e) => {

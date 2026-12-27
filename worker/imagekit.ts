@@ -273,13 +273,18 @@ export async function deleteImageKitFile(env: WorkerEnv, fileId: string): Promis
 export async function downloadPrivateImageKitFile(
   env: WorkerEnv,
   rawFilePath: string,
-  options?: { maxBytes?: number; timeoutMs?: number }
+  options?: {
+    maxBytes?: number;
+    timeoutMs?: number;
+    allowedPrefix?: '/eclub4u/payment-proofs/' | '/eclub4u/writing-attachments/';
+  }
 ): Promise<{ bytes: Uint8Array; contentType: string; sizeBytes: number }> {
   const cfg = getImageKitConfig(env);
   if (!cfg) {
     throw new Error('ImageKit is not configured on this server.');
   }
 
+  const allowedPrefix = options?.allowedPrefix || '/eclub4u/payment-proofs/';
   const trimmed = String(rawFilePath || '').trim().replace(/^ik:\/\//, '');
   if (
     !trimmed ||
@@ -287,14 +292,14 @@ export async function downloadPrivateImageKitFile(
     /^https?:\/\//i.test(trimmed) ||
     trimmed.includes('\\')
   ) {
-    throw new Error('Invalid private ImageKit payment screenshot path.');
+    throw new Error('Invalid private ImageKit file path.');
   }
   const normalizedPath = `/${trimmed.replace(/^\/+/, '')}`;
-  if (!normalizedPath.startsWith('/eclub4u/payment-proofs/')) {
-    throw new Error('Private ImageKit path must reside inside /eclub4u/payment-proofs/.');
+  if (!normalizedPath.startsWith(allowedPrefix)) {
+    throw new Error(`Private ImageKit path must reside inside ${allowedPrefix}.`);
   }
 
-  const maxBytes = Math.max(1024, Math.min(10 * 1024 * 1024, options?.maxBytes ?? 5 * 1024 * 1024));
+  const maxBytes = Math.max(1024, Math.min(20 * 1024 * 1024, options?.maxBytes ?? 5 * 1024 * 1024));
   const timeoutMs = Math.max(1000, Math.min(30_000, options?.timeoutMs ?? 15_000));
 
   const signedUrl = await getSignedImageKitUrl(env, normalizedPath, 120);

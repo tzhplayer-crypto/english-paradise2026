@@ -6,6 +6,7 @@ import {
   sendMembershipRenewalNotification,
   setSavedUserLanguage,
 } from './pushRoutes.ts';
+import { registerWritingTelegramRoutes } from './writingTelegramRoutes.ts';
 import { getVapidConfigStatus } from './webPush.ts';
 import {
   formatBackendMediaUrl,
@@ -68,6 +69,8 @@ import {
   ALLOWED_LESSON_AUDIO_EXTENSIONS,
   ALLOWED_UPLOAD_EXTENSIONS,
   MAX_PAYMENT_SCREENSHOT_BYTES,
+  MAX_WRITING_ATTACHMENT_BYTES,
+  ALLOWED_WRITING_ATTACHMENT_EXTENSIONS,
   getLowerExt,
   inferUploadCategory,
   isAllowedMime,
@@ -77,6 +80,8 @@ import {
   sanitizeStorageKeySegment,
   sha256HexBytes,
   validatePaymentScreenshotBytes,
+  validatePdfBytes,
+  validateWritingAttachmentBytes,
 } from './paymentValidation.ts';
 import {
   getTelegramStatus,
@@ -733,13 +738,10 @@ app.post('/api/upload', requireAuth, async (c) => {
 
     const originalName = fileEntry.name || 'upload.bin';
     const ext = getLowerExt(originalName);
-    const mime = (fileEntry.type || 'application/octet-stream').toLowerCase();
-    if (!ALLOWED_UPLOAD_EXTENSIONS.has(ext) || !isAllowedMime(mime)) {
-      return c.json(
-        { error: 'Unsupported file type. Allowed: images, audio, video, PDF, and documents.' },
-        400
-      );
-    }
+    const rawMime = (fileEntry.type || '').split(';')[0].trim().toLowerCase();
+    const isPdfCandidate =
+      ext === '.pdf' || rawMime === 'application/pdf' || rawMime === 'application/x-pdf';
+    const mime = rawMime || (ext === '.pdf' ? 'application/pdf' : 'application/octet-stream');
 
     const membership = await resolveCallerMembership(c.env, caller);
     const rawScope = String(form.get('scope') || c.req.query('scope') || '').trim();
@@ -752,6 +754,23 @@ app.post('/api/upload', requireAuth, async (c) => {
       rawScope === 'writing-attachment'
         ? rawScope
         : '';
+
+    const isWritingScope = scope === 'writing-attachment';
+    if (
+      !isWritingScope &&
+      (!ALLOWED_UPLOAD_EXTENSIONS.has(ext) ||
+        (!isPdfCandidate && !isAllowedMime(mime)) ||
+        (isPdfCandidate &&
+          rawMime &&
+          rawMime !== 'application/pdf' &&
+          rawMime !== 'application/x-pdf' &&
+          rawMime !== 'application/octet-stream'))
+    ) {
+      return c.json(
+        { error: 'Unsupported file type. Allowed: images, audio, video, PDF, and documents.' },
+        400
+      );
+    }
 
     if (!scope) return c.json({ error: 'A valid upload scope is required.' }, 400);
     if (scope === 'public' && !membership.isAdmin) {
@@ -780,6 +799,20 @@ app.post('/api/upload', requireAuth, async (c) => {
     }
 
     const bytes = new Uint8Array(await fileEntry.arrayBuffer());
+    let effectiveMime = mime;
+    if (scope === 'writing-attachment') {
+      const writingCheck = validateWritingAttachmentBytes(bytes, originalName, rawMime);
+      if (!writingCheck.valid) {
+        return c.json({ error: writingCheck.error }, 400);
+      }
+      effectiveMime = writingCheck.normalizedMime;
+    } else if (isPdfCandidate) {
+      const pdfCheck = validatePdfBytes(bytes, originalName, rawMime);
+      if (!pdfCheck.valid) {
+        return c.json({ error: pdfCheck.error }, 400);
+      }
+      effectiveMime = pdfCheck.normalizedMime;
+    }
     const uniqueName = `${caller.uid.slice(0, 12)}-${Date.now()}-${crypto.randomUUID()}${ext}`;
 
     if (scope === 'avatar') {
@@ -864,7 +897,7 @@ app.post('/api/upload', requireAuth, async (c) => {
         scope: 'public',
         bytes,
         uniqueName,
-        mimeType: mime,
+        mimeType: effectiveMime,
       });
       if (uploaded.storageProvider === 'imagekit') {
         return c.json({
@@ -873,9 +906,9 @@ app.post('/api/upload', requireAuth, async (c) => {
           storedName: uploaded.storedName || uniqueName,
           fileId: uploaded.fileId,
           filePath: uploaded.filePath,
-          mimeType: mime,
+          mimeType: effectiveMime,
           sizeBytes: bytes.byteLength,
-          category: inferUploadCategory(mime),
+          category: inferUploadCategory(effectiveMime),
           storageProvider: 'imagekit',
         });
       }
@@ -883,41 +916,51 @@ app.post('/api/upload', requireAuth, async (c) => {
         url: formatBackendMediaUrl(`/uploads/public/${uniqueName}`, apiOrigin),
         filename: originalName,
         storedName: uniqueName,
-        mimeType: mime,
+        mimeType: effectiveMime,
         sizeBytes: bytes.byteLength,
-        category: inferUploadCategory(mime),
+        category: inferUploadCategory(effectiveMime),
         storageProvider: 'cloudflare-r2',
       });
     }
 
-    // Lesson audio prefers ImageKit private storage when configured;
-    // non-audio lesson media & writing attachments use optional Cloudflare R2.
+    // Lesson audio & writing attachments use ImageKit private storage when configured;
+    // optional Cloudflare R2 remains available only if explicitly configured later.
     const isLessonAudio =
       scope === 'lesson-media' &&
-      (ALLOWED_LESSON_AUDIO_EXTENSIONS.has(ext) || mime.startsWith('audio/'));
+      (ALLOWED_LESSON_AUDIO_EXTENSIONS.has(ext) || effectiveMime.startsWith('audio/'));
     const uploaded = await uploadOptionalStorageObject(c.env, {
       scope,
       bytes,
       uniqueName,
-      mimeType: mime,
+      mimeType: effectiveMime,
       isLessonAudio,
     });
+    const apiOrigin = resolveApiPublicOrigin(c);
     if (uploaded.storageProvider === 'imagekit') {
+      const resultUrl =
+        scope === 'writing-attachment' && uploaded.filePath
+          ? formatBackendMediaUrl(
+              `/api/private/writing-attachments/ik-${encodeURIComponent(
+                uploaded.filePath.replace(/^\/+/, '')
+              )}`,
+              apiOrigin
+            )
+          : uploaded.url;
       return c.json({
-        url: uploaded.url,
+        url: resultUrl,
         filename: originalName,
         storedName: uploaded.storedName || uniqueName,
         fileId: uploaded.fileId,
         filePath: uploaded.filePath,
-        mimeType: mime,
+        mimeType: effectiveMime,
         sizeBytes: bytes.byteLength,
-        category: 'audio',
+        category:
+          scope === 'writing-attachment' ? inferUploadCategory(effectiveMime) : 'audio',
         storageProvider: 'imagekit',
       });
     }
 
     const objectKey = uploaded.objectKey || `${scope === 'lesson-media' ? 'lessons' : 'writing-attachments'}/${uniqueName}`;
-    const apiOrigin = resolveApiPublicOrigin(c);
     const resultUrl =
       scope === 'lesson-media'
         ? `r2://${objectKey}`
@@ -930,9 +973,9 @@ app.post('/api/upload', requireAuth, async (c) => {
       url: resultUrl,
       filename: originalName,
       storedName: uniqueName,
-      mimeType: mime,
+      mimeType: effectiveMime,
       sizeBytes: bytes.byteLength,
-      category: inferUploadCategory(mime),
+      category: inferUploadCategory(effectiveMime),
       storageProvider: 'cloudflare-r2',
     });
   } catch (err) {
@@ -3006,15 +3049,19 @@ app.post('/api/admin/memberships/:subId/decision', requireAuth, async (c) => {
         ? body.rejectionReason.trim().slice(0, 400)
         : '';
 
-    const subDoc = await fsGetDoc<MembershipSubscription>(
+    const subDocMeta = await fsGetRawDocWithMeta(
       c.env,
       'membershipSubscriptions',
       subId,
       caller.idToken
     );
-    if (!subDoc) {
+    if (!subDocMeta) {
       return c.json({ error: 'Membership request not found.' }, 404);
     }
+    const subDoc = fromFirestoreDoc<MembershipSubscription>({
+      name: `membershipSubscriptions/${subId}`,
+      fields: subDocMeta.fields,
+    });
 
     if (subDoc.archived === true) {
       return c.json(
@@ -3075,7 +3122,18 @@ app.post('/api/admin/memberships/:subId/decision', requireAuth, async (c) => {
       });
     }
 
-    await fsCommit(c.env, plan.writes, caller.idToken);
+    let authMode: 'service-account' | 'caller-token' | undefined;
+    if (approve) {
+      await fsCommit(c.env, plan.writes, caller.idToken);
+    } else {
+      const subWrite = plan.writes.find(
+        (w) => w.collection === 'membershipSubscriptions' && w.docId === subId
+      );
+      if (subWrite && subDocMeta.updateTime) {
+        subWrite.currentUpdateTime = subDocMeta.updateTime;
+      }
+      authMode = await commitWorkerAdminMembershipWrites(c.env, caller, plan.writes);
+    }
 
     // Record manual approval tx ID in Durable Object so later automated callbacks detect duplicates
     let notificationResult: Awaited<ReturnType<typeof sendMembershipRenewalNotification>> | null =
@@ -3109,6 +3167,7 @@ app.post('/api/admin/memberships/:subId/decision', requireAuth, async (c) => {
       verifiedByUid: caller.uid,
       verifiedAt: nowIso,
       ...(notificationResult ? { notification: notificationResult } : {}),
+      ...(authMode ? { authMode } : {}),
     });
   } catch (err) {
     return errorResponse(c, err, 'Unable to process decision.');
@@ -4583,6 +4642,64 @@ app.get('/api/private/writing-attachments/:filename', requireAuth, async (c) => 
     }
     const filename = c.req.param('filename') || '';
     const ownerPrefix = `${caller.uid.slice(0, 12)}-`;
+
+    if (filename.startsWith('ik-')) {
+      const decodedPath = safeDecodeSegment(filename.slice(3));
+      if (
+        !decodedPath ||
+        decodedPath.includes('..') ||
+        decodedPath.includes('\\') ||
+        /^https?:\/\//i.test(decodedPath)
+      ) {
+        return c.json({ error: 'Invalid ImageKit attachment path.' }, 400);
+      }
+      const normalizedPath = `/${decodedPath.replace(/^\/+/, '')}`;
+      if (!normalizedPath.startsWith('/eclub4u/writing-attachments/')) {
+        return c.json({ error: 'Invalid writing attachment location.' }, 400);
+      }
+      const baseName = safeBasename(normalizedPath);
+      if (!baseName || !sanitizeStorageKeySegment(baseName)) {
+        return c.json({ error: 'Invalid attachment filename.' }, 400);
+      }
+      if (!membership.isTeacher && !membership.isAdmin && !baseName.startsWith(ownerPrefix)) {
+        return c.json({ error: 'You may only access your own writing attachments.' }, 403);
+      }
+      if (!isImageKitConfigured(c.env)) {
+        return c.json(
+          { error: 'ImageKit storage is not configured on this server.', code: 'STORAGE_DISABLED' },
+          503
+        );
+      }
+      const delivery = String(c.req.query('delivery') || '').trim().toLowerCase();
+      if (delivery === 'stream') {
+        const downloaded = await downloadPrivateImageKitFile(c.env, normalizedPath, {
+          allowedPrefix: '/eclub4u/writing-attachments/',
+          maxBytes: MAX_WRITING_ATTACHMENT_BYTES,
+          timeoutMs: 25_000,
+        });
+        const downloadExt = getLowerExt(baseName);
+        const safeDownloadName = baseName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'attachment';
+        const fallbackMime = ALLOWED_WRITING_ATTACHMENT_EXTENSIONS.has(downloadExt)
+          ? downloaded.contentType || 'application/octet-stream'
+          : 'application/octet-stream';
+        const bodyBytes = downloaded.bytes.slice();
+        return new Response(bodyBytes, {
+          status: 200,
+          headers: {
+            'Content-Type': fallbackMime,
+            'Content-Disposition': `attachment; filename="${safeDownloadName}"`,
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'private, no-store',
+          },
+        });
+      }
+      const signedUrl = await getSignedImageKitUrl(c.env, normalizedPath, 300);
+      return new Response(null, {
+        status: 302,
+        headers: { Location: signedUrl, 'Cache-Control': 'private, no-store' },
+      });
+    }
+
     if (
       !membership.isTeacher &&
       !membership.isAdmin &&
@@ -4629,6 +4746,7 @@ app.get('/api/private/writing-attachments/:filename', requireAuth, async (c) => 
 });
 
 registerPushRoutes(app);
+registerWritingTelegramRoutes(app);
 
 app.onError((err, c) => errorResponse(c, err, 'Request failed.'));
 app.notFound((c) => c.json({ error: 'API route not found.' }, 404));

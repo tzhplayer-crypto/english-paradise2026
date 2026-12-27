@@ -91,6 +91,7 @@ export async function uploadOptionalStorageObject(
     scope === 'avatar' ||
     scope === 'payment-qr' ||
     scope === 'public' ||
+    scope === 'writing-attachment' ||
     (scope === 'lesson-media' && Boolean(isLessonAudio));
 
   if (canTryImageKit) {
@@ -102,16 +103,26 @@ export async function uploadOptionalStorageObject(
       );
     }
     if (isImageKitConfigured(env)) {
+      const isPublicPdf = scope === 'public' && mimeType.toLowerCase() === 'application/pdf';
+      const isWritingAttachment = scope === 'writing-attachment';
       const folder =
         scope === 'payment-qr'
           ? '/eclub4u/payment-qr'
           : scope === 'avatar'
             ? '/eclub4u/avatars'
-            : scope === 'public'
-              ? '/eclub4u/public'
-              : '/eclub4u/lesson-audio';
-      const isPrivateFile = scope === 'lesson-media' && Boolean(isLessonAudio);
-      const tags = [scope === 'lesson-media' ? 'lesson-audio' : scope];
+            : isWritingAttachment
+              ? '/eclub4u/writing-attachments'
+              : isPublicPdf
+                ? '/eclub4u/documents'
+                : scope === 'public'
+                  ? '/eclub4u/public'
+                  : '/eclub4u/lesson-audio';
+      const isPrivateFile = isWritingAttachment || (scope === 'lesson-media' && Boolean(isLessonAudio));
+      const tags = isPublicPdf
+        ? ['public', 'pdf', 'cms-document']
+        : isWritingAttachment
+          ? ['writing-attachment']
+          : [scope === 'lesson-media' ? 'lesson-audio' : scope];
       try {
         const ikResult = await uploadBufferToImageKit(env, {
           bytes,
@@ -132,9 +143,11 @@ export async function uploadOptionalStorageObject(
         const label =
           scope === 'payment-qr'
             ? 'ImageKit payment QR upload failed'
-            : scope === 'lesson-media'
-              ? 'ImageKit lesson audio upload failed'
-              : 'ImageKit upload failed';
+            : scope === 'writing-attachment'
+              ? 'ImageKit writing attachment upload failed'
+              : scope === 'lesson-media'
+                ? 'ImageKit lesson audio upload failed'
+                : 'ImageKit upload failed';
         throw new HttpError(
           502,
           `${label}: ${sanitizeImageKitError(env, ikErr)}`,
@@ -148,7 +161,7 @@ export async function uploadOptionalStorageObject(
   if (!isR2Configured(env)) {
     throw new StorageDisabledError(
       scope === 'writing-attachment'
-        ? 'Writing file attachment storage is currently disabled (enable ImageKit or optional Cloudflare R2 later). You can still submit your written response without an attachment.'
+        ? 'Writing file attachment storage is currently disabled. Please configure ImageKit on the server. You can still submit your written response without an attachment.'
         : scope === 'lesson-media'
           ? 'Lesson media upload storage is currently disabled (configure ImageKit for audio or optional Cloudflare R2 for private files, or use YouTube/external HTTPS links).'
           : 'File upload storage is currently disabled (configure optional ImageKit or Cloudflare R2 to enable uploads, or use an existing external HTTPS URL).'

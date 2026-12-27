@@ -4,7 +4,10 @@ import path from 'path';
 export type ImageKitTargetFolder =
   | '/eclub4u/payment-qr'
   | '/eclub4u/lesson-audio'
-  | '/eclub4u/payment-proofs';
+  | '/eclub4u/payment-proofs'
+  | '/eclub4u/writing-attachments'
+  | '/eclub4u/documents'
+  | '/eclub4u/public';
 
 export interface ImageKitConfig {
   urlEndpoint: string;
@@ -244,7 +247,7 @@ export async function downloadPrivateImageKitFile(
   options?: { maxBytes?: number; timeoutMs?: number }
 ): Promise<{ bytes: Buffer; contentType: string; sizeBytes: number }> {
   const { config } = getImageKitClient();
-  const maxBytes = Math.max(1024, Math.min(10 * 1024 * 1024, options?.maxBytes ?? 5 * 1024 * 1024));
+  const maxBytes = Math.max(1024, Math.min(20 * 1024 * 1024, options?.maxBytes ?? 5 * 1024 * 1024));
   const timeoutMs = Math.max(1000, Math.min(30_000, options?.timeoutMs ?? 15_000));
 
   const signedUrl = getSignedImageKitUrl(filePath, 120);

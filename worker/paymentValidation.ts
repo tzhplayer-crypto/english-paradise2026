@@ -149,6 +149,208 @@ export function validatePaymentScreenshotBytes(
   };
 }
 
+export const MAX_PDF_BYTES = 20 * 1024 * 1024; // 20 MB
+
+export function validatePdfBytes(
+  bytes: Uint8Array,
+  originalName: string,
+  mimeType: string
+): { valid: true; normalizedMime: 'application/pdf' } | { valid: false; error: string } {
+  if (!bytes || bytes.byteLength === 0) {
+    return { valid: false, error: 'The selected PDF file is empty.' };
+  }
+  if (bytes.byteLength > MAX_PDF_BYTES) {
+    return { valid: false, error: 'PDF file exceeds the 20 MB maximum upload size limit.' };
+  }
+
+  const ext = getLowerExt(originalName || '');
+  const mime = (mimeType || '').toLowerCase();
+  if (ext !== '.pdf') {
+    return { valid: false, error: 'Only PDF files (.pdf) are allowed.' };
+  }
+  if (mime && mime !== 'application/pdf' && mime !== 'application/x-pdf' && mime !== 'application/octet-stream') {
+    return { valid: false, error: 'Invalid PDF MIME type. Please select a valid PDF document.' };
+  }
+
+  // Standard PDF header signature: %PDF-
+  const isPdfHeader =
+    bytes.length >= 5 &&
+    bytes[0] === 0x25 && // %
+    bytes[1] === 0x50 && // P
+    bytes[2] === 0x44 && // D
+    bytes[3] === 0x46 && // F
+    bytes[4] === 0x2d;   // -
+  if (!isPdfHeader) {
+    return { valid: false, error: 'The uploaded file is not a valid PDF document.' };
+  }
+
+  return { valid: true, normalizedMime: 'application/pdf' };
+}
+
+export const MAX_WRITING_ATTACHMENT_BYTES = 20 * 1024 * 1024; // 20 MB
+
+export const ALLOWED_WRITING_ATTACHMENT_EXTENSIONS = new Set([
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.gif',
+  '.txt',
+]);
+
+const EXT_TO_CANONICAL_MIME: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.txt': 'text/plain',
+};
+
+const ALLOWED_WRITING_MIMES = new Set([
+  'application/pdf',
+  'application/x-pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'text/plain',
+  'application/octet-stream',
+]);
+
+export function validateWritingAttachmentBytes(
+  bytes: Uint8Array,
+  originalName: string,
+  mimeType: string
+): { valid: true; ext: string; normalizedMime: string } | { valid: false; error: string } {
+  if (!bytes || bytes.byteLength === 0) {
+    return { valid: false, error: 'The selected attachment file is empty.' };
+  }
+  if (bytes.byteLength > MAX_WRITING_ATTACHMENT_BYTES) {
+    return {
+      valid: false,
+      error: 'Attachment exceeds the 20 MB maximum file size limit.',
+    };
+  }
+
+  const ext = getLowerExt(originalName || '');
+  if (!ALLOWED_WRITING_ATTACHMENT_EXTENSIONS.has(ext)) {
+    return {
+      valid: false,
+      error: 'Unsupported attachment format. Allowed: PDF, DOC, DOCX, TXT, JPG, PNG, WebP, or GIF.',
+    };
+  }
+
+  const rawMime = (mimeType || '').split(';')[0].trim().toLowerCase();
+  if (rawMime && !ALLOWED_WRITING_MIMES.has(rawMime)) {
+    return {
+      valid: false,
+      error: 'Invalid attachment file type. Allowed: PDF, DOC, DOCX, TXT, JPG, PNG, WebP, or GIF.',
+    };
+  }
+
+  if (ext === '.pdf') {
+    const pdfCheck = validatePdfBytes(bytes, originalName, rawMime);
+    if (!pdfCheck.valid) return pdfCheck;
+    return { valid: true, ext, normalizedMime: 'application/pdf' };
+  }
+
+  if (ext === '.docx') {
+    // OOXML (.docx) is a ZIP archive starting with PK\x03\x04
+    const isZip =
+      bytes.length >= 4 &&
+      bytes[0] === 0x50 &&
+      bytes[1] === 0x4b &&
+      bytes[2] === 0x03 &&
+      bytes[3] === 0x04;
+    if (!isZip) {
+      return { valid: false, error: 'The uploaded file is not a valid DOCX document.' };
+    }
+    return { valid: true, ext, normalizedMime: EXT_TO_CANONICAL_MIME[ext] };
+  }
+
+  if (ext === '.doc') {
+    // Legacy Word (.doc) is an OLE Compound Document starting with D0 CF 11 E0
+    const isOle =
+      bytes.length >= 4 &&
+      bytes[0] === 0xd0 &&
+      bytes[1] === 0xcf &&
+      bytes[2] === 0x11 &&
+      bytes[3] === 0xe0;
+    if (!isOle) {
+      return { valid: false, error: 'The uploaded file is not a valid DOC document.' };
+    }
+    return { valid: true, ext, normalizedMime: EXT_TO_CANONICAL_MIME[ext] };
+  }
+
+  if (ext === '.jpg' || ext === '.jpeg') {
+    const isJpeg = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    if (!isJpeg) return { valid: false, error: 'The uploaded file is not a valid JPG image.' };
+    return { valid: true, ext, normalizedMime: 'image/jpeg' };
+  }
+
+  if (ext === '.png') {
+    const isPng =
+      bytes.length >= 8 &&
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a;
+    if (!isPng) return { valid: false, error: 'The uploaded file is not a valid PNG image.' };
+    return { valid: true, ext, normalizedMime: 'image/png' };
+  }
+
+  if (ext === '.webp') {
+    const isWebp =
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50;
+    if (!isWebp) return { valid: false, error: 'The uploaded file is not a valid WebP image.' };
+    return { valid: true, ext, normalizedMime: 'image/webp' };
+  }
+
+  if (ext === '.gif') {
+    const isGif =
+      bytes.length >= 6 &&
+      bytes[0] === 0x47 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x38 &&
+      (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+      bytes[5] === 0x61;
+    if (!isGif) return { valid: false, error: 'The uploaded file is not a valid GIF image.' };
+    return { valid: true, ext, normalizedMime: 'image/gif' };
+  }
+
+  // .txt — reject binary payloads containing NUL bytes
+  const scanLen = Math.min(bytes.length, 4096);
+  for (let i = 0; i < scanLen; i += 1) {
+    if (bytes[i] === 0x00) {
+      return { valid: false, error: 'The uploaded text file contains invalid binary data.' };
+    }
+  }
+  return { valid: true, ext: '.txt', normalizedMime: 'text/plain' };
+}
+
 export function bytesToHex(bytes: Uint8Array): string {
   let out = '';
   for (let i = 0; i < bytes.length; i++) {

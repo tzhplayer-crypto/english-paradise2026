@@ -213,18 +213,23 @@ service cloud.firestore {
 
     function isValidWritingSubmission(data) {
       return data.keys().hasAll(['id', 'lessonId', 'lessonTitle', 'studentId', 'studentName', 'studentEmail', 'writingType', 'promptTitle', 'content', 'wordCount', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'lessonId', 'lessonTitle', 'studentId', 'studentName', 'studentEmail', 'writingType', 'promptTitle', 'content', 'wordCount', 'attachmentUrl', 'status', 'teacherFeedback', 'overallScore', 'rubricScores', 'reviewedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'lessonId', 'lessonTitle', 'studentId', 'userId', 'studentName', 'studentEmail', 'writingType', 'promptTitle', 'content', 'wordCount', 'attachmentUrl', 'attachmentFilename', 'attachmentMimeType', 'attachmentSizeBytes', 'attachmentStorageProvider', 'status', 'teacherFeedback', 'overallScore', 'rubricScores', 'reviewedBy', 'createdAt', 'updatedAt'])
         && isValidId(data.id)
         && isValidId(data.lessonId)
         && data.lessonTitle is string && data.lessonTitle.size() >= 1 && data.lessonTitle.size() <= 200
         && isValidId(data.studentId)
+        && (!('userId' in data) || (isValidId(data.userId) && data.userId == data.studentId))
         && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 120
         && data.studentEmail is string && data.studentEmail.size() >= 3 && data.studentEmail.size() <= 200
         && data.writingType is string && data.writingType.size() >= 1 && data.writingType.size() <= 80
         && data.promptTitle is string && data.promptTitle.size() >= 1 && data.promptTitle.size() <= 240
         && data.content is string && data.content.size() >= 1 && data.content.size() <= 20000
         && data.wordCount is number && data.wordCount >= 0 && data.wordCount <= 20000
-        && (!('attachmentUrl' in data) || (data.attachmentUrl is string && data.attachmentUrl.size() <= 500))
+        && (!('attachmentUrl' in data) || (data.attachmentUrl is string && data.attachmentUrl.size() <= 1000))
+        && (!('attachmentFilename' in data) || (data.attachmentFilename is string && data.attachmentFilename.size() <= 255))
+        && (!('attachmentMimeType' in data) || (data.attachmentMimeType is string && data.attachmentMimeType.size() <= 120))
+        && (!('attachmentSizeBytes' in data) || (data.attachmentSizeBytes is number && data.attachmentSizeBytes >= 0 && data.attachmentSizeBytes <= 26214400))
+        && (!('attachmentStorageProvider' in data) || data.attachmentStorageProvider in ['imagekit', 'cloudflare-r2', 'server-private'])
         && data.status in ['draft', 'submitted', 'reviewed', 'needs_revision']
         && (!('teacherFeedback' in data) || (data.teacherFeedback is string && data.teacherFeedback.size() <= 5000))
         && (!('overallScore' in data) || (data.overallScore is number && data.overallScore >= 0 && data.overallScore <= 100))
@@ -375,7 +380,12 @@ service cloud.firestore {
           'paymentOcrResult', 'paymentOcrError',
           'paymentOcrProcessedAt', 'paymentOcrMatchedEventId',
           'verifiedBy', 'verifiedByUid', 'verifiedAt',
-          'rejectionReason', 'status', 'createdAt', 'updatedAt'
+          'rejectionReason', 'idempotencyKey',
+          'archived', 'archivedAt', 'archivedBy', 'archivedByUid',
+          'restoredAt', 'restoredBy', 'restoredByUid',
+          'revocationStatus', 'revokedAt', 'revokedBy', 'revokedByUid',
+          'revocationReason', 'previousStatus',
+          'status', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
         && isValidId(data.userId)
@@ -436,6 +446,20 @@ service cloud.firestore {
         && (!('verifiedByUid' in data) || (data.verifiedByUid is string && data.verifiedByUid.size() <= 128))
         && (!('verifiedAt' in data) || (data.verifiedAt is string && data.verifiedAt.size() <= 64))
         && (!('rejectionReason' in data) || (data.rejectionReason is string && data.rejectionReason.size() <= 400))
+        && (!('idempotencyKey' in data) || (data.idempotencyKey is string && data.idempotencyKey.size() <= 80))
+        && (!('archived' in data) || data.archived is bool)
+        && (!('archivedAt' in data) || (data.archivedAt is string && data.archivedAt.size() <= 64))
+        && (!('archivedBy' in data) || (data.archivedBy is string && data.archivedBy.size() <= 200))
+        && (!('archivedByUid' in data) || (data.archivedByUid is string && data.archivedByUid.size() <= 128))
+        && (!('restoredAt' in data) || (data.restoredAt is string && data.restoredAt.size() <= 64))
+        && (!('restoredBy' in data) || (data.restoredBy is string && data.restoredBy.size() <= 200))
+        && (!('restoredByUid' in data) || (data.restoredByUid is string && data.restoredByUid.size() <= 128))
+        && (!('revocationStatus' in data) || data.revocationStatus in ['revoked'])
+        && (!('revokedAt' in data) || (data.revokedAt is string && data.revokedAt.size() <= 64))
+        && (!('revokedBy' in data) || (data.revokedBy is string && data.revokedBy.size() <= 200))
+        && (!('revokedByUid' in data) || (data.revokedByUid is string && data.revokedByUid.size() <= 128))
+        && (!('revocationReason' in data) || (data.revocationReason is string && data.revocationReason.size() <= 400))
+        && (!('previousStatus' in data) || data.previousStatus in ['pending_verification', 'verified', 'rejected', 'active', 'cancelled'])
         && data.status in ['pending_verification', 'verified', 'rejected', 'active', 'cancelled']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -745,14 +769,15 @@ service cloud.firestore {
       allow delete: if isValidId(lessonId) && isAdmin();
     }
 
-    // Writing LMS submissions (Approved member create/read own, Teacher/Admin review)
+    // Writing LMS submissions (Signed-in student create/read own, Teacher/Admin review)
     match /writingSubmissions/{submissionId} {
       allow get: if isValidId(submissionId) && isSignedIn() && (existing().studentId == request.auth.uid || isTeacher());
       allow list: if isSignedIn() && (existing().studentId == request.auth.uid || isTeacher());
       allow create: if isValidId(submissionId)
-        && isApprovedMember()
+        && isSignedIn()
         && isValidWritingSubmission(incoming())
         && incoming().studentId == request.auth.uid
+        && (!('userId' in incoming()) || incoming().userId == request.auth.uid)
         && incoming().status in ['draft', 'submitted']
         && !('teacherFeedback' in incoming())
         && !('overallScore' in incoming())
@@ -765,19 +790,26 @@ service cloud.firestore {
         && isValidWritingSubmission(incoming())
         && incoming().id == existing().id
         && incoming().studentId == existing().studentId
+        && (!('userId' in existing()) || ('userId' in incoming() && incoming().userId == existing().userId))
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
           isTeacher() ||
           (
-            isApprovedMember()
-            && existing().studentId == request.auth.uid
+            existing().studentId == request.auth.uid
             && existing().status in ['draft', 'needs_revision']
             && incoming().status in ['draft', 'submitted']
-            && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'wordCount', 'attachmentUrl', 'status', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['content', 'wordCount', 'attachmentUrl', 'attachmentFilename', 'attachmentMimeType', 'attachmentSizeBytes', 'attachmentStorageProvider', 'status', 'updatedAt'])
           )
         );
       allow delete: if isValidId(submissionId) && isAdmin();
+    }
+
+    // Server-written Telegram delivery logs for Writing Assignments (read-only for teachers/admins)
+    match /writingTelegramLogs/{logId} {
+      allow get: if isValidId(logId) && isTeacher();
+      allow list: if isTeacher();
+      allow create, update, delete: if false;
     }
 
     // Student learning progress & level test scores
