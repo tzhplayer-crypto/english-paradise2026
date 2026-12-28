@@ -30,7 +30,7 @@ import {
   uploadWritingAttachmentAsset,
   type WritingAttachmentUploadResult,
 } from '../utils/mediaUpload';
-import { resolveApiUrl, resolveMediaUrl } from '../utils/apiClient';
+import { apiFetch, resolveApiUrl, resolveMediaUrl } from '../utils/apiClient';
 import type { Lesson, LessonPreview, SkillModule, WritingSubmission } from '../types';
 
 const MODULE_META: Record<
@@ -338,7 +338,7 @@ export function ModulePage({
         !resolvedUrl.includes('delivery=')
           ? `${resolvedUrl}${resolvedUrl.includes('?') ? '&' : '?'}delivery=stream`
           : resolvedUrl;
-      const res = await fetch(fetchUrl, {
+      const res = await apiFetch(fetchUrl, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) {

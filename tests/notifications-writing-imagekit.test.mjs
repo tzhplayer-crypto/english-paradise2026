@@ -132,6 +132,9 @@ function makeMockDurableObject() {
           kv.set(body.key, body.value);
           return Response.json({ ok: true });
         }
+        if (url.pathname === '/device/check') {
+          return Response.json({ ok: true, allowed: true, hasAnySession: false, status: 'unenrolled' });
+        }
         return Response.json({ ok: true });
       },
     }),
@@ -153,7 +156,7 @@ function makeEnv(saPrivateKeyPem) {
     IMAGEKIT_URL_ENDPOINT: 'https://ik.imagekit.io/englishparadise',
     IMAGEKIT_PUBLIC_KEY: 'public_test_key_123',
     IMAGEKIT_PRIVATE_KEY: FAKE_IK_PRIVATE_KEY,
-    APP_STATE: makeMockDurableObject(),
+    CFO_STATE: makeMockDurableObject(),
   };
 }
 
@@ -554,7 +557,7 @@ test('Post-sign-in notification popup satisfies copy, EN/MY i18n, iOS PWA, denie
   assert.ok(en.includes("'pushPrompt.title': 'Stay Updated!'"));
   assert.ok(
     en.includes(
-      "'pushPrompt.description': 'Receive important updates about new lessons, writing feedback, membership status, and announcements.'"
+      "'pushPrompt.description': 'Enable notifications to receive important updates about your lessons, assignments, teacher feedback, and membership.'"
     )
   );
   assert.ok(en.includes("'pushPrompt.allowBtn': 'Allow Notifications'"));
@@ -569,7 +572,7 @@ test('Post-sign-in notification popup satisfies copy, EN/MY i18n, iOS PWA, denie
   assert.ok(my.includes("'pushPrompt.iosBody':"));
 
   // Popup logic contracts
-  assert.ok(modal.includes('ep_push_prompt_dismissed:'));
+  assert.ok(modal.includes('ep_push_prompt_dismissed_v1:'));
   assert.ok(modal.includes("env.permission === 'denied'"));
   assert.ok(modal.includes("env.permission === 'granted'"));
   assert.ok(modal.includes('env.requiresHomeScreenInstall'));

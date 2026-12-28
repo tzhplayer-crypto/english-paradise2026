@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Camera, Check, Loader2, Trash2, User } from 'lucide-react';
 import { timestampToMillis, useApp } from '../../context/AppContext';
 import { sanitizeDisplayUrl, uploadScopedFile, validateImageFile } from '../../utils/mediaUpload';
+import { ManageDevicesSection } from './ManageDevicesSection';
 import type { SkillModule } from '../../types';
 
 function formatReadableDate(raw: unknown): string {
@@ -406,6 +407,10 @@ export function StudentProfilePanel() {
           </div>
         </form>
       </section>
+
+      <div className="lg:col-span-12">
+        <ManageDevicesSection />
+      </div>
     </div>
   );
 }

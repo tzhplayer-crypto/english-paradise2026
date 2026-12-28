@@ -27,6 +27,7 @@ import {
   Send,
   Settings,
   ShieldCheck,
+  Smartphone,
   Trash2,
   Upload,
   Users,
@@ -38,6 +39,8 @@ import { useLanguage } from '../context/LanguageContext';
 import { LessonVideoPlayer } from '../components/LessonVideoPlayer';
 import { BrandLogo } from '../components/BrandLogo';
 import { AdminPushNotificationsPanel } from '../components/admin/AdminPushNotificationsPanel';
+import { AdminStudentDevicesModal } from '../components/admin/AdminStudentDevicesModal';
+import { PaymentAiRetryQueueCard } from '../components/admin/PaymentAiRetryQueueCard';
 import { SectionManagerPanel } from '../components/admin/SectionManagerPanel';
 import { BilingualContentEditorPanel } from '../components/admin/BilingualContentEditorPanel';
 import { NavigationManagerPanel } from '../components/admin/NavigationManagerPanel';
@@ -52,7 +55,7 @@ import {
   type UploadScope,
 } from '../utils/mediaUpload';
 import { parseVideoSource } from '../utils/youtube';
-import { isBackendProtectedApiUrl, resolveApiUrl } from '../utils/apiClient';
+import { apiFetch, isBackendProtectedApiUrl, resolveApiUrl } from '../utils/apiClient';
 import { auth } from '../firebase';
 import { resolveEffectiveExpiryMs } from '../utils/membershipExpiry';
 import type {
@@ -231,10 +234,10 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
     try {
       const token = await firebaseUser.getIdToken();
       const [statusRes, logsRes] = await Promise.all([
-        fetch(resolveApiUrl('/api/admin/writing/telegram-status'), {
+        apiFetch(resolveApiUrl('/api/admin/writing/telegram-status'), {
           headers: { Authorization: `Bearer ${token}` },
         }),
-        fetch(resolveApiUrl('/api/admin/writing/telegram-logs'), {
+        apiFetch(resolveApiUrl('/api/admin/writing/telegram-logs'), {
           headers: { Authorization: `Bearer ${token}` },
         }),
       ]);
@@ -277,7 +280,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
       setWritingTgActionMsg(null);
       try {
         const token = await firebaseUser.getIdToken();
-        const res = await fetch(resolveApiUrl('/api/admin/writing/telegram-retry'), {
+        const res = await apiFetch(resolveApiUrl('/api/admin/writing/telegram-retry'), {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${token}`,
@@ -380,6 +383,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
   } | null>(null);
   const [loadingScreenshot, setLoadingScreenshot] = useState(false);
   const [uploadingScreenshotSubId, setUploadingScreenshotSubId] = useState<string | null>(null);
+  const [selectedDevicesUser, setSelectedDevicesUser] = useState<UserProfile | null>(null);
 
   const showToast = (msg: string, tone: 'success' | 'error' = 'success') => {
     setToastTone(tone);
@@ -452,7 +456,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
         !resolvedUrl.includes('delivery=')
           ? `${resolvedUrl}${resolvedUrl.includes('?') ? '&' : '?'}delivery=stream`
           : resolvedUrl;
-      const res = await fetch(fetchUrl, {
+      const res = await apiFetch(fetchUrl, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) {
@@ -882,6 +886,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
           </div>
 
           {requestFilter !== 'archived' && <CfoAutoApprovalCard onToast={showToast} />}
+          {requestFilter !== 'archived' && <PaymentAiRetryQueueCard onToast={showToast} />}
 
           {requestFilter === 'archived' && (
             <div className="p-3 rounded-xl bg-[var(--theme-hover-bg)] border border-[var(--theme-border)] text-xs text-[var(--theme-text-secondary)] flex items-start gap-2">
@@ -2263,13 +2268,28 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                         rubric.coherence +
                         rubric.lexicalResource +
                         rubric.grammar;
-                      await reviewWritingSubmission(activeSub.id, {
-                        teacherFeedback,
-                        overallScore: total,
-                        rubricScores: rubric,
-                        status: reviewStatus,
-                      });
-                      showToast('Feedback published to student portal.');
+                      try {
+                        const result = await reviewWritingSubmission(activeSub.id, {
+                          teacherFeedback,
+                          overallScore: total,
+                          rubricScores: rubric,
+                          status: reviewStatus,
+                        });
+                        const notify = result?.notification;
+                        if (notify?.inAppCreated && (notify.pushSentCount || 0) > 0) {
+                          showToast('Feedback published. Student notified (in-app + push).');
+                        } else if (notify?.alreadySent) {
+                          showToast('Feedback updated. Notification was already sent for this review.');
+                        } else if (notify?.inAppCreated) {
+                          showToast('Feedback published and student notified in-app.');
+                        } else {
+                          showToast('Feedback published to student portal.');
+                        }
+                      } catch (err) {
+                        showToast(
+                          err instanceof Error ? err.message : 'Unable to save teacher feedback.'
+                        );
+                      }
                     }}
                     className="px-5 py-2.5 bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] text-xs font-semibold rounded-lg hover:opacity-90"
                   >
@@ -2477,20 +2497,31 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                     )}
                   </div>
                 </div>
+                <div className="pt-1 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDevicesUser(u)}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[var(--theme-border)] hover:bg-[var(--theme-hover-bg)] text-xs font-semibold text-[var(--theme-text-primary)] inline-flex items-center gap-1.5"
+                  >
+                    <Smartphone className="w-3.5 h-3.5" />
+                    <span>Devices</span>
+                  </button>
+                </div>
               </div>
             ))}
           </div>
 
           {/* Desktop/Tablet table view */}
           <div className="hidden md:block overflow-x-auto">
-            <table className="w-full text-left text-sm min-w-[680px]">
+            <table className="w-full text-left text-sm min-w-[740px]">
               <thead className="border-b border-[var(--theme-border)] text-xs text-[var(--theme-text-secondary)]">
                 <tr>
                   <th className="py-2.5 pr-4">Name</th>
                   <th className="py-2.5 pr-4">Email</th>
                   <th className="py-2.5 pr-4">Level</th>
                   <th className="py-2.5 pr-4">Membership Plan</th>
-                  <th className="py-2.5">Role</th>
+                  <th className="py-2.5 pr-4">Role</th>
+                  <th className="py-2.5 text-right">Devices</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--theme-border)]">
@@ -2516,7 +2547,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                         {formatExpiryMeta(u)}
                       </div>
                     </td>
-                    <td className="py-3">
+                    <td className="py-3 pr-4">
                       {u.uid === firebaseUser.uid && isAdmin ? (
                         <span className="inline-block px-2.5 py-1 text-xs font-semibold bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 rounded-lg">
                           Primary Admin
@@ -2539,11 +2570,27 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                         </select>
                       )}
                     </td>
+                    <td className="py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedDevicesUser(u)}
+                        className="min-h-[34px] px-3 py-1.5 rounded-lg border border-[var(--theme-border)] hover:bg-[var(--theme-hover-bg)] text-xs font-semibold text-[var(--theme-text-primary)] inline-flex items-center gap-1.5"
+                      >
+                        <Smartphone className="w-3.5 h-3.5" />
+                        <span>Devices</span>
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+
+          <AdminStudentDevicesModal
+            student={selectedDevicesUser}
+            onClose={() => setSelectedDevicesUser(null)}
+            onToast={showToast}
+          />
         </div>
         );
       })()}
@@ -3995,7 +4042,7 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
     setErrorMessage(null);
     try {
       const token = await firebaseUser.getIdToken();
-      const res = await fetch(resolveApiUrl('/api/admin/cfo/auto-approval'), {
+      const res = await apiFetch(resolveApiUrl('/api/admin/cfo/auto-approval'), {
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
@@ -4023,7 +4070,7 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
     setErrorMessage(null);
     try {
       const token = await firebaseUser.getIdToken();
-      const res = await fetch(resolveApiUrl('/api/admin/cfo/auto-approval'), {
+      const res = await apiFetch(resolveApiUrl('/api/admin/cfo/auto-approval'), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -4063,7 +4110,7 @@ function CfoAutoApprovalCard({ onToast }: { onToast: (msg: string) => void }) {
         mode === 'write'
           ? '/api/admin/cfo/firestore-write-diagnostic'
           : '/api/admin/cfo/firestore-diagnostic';
-      const res = await fetch(resolveApiUrl(endpoint), {
+      const res = await apiFetch(resolveApiUrl(endpoint), {
         method: mode === 'write' ? 'POST' : 'GET',
         headers: { Authorization: `Bearer ${token}` },
         cache: 'no-store',
@@ -4345,7 +4392,7 @@ function AdminIntegrationsStatusPanel() {
     setErrorMsg('');
     try {
       const token = await firebaseUser.getIdToken();
-      const res = await fetch(resolveApiUrl('/api/admin/integrations/status'), {
+      const res = await apiFetch(resolveApiUrl('/api/admin/integrations/status'), {
         headers: { Authorization: `Bearer ${token}` },
         cache: 'no-store',
       });

@@ -1,6 +1,6 @@
 import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
 import { auth, FIREBASE_STORAGE_BUCKET, storage } from '../firebase';
-import { resolveApiUrl, resolveMediaUrl } from './apiClient';
+import { apiFetch, resolveApiUrl, resolveMediaUrl } from './apiClient';
 
 export type UploadFolder = 'membership' | 'payment-proofs' | 'media';
 export type UploadScope =
@@ -269,7 +269,7 @@ export async function uploadScopedFile(
   fd.append('scope', scope);
   fd.append('file', file);
 
-  const res = await fetch(resolveApiUrl('/api/upload'), {
+  const res = await apiFetch(resolveApiUrl('/api/upload'), {
     method: 'POST',
     headers,
     body: fd,

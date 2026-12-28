@@ -58,6 +58,11 @@ export interface WorkerEnv {
   GEMINI_API_KEY?: string;
   GEMINI_OCR_AUTO_APPROVAL_ENABLED?: string;
   GEMINI_OCR_MODEL?: string;
+  // Payment AI Retry Queue configuration (optional non-secret vars)
+  PAYMENT_AI_RETRY_BACKOFF_MS?: string;
+  PAYMENT_AI_QUOTA_RETRY_MS?: string;
+  PAYMENT_AI_MAX_RETRIES?: string;
+  PAYMENT_AI_STUCK_LEASE_MS?: string;
   // Optional external S3-compatible R2 credentials (used for presigned redirect URLs when set)
   R2_ENABLED?: string;
   R2_ACCOUNT_ID?: string;
@@ -86,6 +91,8 @@ export interface VerifiedFirebaseCaller {
   email: string;
   emailVerified: boolean;
   signInProvider: string;
+  deviceSessionId?: string;
+  deviceAuthProvider?: string;
   name: string;
   idToken: string;
 }

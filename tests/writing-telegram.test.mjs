@@ -128,6 +128,7 @@ function makeMockDurableObject() {
           body = JSON.parse(init.body || '{}');
         }
         if (url.pathname === '/ratelimit/hit') return Response.json({ allowed: true });
+        if (url.pathname === '/device/check') return Response.json({ ok: true, allowed: true, hasAnySession: false, status: 'unenrolled' });
         if (url.pathname === '/lock/acquire') {
           if (locks.has(body.lockKey)) return Response.json({ acquired: false });
           locks.add(body.lockKey);

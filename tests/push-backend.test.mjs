@@ -137,6 +137,12 @@ function makeMockDurableObject() {
             headers: { 'Content-Type': 'application/json' },
           });
         }
+        if (url.pathname === '/device/check') {
+          return new Response(JSON.stringify({ ok: true, allowed: true, hasAnySession: false, status: 'unenrolled' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
         if (url.pathname === '/lock/acquire') {
           return new Response(JSON.stringify({ acquired: true }), {
             status: 200,
@@ -702,6 +708,388 @@ test('Subscription, per-device removal, and admin test-self invalid keypair guar
     const testSelfJson = await testSelfRes.json();
     assert.equal(testSelfJson.ok, false);
     assert.match(testSelfJson.error, /same keypair/i);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('Push subscription ownership, fail-closed reads, revoked reactivation, and cross-device isolation', async () => {
+  const kp = await generateVapidKeyPair();
+  const subKeysA = await generateSubscriberKeys();
+  const subKeysB = await generateSubscriberKeys();
+  const harness = await getMockFirebaseAuthHarness();
+  const docs = new Map();
+  const commits = [];
+  const origFetch = globalThis.fetch;
+
+  // Build a real RSA PKCS8 key for mocking FIREBASE_SERVICE_ACCOUNT_JSON token minting
+  const saRsa = await crypto.subtle.generateKey(
+    {
+      name: 'RSASSA-PKCS1-v1_5',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    true,
+    ['sign', 'verify']
+  );
+  const pkcs8Buf = new Uint8Array(await crypto.subtle.exportKey('pkcs8', saRsa.privateKey));
+  const pkcs8B64 = Buffer.from(pkcs8Buf).toString('base64').match(/.{1,64}/g).join('\n');
+  const serviceAccountJson = JSON.stringify({
+    type: 'service_account',
+    project_id: TEST_PROJECT_ID,
+    private_key: `-----BEGIN PRIVATE KEY-----\n${pkcs8B64}\n-----END PRIVATE KEY-----\n`,
+    client_email: `firebase-adminsdk@${TEST_PROJECT_ID}.iam.gserviceaccount.com`,
+    token_uri: 'https://oauth2.googleapis.com/token',
+  });
+
+  const DS_A1 = 'ds_test_device_a1_0001';
+  const DS_A2 = 'ds_test_device_a2_0002';
+  const DS_REVOKED = 'ds_test_revoked_0003';
+  const DS_B1 = 'ds_test_device_b1_0004';
+
+  // Track active/revoked device sessions in the mock DO
+  const sessionStates = new Map([
+    [`user_a:${DS_A1}`, { allowed: true, hasAnySession: true, status: 'active' }],
+    [`user_a:${DS_A2}`, { allowed: true, hasAnySession: true, status: 'active' }],
+    [`user_a:${DS_REVOKED}`, { allowed: false, hasAnySession: true, status: 'revoked', code: 'DEVICE_SESSION_REVOKED' }],
+    [`user_b:${DS_B1}`, { allowed: true, hasAnySession: true, status: 'active' }],
+  ]);
+
+  const makeDeviceAwareDo = () => ({
+    idFromName: (name) => name,
+    get: () => ({
+      fetch: async (req, init) => {
+        const url = new URL(typeof req === 'string' ? req : req.url);
+        const body =
+          req instanceof Request && req.method === 'POST'
+            ? await req.json().catch(() => ({}))
+            : init?.body
+              ? JSON.parse(String(init.body))
+              : {};
+        if (url.pathname === '/device/check') {
+          const state = sessionStates.get(`${body.userId}:${body.sessionId}`) || {
+            allowed: true,
+            hasAnySession: false,
+            status: 'unenrolled',
+          };
+          return new Response(JSON.stringify({ ok: true, ...state }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true, allowed: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    }),
+  });
+
+  let forceGetStatus = null;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input.url;
+    if (url.includes('robot/v1/metadata/jwk/securetoken@system.gserviceaccount.com')) {
+      return new Response(JSON.stringify(harness.jwksPayload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=3600' },
+      });
+    }
+    if (url === 'https://oauth2.googleapis.com/token') {
+      return new Response(
+        JSON.stringify({ access_token: 'mock_sa_access_token', expires_in: 3600 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('firestore.googleapis.com/v1/')) {
+      const method = (init.method || 'GET').toUpperCase();
+      if (url.includes(':commit') && method === 'POST') {
+        const body = JSON.parse(String(init.body || '{}'));
+        commits.push(body);
+        for (const w of body.writes || []) {
+          const name = w.update?.name || '';
+          const parts = name.split('/');
+          const col = parts[parts.length - 2];
+          const id = parts[parts.length - 1];
+          const key = `${col}/${id}`;
+          if (w.updateMask?.fieldPaths && docs.has(key)) {
+            const existing = { ...docs.get(key) };
+            for (const fp of w.updateMask.fieldPaths) {
+              if (w.update?.fields && fp in w.update.fields) {
+                existing[fp] = w.update.fields[fp];
+              }
+            }
+            docs.set(key, existing);
+          } else {
+            docs.set(key, { ...(w.update?.fields || {}) });
+          }
+        }
+        return new Response(JSON.stringify({ writeResults: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (method === 'GET') {
+        if (forceGetStatus !== null && url.includes('/pushSubscriptions/')) {
+          return new Response(JSON.stringify({ error: { status: 'FORCED_ERROR' } }), {
+            status: forceGetStatus,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const match = url.match(/\/documents\/([^/]+\/[^/?]+)/);
+        if (match && docs.has(match[1])) {
+          return new Response(
+            JSON.stringify({
+              name: `projects/${TEST_PROJECT_ID}/databases/db/documents/${match[1]}`,
+              fields: docs.get(match[1]),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ error: { status: 'NOT_FOUND' } }), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+    }
+    throw new Error(`Unexpected fetch in ownership test: ${url}`);
+  };
+
+  try {
+    const app = new Hono();
+    registerPushRoutes(app);
+
+    const tokenA = await harness.signIdToken({
+      uid: 'user_a',
+      email: 'a@example.com',
+      emailVerified: true,
+      signInProvider: 'google.com',
+    });
+    const tokenB = await harness.signIdToken({
+      uid: 'user_b',
+      email: 'b@example.com',
+      emailVerified: true,
+      signInProvider: 'google.com',
+    });
+
+    const baseEnv = {
+      ...makeEnv({
+        VAPID_PUBLIC_KEY: kp.publicKeyB64,
+        VAPID_PRIVATE_KEY: kp.privateKeyB64,
+        VAPID_SUBJECT: 'mailto:tzhplayer6@gmail.com',
+      }),
+      CFO_STATE: makeDeviceAwareDo(),
+    };
+    const saEnv = {
+      ...baseEnv,
+      FIREBASE_SERVICE_ACCOUNT_JSON: serviceAccountJson,
+    };
+
+    const endpoint = 'https://fcm.googleapis.com/fcm/send/shared-browser-endpoint';
+
+    // 1. User A subscribes on device DS_A1 (create write uses mustExist: false)
+    const createRes = await app.fetch(
+      makeReq('/api/push/subscribe', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+          'X-Device-Session-Id': DS_A1,
+        },
+        body: JSON.stringify({
+          subscription: { endpoint, keys: subKeysA },
+          platform: 'android',
+          browser: 'Chrome',
+          deviceLabel: 'Device A1',
+        }),
+      }),
+      saEnv
+    );
+    assert.equal(createRes.status, 200);
+    const { subscriptionId } = await createRes.json();
+    assert.equal(commits[0].writes[0].currentDocument?.exists, false);
+    assert.equal(docs.get(`pushSubscriptions/${subscriptionId}`).userId.stringValue, 'user_a');
+    assert.equal(docs.get(`pushSubscriptions/${subscriptionId}`).revokedByDeviceSession.booleanValue, false);
+    assert.equal(docs.get(`pushSubscriptions/${subscriptionId}`).deviceSessionId.stringValue, DS_A1);
+
+    // 2. Shared-browser account switch: User B tries to claim User A's endpoint WITH service account -> 409
+    const commitCountBeforeB = commits.length;
+    const crossSaRes = await app.fetch(
+      makeReq('/api/push/subscribe', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenB}`,
+          'Content-Type': 'application/json',
+          'X-Device-Session-Id': DS_B1,
+        },
+        body: JSON.stringify({
+          subscription: { endpoint, keys: subKeysB },
+          platform: 'android',
+        }),
+      }),
+      saEnv
+    );
+    assert.equal(crossSaRes.status, 409);
+    const crossSaJson = await crossSaRes.json();
+    assert.equal(crossSaJson.code, 'PUSH_SUBSCRIPTION_OWNED_BY_ANOTHER_ACCOUNT');
+    assert.equal(commits.length, commitCountBeforeB);
+    assert.equal(docs.get(`pushSubscriptions/${subscriptionId}`).userId.stringValue, 'user_a');
+    assert.equal(
+      docs.get(`pushSubscriptions/${subscriptionId}`).keys.mapValue.fields.p256dh.stringValue,
+      subKeysA.p256dh
+    );
+
+    // 3. Cross-account conflict WITHOUT service account -> 409 (and non-404 read error fails closed)
+    const crossNoSaRes = await app.fetch(
+      makeReq('/api/push/subscribe', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenB}`,
+          'Content-Type': 'application/json',
+          'X-Device-Session-Id': DS_B1,
+        },
+        body: JSON.stringify({
+          subscription: { endpoint, keys: subKeysB },
+          platform: 'android',
+        }),
+      }),
+      baseEnv
+    );
+    assert.equal(crossNoSaRes.status, 409);
+    assert.equal(commits.length, commitCountBeforeB);
+
+    forceGetStatus = 403;
+    const failClosed403 = await app.fetch(
+      makeReq('/api/push/subscribe', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenB}`,
+          'Content-Type': 'application/json',
+          'X-Device-Session-Id': DS_B1,
+        },
+        body: JSON.stringify({
+          subscription: { endpoint, keys: subKeysB },
+          platform: 'android',
+        }),
+      }),
+      baseEnv
+    );
+    assert.equal(failClosed403.status, 403);
+    assert.equal(commits.length, commitCountBeforeB);
+    forceGetStatus = 500;
+    const failClosed500 = await app.fetch(
+      makeReq('/api/push/subscribe', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+          'X-Device-Session-Id': DS_A1,
+        },
+        body: JSON.stringify({
+          subscription: { endpoint, keys: subKeysA },
+          platform: 'android',
+        }),
+      }),
+      baseEnv
+    );
+    assert.equal(failClosed500.status, 500);
+    assert.equal(commits.length, commitCountBeforeB);
+    forceGetStatus = null;
+
+    // 4. Active cross-device conflict: User A's second active device (DS_A2) cannot overwrite DS_A1's active sub
+    const crossDeviceRes = await app.fetch(
+      makeReq('/api/push/subscribe', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+          'X-Device-Session-Id': DS_A2,
+        },
+        body: JSON.stringify({
+          subscription: { endpoint, keys: subKeysB },
+          platform: 'android',
+        }),
+      }),
+      saEnv
+    );
+    assert.equal(crossDeviceRes.status, 409);
+    assert.equal((await crossDeviceRes.json()).code, 'DEVICE_SUBSCRIPTION_CONFLICT');
+    assert.equal(docs.get(`pushSubscriptions/${subscriptionId}`).deviceSessionId.stringValue, DS_A1);
+
+    // 5. Same-account same-device re-subscription succeeds and keeps userId immutable (not in updateMask)
+    const sameResub = await app.fetch(
+      makeReq('/api/push/subscribe', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+          'X-Device-Session-Id': DS_A1,
+        },
+        body: JSON.stringify({
+          subscription: { endpoint, keys: subKeysA },
+          platform: 'android',
+          deviceLabel: 'Device A1 Updated',
+        }),
+      }),
+      saEnv
+    );
+    assert.equal(sameResub.status, 200);
+    const updateWrite = commits[commits.length - 1].writes[0];
+    assert.ok(!updateWrite.updateMask.fieldPaths.includes('userId'));
+    assert.ok(updateWrite.updateMask.fieldPaths.includes('revokedByDeviceSession'));
+    assert.equal(docs.get(`pushSubscriptions/${subscriptionId}`).userId.stringValue, 'user_a');
+    assert.equal(docs.get(`pushSubscriptions/${subscriptionId}`).deviceLabel.stringValue, 'Device A1 Updated');
+
+    // 6. Revoked device session cannot reactivate or subscribe
+    const currentDoc = docs.get(`pushSubscriptions/${subscriptionId}`);
+    docs.set(`pushSubscriptions/${subscriptionId}`, {
+      ...currentDoc,
+      enabled: { booleanValue: false },
+      revokedByDeviceSession: { booleanValue: true },
+    });
+    const revokedCallerRes = await app.fetch(
+      makeReq('/api/push/subscribe', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+          'X-Device-Session-Id': DS_REVOKED,
+        },
+        body: JSON.stringify({
+          subscription: { endpoint, keys: subKeysA },
+          platform: 'android',
+        }),
+      }),
+      saEnv
+    );
+    assert.equal(revokedCallerRes.status, 401);
+    assert.equal((await revokedCallerRes.json()).code, 'DEVICE_SESSION_REVOKED');
+    assert.equal(docs.get(`pushSubscriptions/${subscriptionId}`).enabled.booleanValue, false);
+    assert.equal(docs.get(`pushSubscriptions/${subscriptionId}`).revokedByDeviceSession.booleanValue, true);
+
+    // 7. Legitimate new active device session (DS_A2) CAN reactivate the revoked subscription and clear revokedByDeviceSession
+    const reactivateRes = await app.fetch(
+      makeReq('/api/push/subscribe', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          'Content-Type': 'application/json',
+          'X-Device-Session-Id': DS_A2,
+        },
+        body: JSON.stringify({
+          subscription: { endpoint, keys: subKeysB },
+          platform: 'android',
+          deviceLabel: 'Device A2',
+        }),
+      }),
+      saEnv
+    );
+    assert.equal(reactivateRes.status, 200);
+    const reactivated = docs.get(`pushSubscriptions/${subscriptionId}`);
+    assert.equal(reactivated.userId.stringValue, 'user_a');
+    assert.equal(reactivated.enabled.booleanValue, true);
+    assert.equal(reactivated.revokedByDeviceSession.booleanValue, false);
+    assert.equal(reactivated.deviceSessionId.stringValue, DS_A2);
   } finally {
     globalThis.fetch = origFetch;
   }

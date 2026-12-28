@@ -38,6 +38,10 @@ export interface PaymentOcrResult {
   approved: boolean;
   reason: string;
   processedAt: string;
+  httpStatus?: number | null;
+  retryAfterHeader?: string | null;
+  providerErrorStatus?: string | null;
+  providerErrorMessage?: string | null;
 }
 
 export interface GeminiOcrConfig {
@@ -753,8 +757,80 @@ export async function verifyPaymentScreenshotCore(
 
     let activeModel = model;
     let lastHttpStatus: number | null = null;
+    let lastRetryAfterHeader: string | null = null;
+    let lastProviderErrorStatus: string | null = null;
+    let lastProviderErrorMessage: string | null = null;
     let lastError: unknown = null;
     let response: Response | null = null;
+
+    const extractProviderErrorMeta = async (
+      res: Response
+    ): Promise<{ status: string | null; message: string | null; retryAfter: string | null }> => {
+      const retryAfter = res.headers.get('retry-after')?.trim() || null;
+      let status: string | null = null;
+      let message: string | null = null;
+      try {
+        const body = (await res.json()) as {
+          error?: {
+            status?: string;
+            message?: string;
+            details?: Array<{
+              reason?: string;
+              violations?: Array<{ quotaMetric?: string; quotaId?: string; description?: string }>;
+            }>;
+          };
+        };
+        if (typeof body?.error?.status === 'string') {
+          status = body.error.status.trim().slice(0, 80);
+        }
+        const detailParts: string[] = [];
+        if (Array.isArray(body?.error?.details)) {
+          for (const d of body.error.details) {
+            if (typeof d?.reason === 'string' && d.reason.trim()) {
+              detailParts.push(d.reason.trim());
+            }
+            if (Array.isArray(d?.violations)) {
+              for (const v of d.violations) {
+                if (typeof v?.quotaId === 'string' && v.quotaId.trim()) {
+                  detailParts.push(v.quotaId.trim());
+                }
+                if (typeof v?.quotaMetric === 'string' && v.quotaMetric.trim()) {
+                  detailParts.push(v.quotaMetric.trim());
+                }
+              }
+            }
+          }
+        }
+        const rawMsg = [
+          typeof body?.error?.message === 'string' ? body.error.message.trim() : '',
+          detailParts.length > 0 ? `[${detailParts.slice(0, 4).join(', ')}]` : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        if (rawMsg) {
+          message = sanitizeOcrError(rawMsg, [apiKey]).slice(0, 260);
+        }
+      } catch {
+        // Non-JSON error response body
+      }
+      return { status, message, retryAfter };
+    };
+
+    const withErrorMeta = (
+      resObj: PaymentOcrResult,
+      meta: {
+        httpStatus?: number | null;
+        retryAfter?: string | null;
+        providerErrorStatus?: string | null;
+        providerErrorMessage?: string | null;
+      }
+    ): PaymentOcrResult => ({
+      ...resObj,
+      httpStatus: meta.httpStatus ?? null,
+      ...(meta.retryAfter ? { retryAfterHeader: meta.retryAfter } : {}),
+      ...(meta.providerErrorStatus ? { providerErrorStatus: meta.providerErrorStatus } : {}),
+      ...(meta.providerErrorMessage ? { providerErrorMessage: meta.providerErrorMessage } : {}),
+    });
 
     outer: for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
       const candidateModel = candidateModels[mIdx];
@@ -800,15 +876,27 @@ export async function verifyPaymentScreenshotCore(
           lastHttpStatus = res.status;
           activeModel = candidateModel;
           lastError = null;
+          const errMeta = await extractProviderErrorMeta(res);
+          lastRetryAfterHeader = errMeta.retryAfter;
+          lastProviderErrorStatus = errMeta.status;
+          lastProviderErrorMessage = errMeta.message;
 
           if (res.status === 429) {
             console.warn('[payment-ocr] Gemini request failed', {
               httpStatus: 429,
               model: candidateModel,
             });
-            return failedResult(
-              'Gemini API quota exceeded (HTTP 429). Manual review required.',
-              candidateModel
+            return withErrorMeta(
+              failedResult(
+                'Gemini API quota exceeded (HTTP 429). Manual review required.',
+                candidateModel
+              ),
+              {
+                httpStatus: 429,
+                retryAfter: errMeta.retryAfter,
+                providerErrorStatus: errMeta.status,
+                providerErrorMessage: errMeta.message,
+              }
             );
           }
 
@@ -826,15 +914,34 @@ export async function verifyPaymentScreenshotCore(
             attemptedModels: candidateModels,
           });
           if (res.status === 503) {
-            return failedResult(
-              'Gemini API is temporarily unavailable (HTTP 503). Manual review required.',
-              candidateModel
+            return withErrorMeta(
+              failedResult(
+                'Gemini API is temporarily unavailable (HTTP 503). Manual review required.',
+                candidateModel
+              ),
+              {
+                httpStatus: 503,
+                retryAfter: errMeta.retryAfter,
+                providerErrorStatus: errMeta.status,
+                providerErrorMessage: errMeta.message,
+              }
             );
           }
-          return failedResult(`Gemini API returned HTTP ${res.status}.`, candidateModel);
+          return withErrorMeta(
+            failedResult(`Gemini API returned HTTP ${res.status}.`, candidateModel),
+            {
+              httpStatus: res.status,
+              retryAfter: errMeta.retryAfter,
+              providerErrorStatus: errMeta.status,
+              providerErrorMessage: errMeta.message,
+            }
+          );
         } catch (fetchErr) {
           lastError = fetchErr;
           lastHttpStatus = null;
+          lastRetryAfterHeader = null;
+          lastProviderErrorStatus = null;
+          lastProviderErrorMessage = sanitizeOcrError(fetchErr, [apiKey]).slice(0, 220);
           activeModel = candidateModel;
           if (attempt + 1 < maxAttempts && deadlineMs - Date.now() > 2500) {
             continue;
@@ -855,12 +962,28 @@ export async function verifyPaymentScreenshotCore(
           attemptedModels: candidateModels,
         });
         if (lastHttpStatus === 503) {
-          return failedResult(
-            'Gemini API is temporarily unavailable (HTTP 503). Manual review required.',
-            activeModel
+          return withErrorMeta(
+            failedResult(
+              'Gemini API is temporarily unavailable (HTTP 503). Manual review required.',
+              activeModel
+            ),
+            {
+              httpStatus: 503,
+              retryAfter: lastRetryAfterHeader,
+              providerErrorStatus: lastProviderErrorStatus,
+              providerErrorMessage: lastProviderErrorMessage,
+            }
           );
         }
-        return failedResult(`Gemini API returned HTTP ${lastHttpStatus}.`, activeModel);
+        return withErrorMeta(
+          failedResult(`Gemini API returned HTTP ${lastHttpStatus}.`, activeModel),
+          {
+            httpStatus: lastHttpStatus,
+            retryAfter: lastRetryAfterHeader,
+            providerErrorStatus: lastProviderErrorStatus,
+            providerErrorMessage: lastProviderErrorMessage,
+          }
+        );
       }
       throw lastError ?? new Error('OCR processing failed.');
     }
@@ -902,11 +1025,17 @@ export async function verifyPaymentScreenshotCore(
       model,
       error: safeMsg,
     });
-    return failedResult(
-      /timed\s*out|timeout|abort/i.test(safeMsg)
-        ? 'Gemini OCR request timed out. Manual review required.'
-        : 'OCR processing failed.',
-      model
-    );
+    const isTimeout = /timed\s*out|timeout|abort/i.test(safeMsg);
+    return {
+      ...failedResult(
+        isTimeout
+          ? 'Gemini OCR request timed out. Manual review required.'
+          : 'OCR processing failed.',
+        model
+      ),
+      httpStatus: null,
+      providerErrorStatus: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+      providerErrorMessage: safeMsg.slice(0, 220),
+    };
   }
 }

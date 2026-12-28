@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, Bell, CheckCircle2, Loader2, Share, X } from 'lucide-react';
+import { auth } from '../firebase';
 import { useApp } from '../context/AppContext';
 import { useLanguage } from '../context/LanguageContext';
 import {
+  canSilentlySyncPushForUser,
   computeEndpointHashId,
   detectPushEnvironment,
   fetchPushPublicConfig,
@@ -14,26 +16,26 @@ import {
 
 type PromptView = 'prompt' | 'ios_install' | 'success' | 'denied' | 'error';
 
-const SESSION_DISMISS_PREFIX = 'ep_push_prompt_dismissed:';
+export const PUSH_PROMPT_DISMISS_PREFIX = 'ep_push_prompt_dismissed_v1:';
 
-function isDismissedThisSession(uid: string): boolean {
+export function isPushPromptDismissed(uid: string): boolean {
   try {
-    return window.sessionStorage.getItem(`${SESSION_DISMISS_PREFIX}${uid}`) === '1';
+    return window.localStorage.getItem(`${PUSH_PROMPT_DISMISS_PREFIX}${uid}`) === '1';
   } catch {
     return false;
   }
 }
 
-function markDismissedThisSession(uid: string): void {
+export function markPushPromptDismissed(uid: string): void {
   try {
-    window.sessionStorage.setItem(`${SESSION_DISMISS_PREFIX}${uid}`, '1');
+    window.localStorage.setItem(`${PUSH_PROMPT_DISMISS_PREFIX}${uid}`, '1');
   } catch {
     // Non-fatal in private browsing contexts
   }
 }
 
 export function PushPromptModal() {
-  const { firebaseUser, authReady, authModalOpen, startupProgress } = useApp();
+  const { firebaseUser, authReady, authModalOpen, startupProgress, deviceLimitState, navigate } = useApp();
   const { t } = useLanguage();
 
   const [open, setOpen] = useState(false);
@@ -62,14 +64,14 @@ export function PushPromptModal() {
       return;
     }
 
-    // Wait until splash screen and auth modal are out of the way
-    if (authModalOpen || !startupProgress.isReady) {
+    // Wait until splash screen, auth modal, and device-limit gate are out of the way
+    if (authModalOpen || !startupProgress.isReady || deviceLimitState?.exceeded) {
       return;
     }
 
     const uid = firebaseUser.uid;
     if (checkedUidRef.current === uid) return;
-    if (isDismissedThisSession(uid)) {
+    if (isPushPromptDismissed(uid)) {
       checkedUidRef.current = uid;
       return;
     }
@@ -82,6 +84,9 @@ export function PushPromptModal() {
         // Skip automatically on preview hosts or browsers where notifications are already denied
         if (env.isPreviewHost || env.permission === 'denied') {
           checkedUidRef.current = uid;
+          if (env.permission === 'denied') {
+            markPushPromptDismissed(uid);
+          }
           return;
         }
 
@@ -123,10 +128,10 @@ export function PushPromptModal() {
           localId && devices.some((d) => d.id === localId && d.enabled)
         );
 
-        // Already granted: silently repair/sync expired or missing subscription; never prompt again
+        // Already granted: silently repair/sync ONLY if this browser subscription belongs to this user
         if (env.permission === 'granted') {
           checkedUidRef.current = uid;
-          if (!localSub || !syncedOnBackend) {
+          if ((!localSub || !syncedOnBackend) && canSilentlySyncPushForUser(uid)) {
             await syncSubscriptionWithBackend(cfg.vapidPublicKey).catch(() => null);
           }
           return;
@@ -149,7 +154,7 @@ export function PushPromptModal() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [authModalOpen, authReady, firebaseUser, startupProgress.isReady]);
+  }, [authModalOpen, authReady, deviceLimitState?.exceeded, firebaseUser, startupProgress.isReady]);
 
   const handleDismiss = () => {
     if (autoCloseTimerRef.current !== null) {
@@ -157,31 +162,34 @@ export function PushPromptModal() {
       autoCloseTimerRef.current = null;
     }
     if (firebaseUser) {
-      markDismissedThisSession(firebaseUser.uid);
+      markPushPromptDismissed(firebaseUser.uid);
     }
     setOpen(false);
   };
 
   const handleAllowNotifications = async () => {
     if (busy || !vapidPublicKey) return;
+    const targetUid = firebaseUser?.uid || '';
     setBusy(true);
     setErrorMsg('');
     try {
       await subscribeCurrentDevice(vapidPublicKey);
+      if (auth.currentUser?.uid !== targetUid) return;
       setView('success');
-      if (firebaseUser) {
-        markDismissedThisSession(firebaseUser.uid);
+      if (targetUid) {
+        markPushPromptDismissed(targetUid);
       }
       autoCloseTimerRef.current = window.setTimeout(() => {
         setOpen(false);
       }, 2400);
     } catch (err) {
+      if (auth.currentUser?.uid !== targetUid) return;
       const latestPermission =
         typeof Notification !== 'undefined' ? Notification.permission : 'default';
       if (latestPermission === 'denied') {
         setView('denied');
-        if (firebaseUser) {
-          markDismissedThisSession(firebaseUser.uid);
+        if (targetUid) {
+          markPushPromptDismissed(targetUid);
         }
       } else {
         setErrorMsg(
@@ -331,11 +339,21 @@ export function PushPromptModal() {
                 {t('pushPrompt.deniedBody')}
               </p>
             </div>
-            <div className="pt-1">
+            <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  handleDismiss();
+                  navigate({ name: 'portal', tab: 'notifications' });
+                }}
+                className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] text-sm font-semibold hover:opacity-90"
+              >
+                {t('pushPrompt.openSettingsBtn')}
+              </button>
               <button
                 type="button"
                 onClick={handleDismiss}
-                className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-[var(--theme-border)] text-sm font-semibold text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)]"
+                className="sm:w-auto min-h-[44px] px-4 py-2.5 rounded-xl border border-[var(--theme-border)] text-sm font-semibold text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)]"
               >
                 {t('pushPrompt.gotItBtn')}
               </button>

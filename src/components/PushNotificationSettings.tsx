@@ -11,6 +11,7 @@ import {
 import { useApp } from '../context/AppContext';
 import { useLanguage } from '../context/LanguageContext';
 import {
+  canSilentlySyncPushForUser,
   computeEndpointHashId,
   DEFAULT_PUSH_CATEGORY_PREFS,
   detectPushEnvironment,
@@ -82,7 +83,8 @@ export function PushNotificationSettings() {
             env.permission === 'granted' &&
             localSub &&
             !syncedOnBackend &&
-            !prefRes?.firestoreError
+            !prefRes?.firestoreError &&
+            canSilentlySyncPushForUser(firebaseUser.uid)
           ) {
             const synced = await syncSubscriptionWithBackend(cfg.vapidPublicKey).catch(() => null);
             if (active && synced) {

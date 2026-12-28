@@ -15,6 +15,8 @@ import {
 } from './writingTelegram.ts';
 import type { WritingSubmissionForTelegram } from '../server/writingTelegram.ts';
 
+import { enforceDeviceSessionForRequest } from './deviceSessionRoutes.ts';
+
 type WritingTgHonoEnv = {
   Bindings: WorkerEnv;
   Variables: { verifiedCaller: VerifiedFirebaseCaller };
@@ -22,13 +24,28 @@ type WritingTgHonoEnv = {
 type WritingTgContext = Context<WritingTgHonoEnv>;
 
 async function requireCaller(c: WritingTgContext): Promise<VerifiedFirebaseCaller> {
-  return verifyBearerHeader(c.req.header('Authorization'), c.env);
+  const caller = await verifyBearerHeader(c.req.header('Authorization'), c.env);
+  const check = await enforceDeviceSessionForRequest(
+    c.env,
+    caller.uid,
+    c.req.header('X-Device-Session-Id'),
+    caller.deviceSessionId,
+    { failClosed: true }
+  );
+  if (!check.ok) {
+    throw new HttpError(check.status, check.error, check.code);
+  }
+  return caller;
 }
 
 function safeError(c: WritingTgContext, err: unknown, fallback: string) {
   const status = err instanceof HttpError ? err.status : 500;
   const message = err instanceof HttpError ? err.message : fallback;
-  return c.json({ error: message }, status as 400 | 401 | 403 | 404 | 429 | 500);
+  const code = err instanceof HttpError ? err.code : undefined;
+  return c.json(
+    { error: message, ...(code ? { code } : {}) },
+    status as 400 | 401 | 403 | 404 | 429 | 500 | 503
+  );
 }
 
 export function registerWritingTelegramRoutes(app: Hono<WritingTgHonoEnv>) {

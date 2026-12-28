@@ -189,3 +189,145 @@ export async function saveSyncedAutoApprovalStateToStore(
     updatedAt: record.updatedAt,
   });
 }
+
+// --- Atomic Device Session Management (Max 2 Devices Per Account) ---
+
+export interface StoredDeviceSession {
+  deviceSessionId: string;
+  userId: string;
+  deviceName: string;
+  deviceType: string;
+  browserName: string;
+  status: 'active' | 'revoked' | 'logged_out';
+  pushSubscriptionId: string | null;
+  createdAt: string;
+  lastActiveAt: string;
+  revokedAt: string | null;
+}
+
+export interface DeviceLimitSummaryItem {
+  deviceName: string;
+  deviceType: string;
+  browserName: string;
+  lastActiveAt: string;
+}
+
+export async function registerDeviceSessionAtomic(
+  env: WorkerEnv,
+  params: {
+    userId: string;
+    sessionId: string;
+    deviceName: string;
+    deviceType: string;
+    browserName: string;
+    pushSubscriptionId?: string | null;
+  }
+): Promise<
+  | { ok: true; session: StoredDeviceSession; reused: boolean }
+  | {
+      ok: false;
+      status: number;
+      code: string;
+      error: string;
+      maxDevices?: number;
+      activeDevices?: DeviceLimitSummaryItem[];
+    }
+> {
+  const { status, data } = await callDo<{
+    ok?: boolean;
+    session?: StoredDeviceSession;
+    reused?: boolean;
+    code?: string;
+    error?: string;
+    maxDevices?: number;
+    activeDevices?: DeviceLimitSummaryItem[];
+  }>(env, '/device/register', params);
+  if (status >= 400 || !data.ok || !data.session) {
+    return {
+      ok: false,
+      status,
+      code: data.code || 'DEVICE_SESSION_ERROR',
+      error: data.error || 'Unable to register device session.',
+      maxDevices: data.maxDevices,
+      activeDevices: data.activeDevices,
+    };
+  }
+  return { ok: true, session: data.session, reused: Boolean(data.reused) };
+}
+
+export async function checkDeviceSessionAtomic(
+  env: WorkerEnv,
+  userId: string,
+  sessionId?: string | null
+): Promise<{
+  allowed: boolean;
+  hasAnySession: boolean;
+  status: string;
+  code?: string;
+}> {
+  const { status, data } = await callDo<{
+    allowed?: boolean;
+    hasAnySession?: boolean;
+    status?: string;
+    code?: string;
+  }>(env, '/device/check', { userId, sessionId: sessionId || '' });
+  if (status >= 400 || typeof data.allowed !== 'boolean') {
+    throw new Error(`Device session check unavailable (status ${status}).`);
+  }
+  return {
+    allowed: data.allowed,
+    hasAnySession: Boolean(data.hasAnySession),
+    status: data.status || 'unknown',
+    code: data.code,
+  };
+}
+
+export async function heartbeatDeviceSessionAtomic(
+  env: WorkerEnv,
+  params: { userId: string; sessionId: string; pushSubscriptionId?: string | null }
+): Promise<{ ok: boolean; status: number; code?: string; session?: StoredDeviceSession }> {
+  const { status, data } = await callDo<{
+    ok?: boolean;
+    code?: string;
+    session?: StoredDeviceSession;
+  }>(env, '/device/heartbeat', params);
+  return { ok: Boolean(data.ok), status, code: data.code, session: data.session };
+}
+
+export async function listDeviceSessionsAtomic(
+  env: WorkerEnv,
+  userId: string,
+  options?: { includeInactive?: boolean }
+): Promise<{ maxDevices: number; sessions: StoredDeviceSession[] }> {
+  const payload = options?.includeInactive
+    ? { userId, includeInactive: true }
+    : { userId };
+  const { data } = await callDo<{
+    maxDevices?: number;
+    sessions?: StoredDeviceSession[];
+  }>(env, '/device/list', payload);
+  return {
+    maxDevices: Number(data.maxDevices || 2),
+    sessions: Array.isArray(data.sessions) ? data.sessions : [],
+  };
+}
+
+export async function revokeDeviceSessionAtomic(
+  env: WorkerEnv,
+  params: { userId: string; targetSessionId: string; actorSessionId?: string }
+): Promise<{ ok: boolean; status: number; session?: StoredDeviceSession; error?: string }> {
+  const { status, data } = await callDo<{
+    ok?: boolean;
+    session?: StoredDeviceSession;
+    error?: string;
+  }>(env, '/device/revoke', params);
+  return { ok: Boolean(data.ok), status, session: data.session, error: data.error };
+}
+
+export async function logoutDeviceSessionAtomic(
+  env: WorkerEnv,
+  params: { userId: string; sessionId: string }
+): Promise<void> {
+  await callDo(env, '/device/logout', params);
+}
+

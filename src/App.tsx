@@ -4,7 +4,7 @@ import { LanguageProvider, useLanguage } from './context/LanguageContext';
 import { AppProvider, useApp } from './context/AppContext';
 import { isBurmeseCmsDoc } from './i18n/burmeseCms';
 import { normalizeCustomPageSlug } from './utils/pageRegistry';
-import { resolveApiUrl } from './utils/apiClient';
+import { apiFetch, getDeviceSessionHeaders, resolveApiUrl } from './utils/apiClient';
 import { Navbar, resolveNavTarget } from './components/Navbar';
 import { Footer } from './components/Footer';
 import { AuthModal } from './components/AuthModal';
@@ -19,8 +19,13 @@ import { StudentPortalPage } from './pages/StudentPortalPage';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { VisualWebsiteEditor } from './editor/VisualWebsiteEditor';
 
-import { fetchPushPublicConfig, syncSubscriptionWithBackend } from './utils/webPushClient';
+import {
+  canSilentlySyncPushForUser,
+  fetchPushPublicConfig,
+  syncSubscriptionWithBackend,
+} from './utils/webPushClient';
 import { PushPromptModal } from './components/PushPromptModal';
+import { DeviceLimitModal } from './components/DeviceLimitModal';
 import { SplashScreen } from './components/SplashScreen';
 
 function AppShell() {
@@ -33,6 +38,8 @@ function AppShell() {
     startupProgress,
     retryStartup,
     continueOfflineStartup,
+    deviceRevokedNotice,
+    clearDeviceRevokedNotice,
   } = useApp();
   const { language } = useLanguage();
 
@@ -43,11 +50,12 @@ function AppShell() {
       .getIdToken()
       .then((token) => {
         if (cancelled || !token) return null;
-        return fetch(resolveApiUrl('/api/push/language'), {
+        return apiFetch(resolveApiUrl('/api/push/language'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
+            ...getDeviceSessionHeaders(firebaseUser.uid),
           },
           body: JSON.stringify({ language }),
         });
@@ -74,7 +82,11 @@ function AppShell() {
         return;
       }
 
-      if (data.type === 'PUSH_SUBSCRIPTION_CHANGE' && firebaseUser) {
+      if (
+        data.type === 'PUSH_SUBSCRIPTION_CHANGE' &&
+        firebaseUser &&
+        canSilentlySyncPushForUser(firebaseUser.uid)
+      ) {
         void fetchPushPublicConfig()
           .then((cfg) => {
             if (cfg.configured && cfg.vapidPublicKey) {
@@ -178,12 +190,25 @@ function AppShell() {
   return (
     <>
       <div className="min-h-screen flex flex-col bg-[var(--theme-page-bg)] text-[var(--theme-text-primary)] overflow-x-clip transition-colors duration-150">
+        {deviceRevokedNotice && (
+          <div className="bg-amber-600 text-white px-4 py-2.5 text-xs font-medium flex items-center justify-center gap-3">
+            <span>{deviceRevokedNotice}</span>
+            <button
+              type="button"
+              onClick={clearDeviceRevokedNotice}
+              className="underline font-semibold hover:opacity-85 shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         <Navbar />
         <div className="flex-1 min-w-0">{renderPage()}</div>
         <Footer />
         <AuthModal />
         <PaymentSubmissionModal />
         <PushPromptModal />
+        <DeviceLimitModal />
       </div>
       {splashOverlay}
     </>

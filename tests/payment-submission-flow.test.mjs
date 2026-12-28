@@ -166,6 +166,9 @@ function makeMockDurableObject() {
           txClaims.delete(body.txId);
           return Response.json({ ok: true });
         }
+        if (url.pathname === '/device/check') {
+          return Response.json({ ok: true, allowed: true, hasAnySession: false, status: 'unenrolled' });
+        }
         return Response.json({ ok: true });
       },
     }),

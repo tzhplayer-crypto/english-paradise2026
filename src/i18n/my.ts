@@ -380,7 +380,7 @@ export const MY_MESSAGES: Record<TranslationKey, string> = {
 
   // Post-Sign-In Notification Prompt
   'pushPrompt.title': 'နောက်ဆုံးရ သတင်းများကို ရယူပါ!',
-  'pushPrompt.description': 'သင်ခန်းစာအသစ်များ၊ Writing စစ်ဆေးချက်များ၊ အသင်းဝင်အခြေအနေနှင့် အရေးကြီး ကြေညာချက်များကို အချိန်မီ လက်ခံရယူပါ။',
+  'pushPrompt.description': 'သင်ခန်းစာများ၊ လေ့ကျင့်ခန်းများ၊ ဆရာ၏ စစ်ဆေးချက်များနှင့် အသင်းဝင်အခြေအနေဆိုင်ရာ အရေးကြီး အသိပေးချက်များကို လက်ခံရယူရန် အသိပေးချက်များကို ဖွင့်ထားပါ။',
   'pushPrompt.allowBtn': 'အသိပေးချက်များ ခွင့်ပြုရန်',
   'pushPrompt.allowingBtn': 'ဖွင့်နေပါသည်...',
   'pushPrompt.maybeLaterBtn': 'နောက်မှ ပြုလုပ်မည်',
@@ -389,12 +389,28 @@ export const MY_MESSAGES: Record<TranslationKey, string> = {
   'pushPrompt.doneBtn': 'ပြီးပြီ',
   'pushPrompt.deniedTitle': 'အသိပေးချက်များ ပိတ်ပင်ထားပါသည်',
   'pushPrompt.deniedBody': 'နောင်တွင် ပြန်ဖွင့်လိုပါက သင်၏ Browser သို့မဟုတ် စက်ပစ္စည်း Settings တွင် English Paradise အတွက် Notifications ကို Allow ပြုလုပ်ပြီး စာမျက်နှာကို ပြန်လည်ဖွင့်ပါ။',
+  'pushPrompt.openSettingsBtn': 'အသိပေးချက် Settings',
   'pushPrompt.iosTitle': 'iPhone နှင့် iPad တွင် အသိပေးချက် ဖွင့်နည်း',
   'pushPrompt.iosBody': 'iPhone နှင့် iPad တွင် Share ကိုနှိပ်ပြီး Add to Home Screen ရွေးချယ်ပါ။ ထို့နောက် Home Screen မှ English Paradise ကို ဖွင့်ပြီး အသိပေးချက်များ ဖွင့်နိုင်ပါသည်။',
   'pushPrompt.gotItBtn': 'နားလည်ပါပြီ',
   'pushPrompt.closeAria': 'အသိပေးချက် ပေါ့ပ်အပ်ပိတ်ရန်',
   'pushPrompt.retryBtn': 'ပြန်လည်ကြိုးစားရန်',
   'pushPrompt.genericError': 'ယခုအချိန်တွင် အသိပေးချက်များကို ဖွင့်၍မရသေးပါ။ ထပ်မံကြိုးစားပါ သို့မဟုတ် Student Portal မှတစ်ဆင့် ဖွင့်ပါ။',
+
+  // Security & Device Management
+  'devices.sectionTitle': 'လုံခြုံရေးနှင့် စက်ပစ္စည်းများ စီမံခန့်ခွဲရန်',
+  'devices.sectionSubtitle': 'သင်၏ English Paradise အကောင့်တွင် တစ်ပြိုင်နက် စက်ပစ္စည်း (၂) လုံးအထိသာ ဝင်ရောက်အသုံးပြုနိုင်ပါသည်။',
+  'devices.currentBadge': 'ယခုအသုံးပြုနေသောစက်',
+  'devices.signOutBtn': 'ထွက်ရန်',
+  'devices.confirmTitle': 'ဤစက်မှ အကောင့်ထွက်မည်လား?',
+  'devices.confirmBody': 'ဤစက်သည် ချက်ချင်း အကောင့်ထွက်သွားမည်ဖြစ်ပြီး ပြန်လည်အသုံးပြုလိုပါက ထပ်မံဝင်ရောက်ရပါမည်။',
+  'devices.confirmBtn': 'ထွက်မည်',
+  'devices.cancelBtn': 'မလုပ်တော့ပါ',
+  'devices.limitTitle': 'စက်ပစ္စည်း ကန့်သတ်ချက် ပြည့်သွားပါပြီ',
+  'devices.limitBody': 'သင်၏ အကောင့်ကို အခြားစက် (၂) လုံးတွင် ဝင်ရောက်ထားပြီးဖြစ်ပါသည်။ ဤစက်တွင် အသုံးပြုရန် ရှိပြီးသား စက်တစ်လုံးမှ အရင်ထွက်ပေးပါ။',
+  'devices.limitSignOutBtn': 'ဤစက်မှ ထွက်ရန်',
+  'devices.limitRetryBtn': 'ပြန်လည်စစ်ဆေးရန်',
+  'devices.revokedNotice': 'ဤစက်ကို အခြားနေရာမှ အကောင့်ထုတ်လိုက်ပါပြီ။ ကျေးဇူးပြု၍ ပြန်လည်ဝင်ရောက်ပါ။',
 
   // About & Contact Pages
   'about.fallbackTitle': 'English Paradise အကြောင်း',

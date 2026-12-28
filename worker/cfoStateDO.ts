@@ -59,6 +59,20 @@ export class CfoStateDurableObject {
         lock_key TEXT PRIMARY KEY,
         expires_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS device_sessions (
+        session_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        device_name TEXT NOT NULL,
+        device_type TEXT NOT NULL,
+        browser_name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        push_subscription_id TEXT,
+        created_at INTEGER NOT NULL,
+        last_active_at INTEGER NOT NULL,
+        revoked_at INTEGER,
+        revoked_by_session_id TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_device_sessions_user_status ON device_sessions(user_id, status);
     `);
     this.initialized = true;
   }
@@ -382,6 +396,403 @@ export class CfoStateDurableObject {
         if (lockKey) {
           sql.exec('DELETE FROM inflight_locks WHERE lock_key = ?', lockKey);
         }
+        return this.json({ ok: true });
+      }
+
+      // 7. Atomic max-2-devices-per-account session management (by Firebase UID)
+      const MAX_DEVICES_PER_ACCOUNT = 2;
+      const SESSION_ID_RE = /^[a-zA-Z0-9_-]{16,96}$/;
+      const formatDeviceRow = (r: Record<string, unknown>) => ({
+        deviceSessionId: String(r.session_id),
+        userId: String(r.user_id),
+        deviceName: String(r.device_name),
+        deviceType: String(r.device_type),
+        browserName: String(r.browser_name),
+        status: String(r.status),
+        pushSubscriptionId: r.push_subscription_id ? String(r.push_subscription_id) : null,
+        createdAt: new Date(Number(r.created_at)).toISOString(),
+        lastActiveAt: new Date(Number(r.last_active_at)).toISOString(),
+        revokedAt: r.revoked_at ? new Date(Number(r.revoked_at)).toISOString() : null,
+      });
+
+      if (path === '/device/register' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          userId?: string;
+          sessionId?: string;
+          deviceName?: string;
+          deviceType?: string;
+          browserName?: string;
+          pushSubscriptionId?: string | null;
+        };
+        const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+        const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+        const deviceName = String(body.deviceName || 'Unknown device').trim().slice(0, 100);
+        const deviceType = String(body.deviceType || 'unknown').trim().slice(0, 24);
+        const browserName = String(body.browserName || 'Browser').trim().slice(0, 60);
+        const pushSubscriptionId =
+          typeof body.pushSubscriptionId === 'string' && body.pushSubscriptionId.trim()
+            ? body.pushSubscriptionId.trim().slice(0, 128)
+            : null;
+
+        if (!userId || !SESSION_ID_RE.test(sessionId)) {
+          return this.json({ ok: false, error: 'invalid_device_session' }, 400);
+        }
+
+        const existingRows = sql
+          .exec(
+            'SELECT session_id, user_id, device_name, device_type, browser_name, status, push_subscription_id, created_at, last_active_at, revoked_at FROM device_sessions WHERE session_id = ?',
+            sessionId
+          )
+          .toArray();
+
+        if (existingRows.length > 0) {
+          const row = existingRows[0];
+          const existingUid = String(row.user_id);
+          const existingStatus = String(row.status);
+          if (existingUid !== userId) {
+            return this.json(
+              { ok: false, code: 'DEVICE_SESSION_MISMATCH', error: 'Session belongs to another account.' },
+              403
+            );
+          }
+          if (existingStatus === 'revoked') {
+            return this.json(
+              {
+                ok: false,
+                code: 'DEVICE_SESSION_REVOKED',
+                error: 'This device session has been signed out and cannot be reused.',
+              },
+              403
+            );
+          }
+          if (existingStatus === 'active') {
+            const nextPushId = pushSubscriptionId ?? (row.push_subscription_id ? String(row.push_subscription_id) : null);
+            sql.exec(
+              'UPDATE device_sessions SET device_name = ?, device_type = ?, browser_name = ?, push_subscription_id = ?, last_active_at = ? WHERE session_id = ?',
+              deviceName,
+              deviceType,
+              browserName,
+              nextPushId,
+              now,
+              sessionId
+            );
+            const updated = {
+              ...row,
+              device_name: deviceName,
+              device_type: deviceType,
+              browser_name: browserName,
+              push_subscription_id: nextPushId,
+              last_active_at: now,
+            };
+            return this.json({
+              ok: true,
+              session: formatDeviceRow(updated),
+              reused: true,
+            });
+          }
+          // Logged-out session re-login must still pass atomic active device count check
+        }
+
+        const activeRows = sql
+          .exec(
+            'SELECT session_id, user_id, device_name, device_type, browser_name, status, push_subscription_id, created_at, last_active_at, revoked_at FROM device_sessions WHERE user_id = ? AND status = ? ORDER BY last_active_at DESC',
+            userId,
+            'active'
+          )
+          .toArray();
+
+        if (activeRows.length >= MAX_DEVICES_PER_ACCOUNT) {
+          return this.json(
+            {
+              ok: false,
+              code: 'DEVICE_LIMIT_EXCEEDED',
+              maxDevices: MAX_DEVICES_PER_ACCOUNT,
+              activeCount: activeRows.length,
+              activeDevices: activeRows.map((r) => ({
+                deviceName: String(r.device_name),
+                deviceType: String(r.device_type),
+                browserName: String(r.browser_name),
+                lastActiveAt: new Date(Number(r.last_active_at)).toISOString(),
+              })),
+              error:
+                'Maximum of 2 active devices reached. Please sign out from one of your existing devices before using this device.',
+            },
+            409
+          );
+        }
+
+        if (existingRows.length > 0) {
+          sql.exec(
+            'UPDATE device_sessions SET device_name = ?, device_type = ?, browser_name = ?, status = ?, push_subscription_id = ?, last_active_at = ? WHERE session_id = ?',
+            deviceName,
+            deviceType,
+            browserName,
+            'active',
+            pushSubscriptionId,
+            now,
+            sessionId
+          );
+          const createdAt = Number(existingRows[0].created_at);
+          return this.json({
+            ok: true,
+            session: formatDeviceRow({
+              session_id: sessionId,
+              user_id: userId,
+              device_name: deviceName,
+              device_type: deviceType,
+              browser_name: browserName,
+              status: 'active',
+              push_subscription_id: pushSubscriptionId,
+              created_at: createdAt,
+              last_active_at: now,
+              revoked_at: null,
+            }),
+            reused: false,
+          });
+        }
+
+        sql.exec(
+          'INSERT INTO device_sessions (session_id, user_id, device_name, device_type, browser_name, status, push_subscription_id, created_at, last_active_at, revoked_at, revoked_by_session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)',
+          sessionId,
+          userId,
+          deviceName,
+          deviceType,
+          browserName,
+          'active',
+          pushSubscriptionId,
+          now,
+          now
+        );
+        return this.json({
+          ok: true,
+          session: formatDeviceRow({
+            session_id: sessionId,
+            user_id: userId,
+            device_name: deviceName,
+            device_type: deviceType,
+            browser_name: browserName,
+            status: 'active',
+            push_subscription_id: pushSubscriptionId,
+            created_at: now,
+            last_active_at: now,
+            revoked_at: null,
+          }),
+          reused: false,
+        });
+      }
+
+      if (path === '/device/check' && request.method === 'POST') {
+        const body = (await request.json()) as { userId?: string; sessionId?: string };
+        const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+        const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+        if (!userId) return this.json({ ok: false, allowed: false, code: 'INVALID_USER' }, 400);
+
+        const anyRows = sql
+          .exec('SELECT COUNT(*) AS cnt FROM device_sessions WHERE user_id = ?', userId)
+          .toArray();
+        const hasAnySession = Number(anyRows[0]?.cnt ?? 0) > 0;
+
+        if (!sessionId) {
+          return this.json({
+            ok: true,
+            allowed: !hasAnySession,
+            hasAnySession,
+            status: hasAnySession ? 'missing' : 'unenrolled',
+            code: hasAnySession ? 'DEVICE_SESSION_REQUIRED' : undefined,
+          });
+        }
+
+        if (!SESSION_ID_RE.test(sessionId)) {
+          return this.json({
+            ok: true,
+            allowed: false,
+            hasAnySession,
+            status: 'invalid',
+            code: 'DEVICE_SESSION_INVALID',
+          });
+        }
+
+        const rows = sql
+          .exec('SELECT user_id, status FROM device_sessions WHERE session_id = ?', sessionId)
+          .toArray();
+        if (rows.length === 0) {
+          return this.json({
+            ok: true,
+            allowed: false,
+            hasAnySession,
+            status: 'unknown',
+            code: 'DEVICE_SESSION_UNKNOWN',
+          });
+        }
+
+        const rowUid = String(rows[0].user_id);
+        const status = String(rows[0].status);
+        if (rowUid !== userId) {
+          return this.json({
+            ok: true,
+            allowed: false,
+            hasAnySession,
+            status: 'mismatch',
+            code: 'DEVICE_SESSION_MISMATCH',
+          });
+        }
+        if (status === 'revoked') {
+          return this.json({
+            ok: true,
+            allowed: false,
+            hasAnySession,
+            status: 'revoked',
+            code: 'DEVICE_SESSION_REVOKED',
+          });
+        }
+        if (status !== 'active') {
+          return this.json({
+            ok: true,
+            allowed: false,
+            hasAnySession,
+            status,
+            code: 'DEVICE_SESSION_INACTIVE',
+          });
+        }
+        return this.json({ ok: true, allowed: true, hasAnySession, status: 'active' });
+      }
+
+      if (path === '/device/heartbeat' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          userId?: string;
+          sessionId?: string;
+          pushSubscriptionId?: string | null;
+        };
+        const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+        const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+        const pushSubscriptionId =
+          typeof body.pushSubscriptionId === 'string' && body.pushSubscriptionId.trim()
+            ? body.pushSubscriptionId.trim().slice(0, 128)
+            : undefined;
+        if (!userId || !SESSION_ID_RE.test(sessionId)) {
+          return this.json({ ok: false, error: 'invalid_device_session' }, 400);
+        }
+        const rows = sql
+          .exec(
+            'SELECT session_id, user_id, device_name, device_type, browser_name, status, push_subscription_id, created_at, last_active_at, revoked_at FROM device_sessions WHERE session_id = ? AND user_id = ?',
+            sessionId,
+            userId
+          )
+          .toArray();
+        if (rows.length === 0) {
+          return this.json({ ok: false, code: 'DEVICE_SESSION_UNKNOWN' }, 404);
+        }
+        const status = String(rows[0].status);
+        if (status === 'revoked') {
+          return this.json({ ok: false, code: 'DEVICE_SESSION_REVOKED' }, 401);
+        }
+        if (status !== 'active') {
+          return this.json({ ok: false, code: 'DEVICE_SESSION_INACTIVE' }, 401);
+        }
+        const nextPushId =
+          pushSubscriptionId !== undefined
+            ? pushSubscriptionId
+            : rows[0].push_subscription_id
+              ? String(rows[0].push_subscription_id)
+              : null;
+        sql.exec(
+          'UPDATE device_sessions SET last_active_at = ?, push_subscription_id = ? WHERE session_id = ?',
+          now,
+          nextPushId,
+          sessionId
+        );
+        return this.json({
+          ok: true,
+          session: formatDeviceRow({ ...rows[0], last_active_at: now, push_subscription_id: nextPushId }),
+        });
+      }
+
+      if (path === '/device/list' && request.method === 'POST') {
+        const body = (await request.json()) as { userId?: string; includeInactive?: boolean };
+        const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+        const includeInactive = body.includeInactive === true;
+        if (!userId) return this.json({ ok: false, error: 'missing_user' }, 400);
+        const rows = includeInactive
+          ? sql
+              .exec(
+                'SELECT session_id, user_id, device_name, device_type, browser_name, status, push_subscription_id, created_at, last_active_at, revoked_at FROM device_sessions WHERE user_id = ? ORDER BY last_active_at DESC',
+                userId
+              )
+              .toArray()
+          : sql
+              .exec(
+                'SELECT session_id, user_id, device_name, device_type, browser_name, status, push_subscription_id, created_at, last_active_at, revoked_at FROM device_sessions WHERE user_id = ? AND status = ? ORDER BY last_active_at DESC',
+                userId,
+                'active'
+              )
+              .toArray();
+        const statusRank = (s: unknown) => (s === 'active' ? 0 : s === 'revoked' ? 1 : 2);
+        const ordered = includeInactive
+          ? [...rows].sort((a, b) => {
+              const rankDiff = statusRank(a.status) - statusRank(b.status);
+              if (rankDiff !== 0) return rankDiff;
+              return Number(b.last_active_at) - Number(a.last_active_at);
+            })
+          : rows;
+        return this.json({
+          ok: true,
+          maxDevices: MAX_DEVICES_PER_ACCOUNT,
+          sessions: ordered.map(formatDeviceRow),
+        });
+      }
+
+      if (path === '/device/revoke' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          userId?: string;
+          targetSessionId?: string;
+          actorSessionId?: string;
+        };
+        const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+        const targetSessionId = typeof body.targetSessionId === 'string' ? body.targetSessionId.trim() : '';
+        const actorSessionId = typeof body.actorSessionId === 'string' ? body.actorSessionId.trim() : '';
+        if (!userId || !SESSION_ID_RE.test(targetSessionId)) {
+          return this.json({ ok: false, error: 'invalid_device_session' }, 400);
+        }
+        const rows = sql
+          .exec(
+            'SELECT session_id, user_id, device_name, device_type, browser_name, status, push_subscription_id, created_at, last_active_at, revoked_at FROM device_sessions WHERE session_id = ? AND user_id = ?',
+            targetSessionId,
+            userId
+          )
+          .toArray();
+        if (rows.length === 0) {
+          return this.json({ ok: false, error: 'device_not_found' }, 404);
+        }
+        sql.exec(
+          'UPDATE device_sessions SET status = ?, revoked_at = ?, revoked_by_session_id = ? WHERE session_id = ? AND user_id = ?',
+          'revoked',
+          now,
+          actorSessionId || null,
+          targetSessionId,
+          userId
+        );
+        return this.json({
+          ok: true,
+          session: formatDeviceRow({ ...rows[0], status: 'revoked', revoked_at: now }),
+        });
+      }
+
+      if (path === '/device/logout' && request.method === 'POST') {
+        const body = (await request.json()) as { userId?: string; sessionId?: string };
+        const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+        const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+        if (!userId || !SESSION_ID_RE.test(sessionId)) {
+          return this.json({ ok: false, error: 'invalid_device_session' }, 400);
+        }
+        // Never overwrite 'revoked' back to 'logged_out'
+        sql.exec(
+          'UPDATE device_sessions SET status = ?, last_active_at = ? WHERE session_id = ? AND user_id = ? AND status != ?',
+          'logged_out',
+          now,
+          sessionId,
+          userId,
+          'revoked'
+        );
         return this.json({ ok: true });
       }
 

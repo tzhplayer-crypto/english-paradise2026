@@ -3,6 +3,7 @@ import type { User } from 'firebase/auth';
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
+  signInWithCustomToken,
   signInWithEmailAndPassword,
   updateProfile,
 } from 'firebase/auth';
@@ -13,6 +14,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
@@ -24,7 +26,22 @@ import {
 } from 'firebase/firestore';
 import { isProfileExpired } from '../utils/membershipExpiry';
 import { BRAND_NAME } from '../constants/branding';
-import { resolveApiUrl } from '../utils/apiClient';
+import {
+  apiFetch,
+  clearStoredDeviceSessionId,
+  DEVICE_SESSION_REVOKED_EVENT,
+  DEVICE_SESSION_STORAGE_PREFIX,
+  getStoredDeviceSessionId,
+  installDeviceSessionFetchInterceptor,
+  resolveApiUrl,
+  setActiveDeviceSessionUidProvider,
+} from '../utils/apiClient';
+import {
+  logoutCurrentDeviceSessionOnServer,
+  registerDeviceSessionForUser,
+  sendDeviceSessionHeartbeat,
+  type DeviceLimitState,
+} from '../utils/deviceSessionClient';
 import { checkForAppUpdate } from '../utils/appUpdater';
 import {
   advanceStartupState,
@@ -137,6 +154,10 @@ interface AppContextValue {
   signInWithEmail: (email: string, password: string) => Promise<void>;
   registerWithEmail: (displayName: string, email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
+  deviceLimitState: DeviceLimitState | null;
+  retryDeviceRegistration: () => Promise<void>;
+  deviceRevokedNotice: string | null;
+  clearDeviceRevokedNotice: () => void;
   loadingPublic: boolean;
   publicDataError: string | null;
   startupProgress: StartupProgressState;
@@ -249,7 +270,16 @@ interface AppContextValue {
       rubricScores: WritingRubricScores;
       status: 'reviewed' | 'needs_revision';
     }
-  ) => Promise<void>;
+  ) => Promise<{
+    notification?: {
+      ok?: boolean;
+      alreadySent?: boolean;
+      inAppCreated?: boolean;
+      pushSentCount?: number;
+      pushFailedCount?: number;
+      pushSkippedReason?: string;
+    };
+  } | void>;
   requestLifetimeMembership: (plan: MembershipPlan, paymentReference?: string) => Promise<void>;
   submitLifetimePayment: (payload: {
     plan: MembershipPlan;
@@ -680,6 +710,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [redirectAuthError, setRedirectAuthError] = useState<string | null>(null);
   const clearRedirectAuthError = useCallback(() => setRedirectAuthError(null), []);
+  const [deviceLimitState, setDeviceLimitState] = useState<DeviceLimitState | null>(null);
+  const [deviceRevokedNotice, setDeviceRevokedNotice] = useState<string | null>(null);
+  const clearDeviceRevokedNotice = useCallback(() => setDeviceRevokedNotice(null), []);
   const [paymentModalOpen, setPaymentModalOpen] = useState(false);
   const [selectedPaymentPlanId, setSelectedPaymentPlanId] = useState<string | null>(null);
 
@@ -1216,7 +1249,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         throw new Error('Please sign in to access lesson content.');
       }
       const token = await firebaseUser.getIdToken();
-      const res = await fetch(resolveApiUrl(`/api/lessons/${encodeURIComponent(lessonId)}`), {
+      const res = await apiFetch(resolveApiUrl(`/api/lessons/${encodeURIComponent(lessonId)}`), {
         headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json().catch(() => ({}));
@@ -1241,7 +1274,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       const token = await firebaseUser.getIdToken();
-      const res = await fetch(resolveApiUrl(`/api/lessons/${encodeURIComponent(lessonId)}/worksheet`), {
+      const res = await apiFetch(resolveApiUrl(`/api/lessons/${encodeURIComponent(lessonId)}/worksheet`), {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) {
@@ -1350,7 +1383,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (hasLessonAccess) {
         try {
           const token = await firebaseUser.getIdToken();
-          const res = await fetch(resolveApiUrl('/api/lessons'), {
+          const res = await apiFetch(resolveApiUrl('/api/lessons'), {
             headers: { Authorization: `Bearer ${token}` },
           });
           if (res.ok) {
@@ -1411,10 +1444,134 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [authReady, firebaseUser, hasLessonAccess, isAdmin, isTeacher]);
 
   useEffect(() => {
+    setActiveDeviceSessionUidProvider(() => auth.currentUser?.uid || null);
+    installDeviceSessionFetchInterceptor();
+  }, []);
+
+  const handleForcedDeviceSignOut = useCallback(async (message?: string) => {
+    const uid = auth.currentUser?.uid;
+    clearStoredDeviceSessionId(uid);
+    setDeviceLimitState(null);
+    setDeviceRevokedNotice(
+      message || 'This device was signed out from another session. Please sign in again.'
+    );
+    setLessons([]);
+    setUserProfile(null);
+    setMySubmissions([]);
+    setMyPurchaseRequests([]);
+    setAllSubmissions([]);
+    setAllUsers([]);
+    setAllSubscriptions([]);
+    setIsAdminGrant(false);
+    setIsTeacherGrant(false);
+    await signOutUser().catch(() => {});
+    setRoute({ name: 'home' });
+    setAuthModalOpen(true);
+    window.history.pushState({}, '', '/');
+  }, []);
+
+  useEffect(() => {
+    const onRevoked = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ message?: string }>).detail;
+      void handleForcedDeviceSignOut(detail?.message);
+    };
+    window.addEventListener(DEVICE_SESSION_REVOKED_EVENT, onRevoked);
+    return () => window.removeEventListener(DEVICE_SESSION_REVOKED_EVENT, onRevoked);
+  }, [handleForcedDeviceSignOut]);
+
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const uid = firebaseUser.uid;
+    const sessionKey = `${DEVICE_SESSION_STORAGE_PREFIX}${uid}`;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === sessionKey && !e.newValue && auth.currentUser?.uid === uid) {
+        void handleForcedDeviceSignOut('You were signed out on another tab.');
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [firebaseUser, handleForcedDeviceSignOut]);
+
+  // Real-time Firestore listener on own deviceSessions doc for instant remote sign-out detection
+  useEffect(() => {
+    if (!firebaseUser || !authReady || deviceLimitState?.exceeded) return;
+    const sessionId = getStoredDeviceSessionId(firebaseUser.uid);
+    if (!sessionId) return;
+
+    const unsub = onSnapshot(
+      doc(db, 'deviceSessions', sessionId),
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data() as { status?: string; userId?: string };
+        if (data.userId === firebaseUser.uid && data.status === 'revoked') {
+          void handleForcedDeviceSignOut(
+            'This device was signed out from another session. Please sign in again.'
+          );
+        }
+      },
+      () => {
+        // Ignore transient offline/permission errors; API interceptor remains authoritative
+      }
+    );
+    return unsub;
+  }, [authReady, deviceLimitState?.exceeded, firebaseUser, handleForcedDeviceSignOut]);
+
+  // Low-write periodic heartbeat (every 5 minutes when tab is visible)
+  useEffect(() => {
+    if (!firebaseUser || !authReady || deviceLimitState?.exceeded) return;
+    const uid = firebaseUser.uid;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void sendDeviceSessionHeartbeat(uid);
+      }
+    }, 5 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [authReady, deviceLimitState?.exceeded, firebaseUser]);
+
+  const upgradedCustomTokenAttemptRef = useRef<string>('');
+  const pendingSignupDisplayNameRef = useRef<string>('');
+
+  const retryDeviceRegistration = useCallback(async () => {
+    const user = auth.currentUser;
+    if (!user) return;
+    const tokenResult = await user.getIdTokenResult(true).catch(() => null);
+    if (!tokenResult?.token) return;
+    const reg = await registerDeviceSessionForUser(user.uid, tokenResult.token);
+    if (reg.ok) {
+      if (tokenResult.claims.deviceSessionId === reg.sessionId) {
+        upgradedCustomTokenAttemptRef.current = '';
+      } else if (reg.customToken) {
+        const attemptKey = `${user.uid}:${reg.sessionId}:${tokenResult.issuedAtTime || tokenResult.authTime || ''}:${tokenResult.signInProvider || ''}`;
+        if (upgradedCustomTokenAttemptRef.current !== attemptKey) {
+          upgradedCustomTokenAttemptRef.current = attemptKey;
+          try {
+            await signInWithCustomToken(auth, reg.customToken);
+            return;
+          } catch {
+            upgradedCustomTokenAttemptRef.current = '';
+          }
+        }
+      }
+      setDeviceLimitState(null);
+      setDeviceRevokedNotice(null);
+    } else if (reg.code === 'DEVICE_LIMIT_EXCEEDED') {
+      setDeviceLimitState({
+        exceeded: true,
+        maxDevices: reg.maxDevices || 2,
+        message: reg.message,
+        activeDevices: reg.activeDevices || [],
+      });
+    } else if (reg.code === 'DEVICE_SESSION_REVOKED') {
+      await handleForcedDeviceSignOut(reg.message);
+    }
+  }, [handleForcedDeviceSignOut]);
+
+  useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
       if (!user) {
         setUserProfile(null);
+        setDeviceLimitState(null);
         setLessons([]);
         setStudentProgress([]);
         setMySubmissions([]);
@@ -1423,6 +1580,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setAllUsers([]);
         setAllSubscriptions([]);
         setIsAdminGrant(false);
+        upgradedCustomTokenAttemptRef.current = '';
+        pendingSignupDisplayNameRef.current = '';
         setIsTeacherGrant(false);
         setAuthReady(true);
         return;
@@ -1433,9 +1592,58 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setMyPurchaseRequests((prev) => (prev.length > 0 && prev[0]?.userId === user.uid ? prev : []));
 
       try {
-        const token = await user.getIdToken();
+        const tokenResult = await user.getIdTokenResult();
+        let token = tokenResult.token;
+
+        // Register/verify this device atomically against the 2-device cap before protected calls
+        const reg = await registerDeviceSessionForUser(user.uid, token).catch(() => null);
+        if (reg && !reg.ok) {
+          if (reg.code === 'DEVICE_LIMIT_EXCEEDED') {
+            setDeviceLimitState({
+              exceeded: true,
+              maxDevices: reg.maxDevices || 2,
+              message: reg.message,
+              activeDevices: reg.activeDevices || [],
+            });
+            setAuthReady(true);
+            return;
+          }
+          if (reg.code === 'DEVICE_SESSION_REVOKED') {
+            await handleForcedDeviceSignOut(reg.message);
+            setAuthReady(true);
+            return;
+          }
+        }
+
+        // Silently upgrade any unbound token (initial sign-in OR Google re-login while already signed in)
+        // to a device-bound Firebase Custom Token so Firestore Security Rules can enforce active device status.
+        if (reg && reg.ok) {
+          if (tokenResult.claims.deviceSessionId === reg.sessionId) {
+            upgradedCustomTokenAttemptRef.current = '';
+          } else if (reg.customToken) {
+            const attemptKey = `${user.uid}:${reg.sessionId}:${tokenResult.issuedAtTime || tokenResult.authTime || ''}:${tokenResult.signInProvider || ''}`;
+            if (upgradedCustomTokenAttemptRef.current !== attemptKey) {
+              upgradedCustomTokenAttemptRef.current = attemptKey;
+              try {
+                await signInWithCustomToken(auth, reg.customToken);
+                // onAuthStateChanged fires immediately with the upgraded token carrying deviceSessionId
+                return;
+              } catch (upgradeErr) {
+                upgradedCustomTokenAttemptRef.current = '';
+                console.warn('Device session token upgrade failed:', upgradeErr);
+              }
+            }
+          }
+        }
+
+        if (auth.currentUser) {
+          token = await auth.currentUser.getIdToken();
+        }
+        setDeviceLimitState(null);
+        setDeviceRevokedNotice(null);
+
         const [statusRes, teacherDoc, userDoc] = await Promise.all([
-          fetch(resolveApiUrl('/api/membership/status'), {
+          apiFetch(resolveApiUrl('/api/membership/status'), {
             headers: { Authorization: `Bearer ${token}` },
           }).catch((err) => {
             console.warn('Membership status request failed:', err);
@@ -1480,10 +1688,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             }
           }
         } else if (userDoc && !userDoc.exists() && user.email) {
+          const pendingName = pendingSignupDisplayNameRef.current.trim();
+          pendingSignupDisplayNameRef.current = '';
           const initialRole: UserRole = hasAdminGrant ? 'admin' : 'student';
           const newProfile: UserProfile = {
             uid: user.uid,
-            displayName: (user.displayName || user.email.split('@')[0]).slice(0, 120),
+            displayName: (pendingName || user.displayName || user.email.split('@')[0]).slice(0, 120),
             email: user.email.slice(0, 200),
             photoURL: user.photoURL ? user.photoURL.slice(0, 500) : '',
             role: initialRole,
@@ -1553,33 +1763,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const registerWithEmail = useCallback(
     async (displayName: string, email: string, password: string) => {
-      const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
       const cleanName = displayName.trim().slice(0, 120) || email.split('@')[0];
+      pendingSignupDisplayNameRef.current = cleanName;
+      const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
       await updateProfile(cred.user, { displayName: cleanName }).catch(() => null);
-      const initialProfile: UserProfile = {
-        uid: cred.user.uid,
-        displayName: cleanName,
-        email: (cred.user.email || email).slice(0, 200),
-        photoURL: '',
-        role: 'student',
-        membershipTier: 'free',
-        membershipStatus: 'inactive',
-        lifetimeAccess: false,
-        currentLevel: 'Beginner',
-        enrolledCourseIds: [],
-      };
-      await setDoc(doc(db, 'users', cred.user.uid), {
-        ...initialProfile,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      setUserProfile(initialProfile);
+      // Do NOT write users/{uid} before onAuthStateChanged registers this device and upgrades
+      // the session to a device-bound custom token (Firestore Rules require hasActiveDeviceSession()).
       setAuthModalOpen(false);
     },
     []
   );
 
   const signOut = useCallback(async () => {
+    const currentUid = auth.currentUser?.uid;
+    if (currentUid) {
+      await logoutCurrentDeviceSessionOnServer(currentUid).catch(() => {});
+    }
+    setDeviceLimitState(null);
     setLessons([]);
     await signOutUser();
     setRoute({ name: 'home' });
@@ -1590,7 +1790,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!isAdmin || !firebaseUser) return;
     try {
       const token = await firebaseUser.getIdToken();
-      const seedRes = await fetch(resolveApiUrl('/api/admin/seed-lessons'), {
+      const seedRes = await apiFetch(resolveApiUrl('/api/admin/seed-lessons'), {
         headers: { Authorization: `Bearer ${token}` },
       });
       const seedData = (await seedRes.json().catch(() => ({}))) as { lessons?: Lesson[] };
@@ -2715,7 +2915,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         void (async () => {
           try {
             const token = await firebaseUser.getIdToken();
-            await fetch(resolveApiUrl('/api/writing/notify-telegram'), {
+            await apiFetch(resolveApiUrl('/api/writing/notify-telegram'), {
               method: 'POST',
               headers: {
                 Authorization: `Bearer ${token}`,
@@ -2817,10 +3017,40 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           reviewedBy: userProfile.displayName.slice(0, 120),
           updatedAt: serverTimestamp(),
         });
-        await refreshUserAndAdminData();
       } catch (error) {
         handleFirestoreError(error, OperationType.UPDATE, `writingSubmissions/${id}`);
       }
+
+      // Only trigger student notification AFTER feedback save succeeds in Firestore.
+      let notification:
+        | {
+            ok?: boolean;
+            alreadySent?: boolean;
+            inAppCreated?: boolean;
+            pushSentCount?: number;
+            pushFailedCount?: number;
+            pushSkippedReason?: string;
+          }
+        | undefined;
+      try {
+        const token = await firebaseUser.getIdToken();
+        const res = await apiFetch(resolveApiUrl('/api/writing/notify-feedback'), {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ submissionId: id }),
+        });
+        if (res.ok) {
+          notification = await res.json().catch(() => undefined);
+        }
+      } catch {
+        // Non-fatal: feedback is already persisted in Firestore.
+      }
+
+      await refreshUserAndAdminData();
+      return { notification };
     },
     [firebaseUser, refreshUserAndAdminData, userProfile]
   );
@@ -2900,7 +3130,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
           fd.append('screenshot', payload.screenshotFile);
           payload.onProgress?.('submitting');
-          res = await fetch(resolveApiUrl('/api/payments/submit'), {
+          res = await apiFetch(resolveApiUrl('/api/payments/submit'), {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${token}`,
@@ -2910,7 +3140,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           });
         } else {
           payload.onProgress?.('submitting');
-          res = await fetch(resolveApiUrl('/api/payments/submit'), {
+          res = await apiFetch(resolveApiUrl('/api/payments/submit'), {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -2938,7 +3168,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           const statusController = new AbortController();
           const statusTimeout = window.setTimeout(() => statusController.abort(), 8_000);
           try {
-            const statusRes = await fetch(resolveApiUrl('/api/membership/status'), {
+            const statusRes = await apiFetch(resolveApiUrl('/api/membership/status'), {
               method: 'GET',
               headers: {
                 Authorization: `Bearer ${token}`,
@@ -3127,7 +3357,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const timeoutId = window.setTimeout(() => controller.abort(), 35_000);
       let res: Response;
       try {
-        res = await fetch(
+        res = await apiFetch(
           resolveApiUrl(`/api/payments/${encodeURIComponent(sanitizeId(subscriptionId))}/retry-telegram`),
           {
             method: 'POST',
@@ -3196,7 +3426,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const timeoutId = window.setTimeout(() => controller.abort(), 35_000);
       let res: Response;
       try {
-        res = await fetch(
+        res = await apiFetch(
           resolveApiUrl(
             `/api/admin/memberships/${encodeURIComponent(sanitizeId(subscriptionId))}/screenshot`
           ),
@@ -3278,7 +3508,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     ): Promise<{ activatedAccount: boolean }> => {
       if (!isAdmin || !firebaseUser) return { activatedAccount: false };
       const token = await firebaseUser.getIdToken();
-      const res = await fetch(
+      const res = await apiFetch(
         resolveApiUrl(`/api/admin/memberships/${encodeURIComponent(sanitizeId(purchaseId))}/decision`),
         {
           method: 'POST',
@@ -3307,7 +3537,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     ): Promise<void> => {
       if (!isAdmin || !firebaseUser) return;
       const token = await firebaseUser.getIdToken();
-      const res = await fetch(
+      const res = await apiFetch(
         resolveApiUrl(`/api/admin/memberships/${encodeURIComponent(sanitizeId(purchaseId))}/revoke`),
         {
           method: 'POST',
@@ -3335,7 +3565,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (purchaseId: string): Promise<void> => {
       if (!isAdmin || !firebaseUser) return;
       const token = await firebaseUser.getIdToken();
-      const res = await fetch(
+      const res = await apiFetch(
         resolveApiUrl(`/api/admin/memberships/${encodeURIComponent(sanitizeId(purchaseId))}/archive`),
         {
           method: 'POST',
@@ -3359,7 +3589,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (purchaseId: string): Promise<void> => {
       if (!isAdmin || !firebaseUser) return;
       const token = await firebaseUser.getIdToken();
-      const res = await fetch(
+      const res = await apiFetch(
         resolveApiUrl(`/api/admin/memberships/${encodeURIComponent(sanitizeId(purchaseId))}/restore`),
         {
           method: 'POST',
@@ -3602,6 +3832,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     signInWithEmail,
     registerWithEmail,
     signOut,
+    deviceLimitState,
+    retryDeviceRegistration,
+    deviceRevokedNotice,
+    clearDeviceRevokedNotice,
     loadingPublic,
     publicDataError,
     startupProgress,

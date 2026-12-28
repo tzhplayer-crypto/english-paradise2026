@@ -519,6 +519,48 @@
         "attemptedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "campaignId", "userId", "subscriptionId", "endpointHash", "status", "attemptedAt"]
+    },
+    "PaymentAiRetryJob": {
+      "title": "PaymentAiRetryJob",
+      "description": "Server-managed durable retry queue for failed Payment AI/OCR verification attempts (admin read-only)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "paymentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["waiting_retry", "processing", "succeeded", "manual_review_required", "permanent_error"] },
+        "retryCount": { "type": "number" },
+        "maxRetries": { "type": "number" },
+        "errorCategory": { "type": "string", "enum": ["rate_limit", "quota_exhausted", "transient_server", "network_timeout", "auth_error", "billing_error", "invalid_request"] },
+        "lastHttpStatus": { "type": ["number", "null"] },
+        "lastErrorCode": { "type": "string", "maxLength": 80 },
+        "lastErrorMessage": { "type": "string", "maxLength": 320 },
+        "nextRetryAt": { "type": ["string", "null"], "maxLength": 64 },
+        "processingStartedAt": { "type": ["string", "null"], "maxLength": 64 },
+        "completedAt": { "type": ["string", "null"], "maxLength": 64 },
+        "alertedAdmin": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "paymentId", "status", "retryCount", "maxRetries", "errorCategory", "lastErrorCode", "lastErrorMessage", "createdAt", "updatedAt"]
+    },
+    "DeviceSession": {
+      "title": "DeviceSession",
+      "description": "Server-managed active signed-in device session enforcing maximum 2 active devices per account",
+      "type": "object",
+      "properties": {
+        "deviceSessionId": { "type": "string", "minLength": 16, "maxLength": 96 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "deviceName": { "type": "string", "maxLength": 100 },
+        "deviceType": { "type": "string", "enum": ["mobile", "tablet", "desktop", "unknown"] },
+        "browserName": { "type": "string", "maxLength": 60 },
+        "status": { "type": "string", "enum": ["active", "revoked", "logged_out"] },
+        "pushSubscriptionId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "lastActiveAt": { "type": "string", "maxLength": 64 },
+        "revokedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["deviceSessionId", "userId", "deviceName", "deviceType", "browserName", "status", "createdAt", "lastActiveAt"]
     }
   },
   "firestore": {
@@ -617,6 +659,14 @@
     "/pushDeliveryLogs/{logId}": {
       "schema": { "$ref": "#/entities/PushDeliveryLog" },
       "description": "Admin-only Web Push delivery logs and duplicate-send protection records"
+    },
+    "/paymentAiRetryJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/PaymentAiRetryJob" },
+      "description": "Admin-only read, server-managed durable retry queue for failed Payment AI verification attempts"
+    },
+    "/deviceSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/DeviceSession" },
+      "description": "Owner/admin read-only, server-managed device sessions enforcing maximum 2 active devices per account"
     }
   }
 }

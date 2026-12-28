@@ -60,6 +60,14 @@ export async function verifyFirebaseIdToken(
         : undefined;
     const signInProvider =
       typeof firebaseClaim?.sign_in_provider === 'string' ? firebaseClaim.sign_in_provider : '';
+    const deviceSessionId =
+      typeof payload.deviceSessionId === 'string' && payload.deviceSessionId.trim()
+        ? payload.deviceSessionId.trim()
+        : undefined;
+    const deviceAuthProvider =
+      typeof payload.deviceAuthProvider === 'string' && payload.deviceAuthProvider.trim()
+        ? payload.deviceAuthProvider.trim()
+        : undefined;
     const rawName = typeof payload.name === 'string' ? payload.name.trim() : '';
 
     return {
@@ -67,6 +75,8 @@ export async function verifyFirebaseIdToken(
       email,
       emailVerified,
       signInProvider,
+      ...(deviceSessionId ? { deviceSessionId } : {}),
+      ...(deviceAuthProvider ? { deviceAuthProvider } : {}),
       name: rawName || (email ? email.split('@')[0] : 'Student'),
       idToken: token,
     };
@@ -306,3 +316,102 @@ export async function mintServiceAccountFirestoreToken(
   };
   return tokenData.access_token;
 }
+
+const FIREBASE_CUSTOM_TOKEN_AUD =
+  'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit';
+
+const RESERVED_CUSTOM_CLAIMS = new Set([
+  'acr',
+  'amr',
+  'at_hash',
+  'aud',
+  'auth_time',
+  'azp',
+  'cnf',
+  'c_hash',
+  'exp',
+  'iat',
+  'iss',
+  'jti',
+  'nbf',
+  'nonce',
+  'sub',
+  'firebase',
+  'email',
+  'email_verified',
+  'phone_number',
+]);
+
+/**
+ * Mints a signed Firebase Custom Authentication Token (RS256 JWT) using the
+ * existing `FIREBASE_SERVICE_ACCOUNT_JSON` secret — zero firebase-admin dependency.
+ * Used to bind an active per-device `deviceSessionId` claim into the user's
+ * Firebase ID token so Firestore Security Rules can block revoked devices directly.
+ */
+export async function mintFirebaseCustomToken(
+  env: WorkerEnv,
+  uid: string,
+  claims: Record<string, string | number | boolean>
+): Promise<string | null> {
+  const safeUid = String(uid || '').trim();
+  if (!safeUid || safeUid.length > 128) return null;
+
+  const raw = (env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (!raw) return null;
+
+  let sa: ParsedServiceAccount;
+  try {
+    const parsed = JSON.parse(raw) as Partial<ParsedServiceAccount>;
+    if (
+      typeof parsed.client_email !== 'string' ||
+      !parsed.client_email.includes('@') ||
+      typeof parsed.private_key !== 'string' ||
+      !parsed.private_key.includes('PRIVATE KEY')
+    ) {
+      return null;
+    }
+    sa = {
+      client_email: parsed.client_email.trim(),
+      private_key: parsed.private_key,
+    };
+  } catch {
+    return null;
+  }
+
+  const filteredClaims: Record<string, string | number | boolean> = {};
+  for (const [k, v] of Object.entries(claims || {})) {
+    if (!k || RESERVED_CUSTOM_CLAIMS.has(k)) continue;
+    filteredClaims[k] = v;
+  }
+
+  const iat = Math.floor(Date.now() / 1000);
+  const exp = iat + 3600;
+  const headerB64 = base64UrlEncodeString(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const payloadB64 = base64UrlEncodeString(
+    JSON.stringify({
+      iss: sa.client_email,
+      sub: sa.client_email,
+      aud: FIREBASE_CUSTOM_TOKEN_AUD,
+      iat,
+      exp,
+      uid: safeUid,
+      ...(Object.keys(filteredClaims).length > 0 ? { claims: filteredClaims } : {}),
+    })
+  );
+  const signingInput = `${headerB64}.${payloadB64}`;
+
+  const cryptoKey = await crypto.subtle.importKey(
+    'pkcs8',
+    pemToArrayBuffer(sa.private_key),
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const signatureBuf = await crypto.subtle.sign(
+    'RSASSA-PKCS1-v1_5',
+    cryptoKey,
+    new TextEncoder().encode(signingInput)
+  );
+  return `${signingInput}.${base64UrlEncodeBytes(new Uint8Array(signatureBuf))}`;
+}
+

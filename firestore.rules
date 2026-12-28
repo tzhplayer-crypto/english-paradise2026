@@ -24,8 +24,20 @@ service cloud.firestore {
       return resource.data;
     }
 
+    function hasActiveDeviceSession() {
+      return request.auth != null
+        && ('deviceSessionId' in request.auth.token)
+        && request.auth.token.deviceSessionId is string
+        && request.auth.token.deviceSessionId.size() >= 16
+        && request.auth.token.deviceSessionId.size() <= 96
+        && request.auth.token.deviceSessionId.matches('^[a-zA-Z0-9_\\-]+$')
+        && exists(/databases/$(database)/documents/deviceSessions/$(request.auth.token.deviceSessionId))
+        && get(/databases/$(database)/documents/deviceSessions/$(request.auth.token.deviceSessionId)).data.userId == request.auth.uid
+        && get(/databases/$(database)/documents/deviceSessions/$(request.auth.token.deviceSessionId)).data.status == 'active';
+    }
+
     function isSignedIn() {
-      return request.auth != null;
+      return request.auth != null && hasActiveDeviceSession();
     }
 
     function isVerified() {
@@ -36,11 +48,38 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    function hasGoogleOriginAuth() {
+      return (
+        request.auth.token.firebase.sign_in_provider == 'google.com'
+      ) || (
+        request.auth.token.firebase.sign_in_provider == 'custom'
+        && request.auth.token.get('deviceAuthProvider', '') == 'google.com'
+      );
+    }
+
+    function isAdminToken() {
+      return request.auth != null
+        && request.auth.token.email == 'tzhplayer6@gmail.com'
+        && request.auth.token.email_verified == true
+        && hasGoogleOriginAuth();
+    }
+
     function isAdmin() {
-  return request.auth != null
-    && request.auth.token.email == 'tzhplayer6@gmail.com'
-    && request.auth.token.email_verified == true;
-}
+      return isAdminToken() && hasActiveDeviceSession();
+    }
+
+    function pendingSubMatchesCaller(subId) {
+      let subData = getAfter(/databases/$(database)/documents/membershipSubscriptions/$(subId)).data;
+      return subData.userId == request.auth.uid
+        && subData.status == 'pending_verification'
+        && subData.paymentVerified == false;
+    }
+
+    function hasValidPendingSubAfter(subId) {
+      return isValidId(subId)
+        && existsAfter(/databases/$(database)/documents/membershipSubscriptions/$(subId))
+        && pendingSubMatchesCaller(subId);
+    }
     
 
     function isTeacher() {
@@ -524,6 +563,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'userId', 'endpoint', 'endpointHash', 'keys',
           'platform', 'browser', 'deviceLabel', 'isStandalone', 'enabled',
+          'deviceSessionId', 'revokedByDeviceSession',
           'failureCount', 'lastSuccessAt', 'lastErrorAt', 'lastErrorCode',
           'createdAt', 'updatedAt'
         ])
@@ -541,6 +581,8 @@ service cloud.firestore {
         && (!('browser' in data) || (data.browser is string && data.browser.size() <= 64))
         && (!('deviceLabel' in data) || (data.deviceLabel is string && data.deviceLabel.size() <= 120))
         && (!('isStandalone' in data) || data.isStandalone is bool)
+        && (!('deviceSessionId' in data) || (data.deviceSessionId is string && data.deviceSessionId.size() <= 96))
+        && (!('revokedByDeviceSession' in data) || data.revokedByDeviceSession is bool)
         && data.enabled is bool
         && (!('failureCount' in data) || (data.failureCount is int && data.failureCount >= 0 && data.failureCount <= 1000))
         && (!('lastSuccessAt' in data) || (data.lastSuccessAt is string && data.lastSuccessAt.size() <= 64))
@@ -609,10 +651,10 @@ service cloud.firestore {
       allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
       allow create: if isValidId(userId)
         && isSignedIn()
-        && isOwner(userId)
+        && request.auth.uid == userId
         && isValidUserProfile(incoming())
         && incoming().uid == request.auth.uid
-        && (incoming().role == 'student' || isAdmin())
+        && (incoming().role == 'student' || isAdminToken())
         && incoming().membershipTier == 'free'
         && (
           (
@@ -621,11 +663,7 @@ service cloud.firestore {
           ) || (
             incoming().membershipStatus == 'pending'
             && 'pendingSubscriptionId' in incoming()
-            && isValidId(incoming().pendingSubscriptionId)
-            && existsAfter(/databases/$(database)/documents/membershipSubscriptions/$(incoming().pendingSubscriptionId))
-            && getAfter(/databases/$(database)/documents/membershipSubscriptions/$(incoming().pendingSubscriptionId)).data.userId == request.auth.uid
-            && getAfter(/databases/$(database)/documents/membershipSubscriptions/$(incoming().pendingSubscriptionId)).data.status == 'pending_verification'
-            && getAfter(/databases/$(database)/documents/membershipSubscriptions/$(incoming().pendingSubscriptionId)).data.paymentVerified == false
+            && hasValidPendingSubAfter(incoming().pendingSubscriptionId)
           )
         )
         && (!('lifetimeAccess' in incoming()) || incoming().lifetimeAccess == false)
@@ -639,73 +677,49 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
         && isSignedIn()
-        && isValidUserProfile(incoming())
         && incoming().uid == existing().uid
         && incoming().email == existing().email
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (isAdmin() && (incoming().role in ['student', 'teacher'] || isOwner(userId))) ||
+          (isAdminToken() && (incoming().role in ['student', 'teacher'] || request.auth.uid == userId)) ||
           (
-            isOwner(userId)
+            request.auth.uid == userId
             && incoming().role == existing().role
             && incoming().membershipTier == existing().membershipTier
-            && (!('lifetimeAccess' in incoming()) || incoming().lifetimeAccess == existing().get('lifetimeAccess', false))
-            && (!('activePlanId' in incoming()) || ('activePlanId' in existing() && incoming().activePlanId == existing().activePlanId))
-            && (!('activePlanName' in incoming()) || ('activePlanName' in existing() && incoming().activePlanName == existing().activePlanName))
-            && (!('allowedModules' in incoming()) || ('allowedModules' in existing() && incoming().allowedModules == existing().allowedModules))
-            && (!('approvedByAdminId' in incoming()) || ('approvedByAdminId' in existing() && incoming().approvedByAdminId == existing().approvedByAdminId))
             && (
               (
-                incoming().get('membershipStatus', 'inactive') == existing().get('membershipStatus', 'inactive')
-                && (!('membershipExpiresAt' in incoming()) || ('membershipExpiresAt' in existing() && incoming().membershipExpiresAt == existing().membershipExpiresAt))
-                && (!('membershipExpiresAtTs' in incoming()) || ('membershipExpiresAtTs' in existing() && incoming().membershipExpiresAtTs == existing().membershipExpiresAtTs))
-                && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'bio', 'learningGoal', 'preferredModule', 'currentLevel', 'levelTestScore', 'enrolledCourseIds', 'themePreference', 'updatedAt'])
+                incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'bio', 'learningGoal', 'preferredModule', 'currentLevel', 'levelTestScore', 'enrolledCourseIds', 'themePreference', 'updatedAt'])
+                && incoming().get('membershipStatus', 'inactive') == existing().get('membershipStatus', 'inactive')
               ) ||
               (
-                (
+                incoming().membershipStatus == 'pending'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['membershipStatus', 'pendingSubscriptionId', 'updatedAt'])
+                && (
                   !('membershipStatus' in existing()) ||
                   existing().membershipStatus in ['inactive', 'rejected'] ||
                   (
                     existing().membershipStatus == 'approved' &&
                     (
-                      (
-                        'membershipExpiresAt' in existing() &&
-                        existing().membershipExpiresAt is string &&
-                        existing().membershipExpiresAt != ''
-                      ) || (
-                        'membershipExpiresAtTs' in existing() &&
-                        existing().membershipExpiresAtTs is timestamp
-                      )
+                      ('membershipExpiresAt' in existing() && existing().membershipExpiresAt is string && existing().membershipExpiresAt != '') ||
+                      ('membershipExpiresAtTs' in existing() && existing().membershipExpiresAtTs is timestamp)
                     )
                   )
                 )
-                && incoming().membershipStatus == 'pending'
                 && 'pendingSubscriptionId' in incoming()
-                && isValidId(incoming().pendingSubscriptionId)
-                && incoming().diff(existing()).affectedKeys().hasOnly(['membershipStatus', 'pendingSubscriptionId', 'updatedAt'])
-                && existsAfter(/databases/$(database)/documents/membershipSubscriptions/$(incoming().pendingSubscriptionId))
-                && getAfter(/databases/$(database)/documents/membershipSubscriptions/$(incoming().pendingSubscriptionId)).data.userId == request.auth.uid
-                && getAfter(/databases/$(database)/documents/membershipSubscriptions/$(incoming().pendingSubscriptionId)).data.status == 'pending_verification'
-                && getAfter(/databases/$(database)/documents/membershipSubscriptions/$(incoming().pendingSubscriptionId)).data.paymentVerified == false
+                && hasValidPendingSubAfter(incoming().pendingSubscriptionId)
               ) ||
               (
-                'membershipStatus' in existing()
-                && existing().membershipStatus == 'approved'
+                existing().get('membershipStatus', '') == 'approved'
                 && incoming().membershipStatus == 'approved'
-                && (!('membershipExpiresAt' in incoming()) || ('membershipExpiresAt' in existing() && incoming().membershipExpiresAt == existing().membershipExpiresAt))
-                && (!('membershipExpiresAtTs' in incoming()) || ('membershipExpiresAtTs' in existing() && incoming().membershipExpiresAtTs == existing().membershipExpiresAtTs))
-                && 'pendingSubscriptionId' in incoming()
-                && isValidId(incoming().pendingSubscriptionId)
                 && incoming().diff(existing()).affectedKeys().hasOnly(['pendingSubscriptionId', 'updatedAt'])
-                && existsAfter(/databases/$(database)/documents/membershipSubscriptions/$(incoming().pendingSubscriptionId))
-                && getAfter(/databases/$(database)/documents/membershipSubscriptions/$(incoming().pendingSubscriptionId)).data.userId == request.auth.uid
-                && getAfter(/databases/$(database)/documents/membershipSubscriptions/$(incoming().pendingSubscriptionId)).data.status == 'pending_verification'
-                && getAfter(/databases/$(database)/documents/membershipSubscriptions/$(incoming().pendingSubscriptionId)).data.paymentVerified == false
+                && 'pendingSubscriptionId' in incoming()
+                && hasValidPendingSubAfter(incoming().pendingSubscriptionId)
               )
             )
           )
-        );
+        )
+        && isValidUserProfile(incoming());
       allow delete: if isValidId(userId) && isAdmin();
     }
 
@@ -1066,6 +1080,23 @@ service cloud.firestore {
         && incoming().id == logId
         && incoming().attemptedAt == request.time;
       allow delete: if isValidLongId(logId) && isAdmin();
+    }
+
+    // Server-managed Payment AI retry queue (admin read-only; all mutations via Worker SA)
+    match /paymentAiRetryJobs/{jobId} {
+      allow get: if isValidId(jobId) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Server-managed active device sessions (all mutations strictly via Worker DO + SA).
+    // `get` checks `request.auth != null` (without hasActiveDeviceSession) so a revoked device
+    // can immediately observe status == 'revoked' on its own non-PII session document and sign out.
+    // All other protected collections require hasActiveDeviceSession() via isSignedIn()/isAdmin().
+    match /deviceSessions/{sessionId} {
+      allow get: if isValidId(sessionId) && request.auth != null && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
     }
   }
 }

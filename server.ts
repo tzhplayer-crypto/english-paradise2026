@@ -5652,6 +5652,132 @@ export async function createServerApp(): Promise<express.Express> {
     }
   });
 
+  app.post('/api/writing/notify-feedback', requireAuthMiddleware, async (req: Request, res: Response) => {
+    try {
+      const caller = (req as AuthedRequest).verifiedCaller!;
+      const membership = await resolveCallerMembership(caller);
+      if (!membership.isTeacher && !membership.isAdmin) {
+        res.status(403).json({
+          error: 'Only authorized teachers or administrators can send feedback notifications.',
+        });
+        return;
+      }
+
+      const submissionId = typeof req.body?.submissionId === 'string' ? req.body.submissionId.trim() : '';
+      if (!submissionId || !/^[a-zA-Z0-9_-]{1,128}$/.test(submissionId)) {
+        res.status(400).json({ error: 'A valid submissionId is required.' });
+        return;
+      }
+
+      const submission = await fsGetDoc<{
+        id?: string;
+        studentId?: string;
+        lessonId?: string;
+        lessonTitle?: string;
+        status?: string;
+      }>('writingSubmissions', submissionId, caller.idToken);
+      if (!submission) {
+        res.status(404).json({ error: 'Writing submission not found.' });
+        return;
+      }
+
+      if (submission.status !== 'reviewed' && submission.status !== 'needs_revision') {
+        res.json({
+          ok: false,
+          skipped: true,
+          reason: 'Feedback has not been saved as reviewed or needs_revision yet.',
+        });
+        return;
+      }
+
+      const studentId = typeof submission.studentId === 'string' ? submission.studentId.trim() : '';
+      if (!studentId || !/^[a-zA-Z0-9_-]{1,128}$/.test(studentId)) {
+        res.status(400).json({ error: 'Submission is missing a valid studentId.' });
+        return;
+      }
+
+      const safeSubSlug = submissionId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+      const campaignId = `wfb_${safeSubSlug}_${submission.status}`.slice(0, 64);
+      const inAppNotificationId = `notif_${campaignId}`;
+      const saToken = await mintServiceAccountFirestoreToken().catch(() => null);
+      const writeToken = saToken || caller.idToken;
+
+      const existing = await fsGetDoc<{ id: string }>(
+        'notifications',
+        inAppNotificationId,
+        writeToken
+      ).catch(() => null);
+      if (existing) {
+        res.json({
+          ok: true,
+          alreadySent: true,
+          inAppCreated: false,
+          inAppNotificationId,
+          pushSentCount: 0,
+          pushTargetedCount: 0,
+          pushFailedCount: 0,
+          pushExpiredCount: 0,
+          pushCampaignRecorded: false,
+          pushCampaignId: campaignId,
+          pushSkippedReason: 'duplicate_notification_doc',
+        });
+        return;
+      }
+
+      const safeTitle = (submission.lessonTitle || 'Writing Assignment')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 100) || 'Writing Assignment';
+      const actionRoute =
+        submission.lessonId && /^[a-zA-Z0-9_-]{1,128}$/.test(submission.lessonId)
+          ? `/writing/${submission.lessonId}`
+          : '/writing';
+      const isRevision = submission.status === 'needs_revision';
+
+      await fsCommit(
+        [
+          {
+            collection: 'notifications',
+            docId: inAppNotificationId,
+            fields: {
+              id: inAppNotificationId,
+              type: 'announcement',
+              title: isRevision ? 'Revision Requested on Writing' : 'Writing Feedback Ready',
+              message: isRevision
+                ? `Your teacher left feedback requesting a revision for "${safeTitle}". Open to view comments.`
+                : `Teacher feedback is now available for "${safeTitle}". Open to view your score and comments.`,
+              targetType: 'user',
+              targetUserId: studentId,
+              actionRoute,
+              createdBy: (caller.email || caller.uid).slice(0, 128),
+            },
+            serverTimestampFields: ['createdAt'],
+          },
+        ],
+        writeToken
+      );
+
+      res.json({
+        ok: true,
+        alreadySent: false,
+        inAppCreated: true,
+        inAppNotificationId,
+        pushSentCount: 0,
+        pushTargetedCount: 0,
+        pushFailedCount: 0,
+        pushExpiredCount: 0,
+        pushCampaignRecorded: false,
+        pushCampaignId: campaignId,
+        pushSkippedReason: 'preview_in_app_only',
+      });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      res.status(status).json({
+        error: err instanceof HttpError ? err.message : 'Unable to send writing feedback notification.',
+      });
+    }
+  });
+
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const status = err instanceof HttpError ? err.status : 400;
     const message = err instanceof Error ? err.message : 'Request failed';

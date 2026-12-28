@@ -129,6 +129,9 @@ function makeMockDurableObject() {
           kv.set(body.key, body.value);
           return Response.json({ ok: true });
         }
+        if (url.pathname === '/device/check') {
+          return Response.json({ ok: true, allowed: true, hasAnySession: false, status: 'unenrolled' });
+        }
         return Response.json({ ok: true });
       },
     }),
@@ -150,7 +153,7 @@ function makeEnv(saPrivateKeyPem) {
     IMAGEKIT_URL_ENDPOINT: 'https://ik.imagekit.io/englishparadise',
     IMAGEKIT_PUBLIC_KEY: 'public_test_key_123',
     IMAGEKIT_PRIVATE_KEY: FAKE_IK_PRIVATE_KEY,
-    APP_STATE: makeMockDurableObject(),
+    CFO_STATE: makeMockDurableObject(),
   };
 }
 

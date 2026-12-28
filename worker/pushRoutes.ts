@@ -19,14 +19,20 @@ import {
   fsListAllRawDocs,
   fsListDocs,
   fsQueryDocsByField,
+  resolveCallerMembership,
 } from './firestoreClient.ts';
 import {
   acquireInFlightLock,
+  heartbeatDeviceSessionAtomic,
   hitRateLimit,
   releaseInFlightLock,
   stateKvGet,
   stateKvSet,
 } from './stateClient.ts';
+import {
+  enforceDeviceSessionForRequest,
+  sanitizeDeviceSessionId,
+} from './deviceSessionRoutes.ts';
 import {
   base64UrlDecode,
   getVapidConfigStatus,
@@ -448,6 +454,466 @@ export async function sendMembershipRenewalNotification(
   }
 }
 
+export interface WritingFeedbackNotificationResult {
+  language: NotificationLanguage;
+  alreadySent: boolean;
+  inAppCreated: boolean;
+  inAppNotificationId: string;
+  pushSentCount: number;
+  pushTargetedCount: number;
+  pushFailedCount: number;
+  pushExpiredCount: number;
+  pushCampaignRecorded: boolean;
+  pushCampaignId: string;
+  pushSkippedReason?: string;
+}
+
+function buildWritingFeedbackCopy(
+  language: NotificationLanguage,
+  status: 'reviewed' | 'needs_revision',
+  rawLessonTitle?: string
+): {
+  inAppTitle: string;
+  inAppBody: string;
+  pushTitle: string;
+  pushBody: string;
+} {
+  const safeTitle = (rawLessonTitle || 'Writing Assignment')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100) || 'Writing Assignment';
+
+  if (language === 'my') {
+    if (status === 'needs_revision') {
+      return {
+        inAppTitle: 'Writing ပြန်လည်ပြင်ဆင်ရန်',
+        inAppBody: `"${safeTitle}" အတွက် ဆရာ၏ မှတ်ချက်ကို ကြည့်ရှုပြီး ပြန်လည်ပြင်ဆင်ပေးပါ။`,
+        pushTitle: 'Writing ပြန်လည်ပြင်ဆင်ရန်'.slice(0, MAX_TITLE_LEN),
+        pushBody: `"${safeTitle}" အတွက် ဆရာ၏ မှတ်ချက်ကို ကြည့်ရှုပြီး ပြန်လည်ပြင်ဆင်ပေးပါ။`.slice(
+          0,
+          MAX_MESSAGE_LEN
+        ),
+      };
+    }
+    return {
+      inAppTitle: 'Writing စစ်ဆေးချက် ရရှိပါပြီ',
+      inAppBody: `"${safeTitle}" အတွက် ဆရာ၏ စစ်ဆေးချက်နှင့် အမှတ်များကို ကြည့်ရှုနိုင်ပါပြီ။`,
+      pushTitle: 'Writing စစ်ဆေးချက် ရရှိပါပြီ'.slice(0, MAX_TITLE_LEN),
+      pushBody: `"${safeTitle}" အတွက် ဆရာ၏ စစ်ဆေးချက်နှင့် အမှတ်များကို ကြည့်ရှုနိုင်ပါပြီ။`.slice(
+        0,
+        MAX_MESSAGE_LEN
+      ),
+    };
+  }
+
+  if (status === 'needs_revision') {
+    return {
+      inAppTitle: 'Revision Requested on Writing',
+      inAppBody: `Your teacher left feedback requesting a revision for "${safeTitle}". Open to view comments.`,
+      pushTitle: 'Revision Requested on Writing'.slice(0, MAX_TITLE_LEN),
+      pushBody: `Teacher feedback is available for "${safeTitle}". Open to review and revise.`.slice(
+        0,
+        MAX_MESSAGE_LEN
+      ),
+    };
+  }
+  return {
+    inAppTitle: 'Writing Feedback Ready',
+    inAppBody: `Teacher feedback is now available for "${safeTitle}". Open to view your score and comments.`,
+    pushTitle: 'Writing Feedback Ready'.slice(0, MAX_TITLE_LEN),
+    pushBody: `Teacher feedback is now available for "${safeTitle}". Open to view your feedback.`.slice(
+      0,
+      MAX_MESSAGE_LEN
+    ),
+  };
+}
+
+/**
+ * Send an idempotent student notification after a teacher/admin saves writing feedback.
+ * Uses:
+ *   - In-app Firestore `notifications` (targeted strictly to `studentId`)
+ *   - Existing Web Push infrastructure (`pushSubscriptions`, `pushPreferences`,
+ *     `pushNotifications`, `pushDeliveryLogs`) using category `admin_announcement`
+ *     so existing preference documents stay 100% compatible.
+ * Never includes private teacher feedback text or scores in push payloads or history.
+ */
+export async function sendWritingFeedbackNotification(
+  env: WorkerEnv,
+  options: {
+    submissionId: string;
+    studentId: string;
+    lessonId?: string;
+    lessonTitle?: string;
+    status: 'reviewed' | 'needs_revision';
+    actorUid?: string;
+    actorEmailOrId?: string;
+    adminBearerToken?: string;
+    preferredLanguage?: NotificationLanguage;
+  }
+): Promise<WritingFeedbackNotificationResult> {
+  const { submissionId, studentId, lessonId, lessonTitle, status, actorUid, actorEmailOrId, adminBearerToken } =
+    options;
+  const safeSubSlug = submissionId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  const campaignId = `wfb_${safeSubSlug}_${status}`.slice(0, 64);
+  const inAppNotificationId = `notif_${campaignId}`;
+  const defaultResult: WritingFeedbackNotificationResult = {
+    language: 'en',
+    alreadySent: false,
+    inAppCreated: false,
+    inAppNotificationId,
+    pushSentCount: 0,
+    pushTargetedCount: 0,
+    pushFailedCount: 0,
+    pushExpiredCount: 0,
+    pushCampaignRecorded: false,
+    pushCampaignId: campaignId,
+  };
+
+  if (
+    !submissionId ||
+    !isValidFirestoreId(submissionId) ||
+    !studentId ||
+    studentId === 'guest' ||
+    !isValidFirestoreId(studentId) ||
+    (status !== 'reviewed' && status !== 'needs_revision')
+  ) {
+    return { ...defaultResult, pushSkippedReason: 'invalid_target' };
+  }
+
+  const language = options.preferredLanguage
+    ? normalizeNotificationLanguage(options.preferredLanguage)
+    : await getSavedUserLanguage(env, studentId);
+  const copy = buildWritingFeedbackCopy(language, status, lessonTitle);
+  const rawRoute =
+    lessonId && isValidFirestoreId(lessonId) ? `/writing/${lessonId}` : '/writing';
+  const destinationUrl = sanitizePushDestinationUrl(rawRoute) || '/writing';
+
+  const lockKey = `push:wfb_lock:${submissionId}:${status}`;
+  const acquired = await acquireInFlightLock(env, lockKey, 30_000).catch(() => false);
+  if (!acquired) {
+    return {
+      ...defaultResult,
+      language,
+      alreadySent: true,
+      pushSkippedReason: 'already_in_flight',
+    };
+  }
+
+  try {
+    const dedupeEventKey = `push:wfb_done:${submissionId}:${status}`;
+    const alreadyDone = await stateKvGet<boolean>(env, dedupeEventKey).catch(() => null);
+    if (alreadyDone) {
+      return {
+        ...defaultResult,
+        language,
+        alreadySent: true,
+        pushSkippedReason: 'duplicate_event',
+      };
+    }
+
+    const saToken = await mintServiceAccountFirestoreToken(env).catch(() => null);
+    const token = saToken || adminBearerToken || '';
+    if (!token) {
+      return {
+        ...defaultResult,
+        language,
+        pushSkippedReason: 'firestore_token_unavailable',
+      };
+    }
+
+    // Double-check Firestore for an existing deterministic notification doc (survives DO restarts)
+    const existingInApp = await fsGetDoc<{ id: string }>(
+      env,
+      'notifications',
+      inAppNotificationId,
+      token
+    ).catch(() => null);
+    if (existingInApp) {
+      await stateKvSet(env, dedupeEventKey, true, null).catch(() => {});
+      return {
+        ...defaultResult,
+        language,
+        alreadySent: true,
+        pushSkippedReason: 'duplicate_notification_doc',
+      };
+    }
+
+    // 1. In-app notification targeted STRICTLY to the student (`targetUserId: studentId`)
+    let inAppCreated = false;
+    try {
+      await fsCommit(
+        env,
+        [
+          {
+            collection: 'notifications',
+            docId: inAppNotificationId,
+            fields: {
+              id: inAppNotificationId,
+              type: 'announcement',
+              title: copy.inAppTitle.slice(0, 160),
+              message: copy.inAppBody.slice(0, 2000),
+              targetType: 'user',
+              targetUserId: studentId,
+              actionRoute: destinationUrl.slice(0, 160),
+              createdBy: (actorEmailOrId || 'instructor').slice(0, 128),
+            },
+            serverTimestampFields: ['createdAt'],
+          },
+        ],
+        token
+      );
+      inAppCreated = true;
+    } catch (err) {
+      console.warn('[push:writing-feedback] in-app notification create failed', submissionId, err);
+    }
+
+    // 2. Web Push delivery (independent of in-app notification result)
+    let pushSentCount = 0;
+    let pushTargetedCount = 0;
+    let pushFailedCount = 0;
+    let pushExpiredCount = 0;
+    let pushSkippedPreferenceCount = 0;
+    let pushSkippedReason: string | undefined;
+    let pushCampaignRecorded = false;
+    let lastPushError = '';
+
+    try {
+      const vapid = getVapidConfigStatus(env);
+      if (!vapid.configured) {
+        pushSkippedReason = 'vapid_not_configured';
+      } else {
+        const pref = await fsGetDoc<PushPreferences>(
+          env,
+          'pushPreferences',
+          studentId,
+          token
+        ).catch(() => null);
+        const globallyEnabled = pref ? pref.enabled !== false : true;
+        const categoryEnabled = pref?.categories
+          ? pref.categories.admin_announcement !== false
+          : true;
+
+        if (!globallyEnabled) {
+          pushSkippedReason = 'push_disabled_by_user';
+          pushSkippedPreferenceCount = 1;
+        } else if (!categoryEnabled) {
+          pushSkippedReason = 'category_disabled_by_user';
+          pushSkippedPreferenceCount = 1;
+        } else {
+          const userSubs = await fsQueryDocsByField<StoredPushSubscription>(
+            env,
+            'pushSubscriptions',
+            'userId',
+            studentId,
+            token,
+            30
+          ).catch(() => [] as StoredPushSubscription[]);
+
+          const activeSubs = userSubs.filter(
+            (sub) => sub && sub.enabled && sub.endpoint && sub.keys?.p256dh && sub.keys?.auth
+          );
+          pushTargetedCount = activeSubs.length;
+
+          if (activeSubs.length === 0) {
+            pushSkippedReason = 'no_active_subscriptions';
+          } else {
+            const expiredSubIds: string[] = [];
+
+            for (const sub of activeSubs) {
+              const devDedupeKey = `push:wfb_sent:${submissionId}:${status}:${sub.endpointHash}`;
+              const sentBefore = await stateKvGet<boolean>(env, devDedupeKey).catch(() => null);
+              if (sentBefore) {
+                pushSentCount += 1;
+                continue;
+              }
+
+              const logId = `${campaignId}_${sub.endpointHash.slice(0, 20)}`;
+              const sendRes = await sendWebPushNotification(
+                env,
+                {
+                  endpoint: sub.endpoint,
+                  p256dh: sub.keys.p256dh,
+                  auth: sub.keys.auth,
+                },
+                {
+                  title: copy.pushTitle,
+                  body: copy.pushBody,
+                  url: destinationUrl,
+                  category: 'admin_announcement',
+                  campaignId,
+                  tag: campaignId,
+                  icon: PUSH_ICON_URL,
+                  badge: PUSH_ICON_URL,
+                }
+              );
+
+              if (sendRes.outcome === 'sent') {
+                pushSentCount += 1;
+                await stateKvSet(env, devDedupeKey, true, null).catch(() => {});
+                await fsCommit(
+                  env,
+                  [
+                    {
+                      collection: 'pushDeliveryLogs',
+                      docId: logId,
+                      fields: {
+                        id: logId,
+                        campaignId,
+                        userId: sub.userId,
+                        subscriptionId: sub.id,
+                        endpointHash: sub.endpointHash,
+                        status: 'sent',
+                        ...(sendRes.httpStatus ? { httpStatus: sendRes.httpStatus } : {}),
+                      },
+                      serverTimestampFields: ['attemptedAt'],
+                    },
+                  ],
+                  token
+                ).catch(() => {});
+              } else if (sendRes.outcome === 'expired') {
+                pushExpiredCount += 1;
+                expiredSubIds.push(sub.id);
+                lastPushError = sendRes.error || lastPushError;
+                await fsCommit(
+                  env,
+                  [
+                    {
+                      collection: 'pushDeliveryLogs',
+                      docId: logId,
+                      fields: {
+                        id: logId,
+                        campaignId,
+                        userId: sub.userId,
+                        subscriptionId: sub.id,
+                        endpointHash: sub.endpointHash,
+                        status: 'expired',
+                        ...(sendRes.httpStatus ? { httpStatus: sendRes.httpStatus } : {}),
+                        ...(sendRes.error ? { error: sendRes.error.slice(0, 280) } : {}),
+                      },
+                      serverTimestampFields: ['attemptedAt'],
+                    },
+                  ],
+                  token
+                ).catch(() => {});
+              } else {
+                pushFailedCount += 1;
+                lastPushError = sendRes.error || lastPushError;
+                await fsCommit(
+                  env,
+                  [
+                    {
+                      collection: 'pushDeliveryLogs',
+                      docId: logId,
+                      fields: {
+                        id: logId,
+                        campaignId,
+                        userId: sub.userId,
+                        subscriptionId: sub.id,
+                        endpointHash: sub.endpointHash,
+                        status: 'failed',
+                        ...(sendRes.httpStatus ? { httpStatus: sendRes.httpStatus } : {}),
+                        ...(sendRes.error ? { error: sendRes.error.slice(0, 280) } : {}),
+                      },
+                      serverTimestampFields: ['attemptedAt'],
+                    },
+                  ],
+                  token
+                ).catch(() => {});
+              }
+            }
+
+            for (const subId of expiredSubIds) {
+              await fsDeleteDoc(env, 'pushSubscriptions', subId, token).catch(() => {});
+            }
+          }
+        }
+      }
+
+      // Record a compact campaign audit doc in `pushNotifications` (without private feedback text)
+      if (pushTargetedCount > 0 || pushSkippedPreferenceCount > 0) {
+        const campaignStatus: PushCampaignStatus =
+          pushSentCount > 0 && pushFailedCount === 0 && pushExpiredCount === 0
+            ? 'sent'
+            : pushSentCount > 0
+              ? 'partially_sent'
+              : pushSkippedPreferenceCount > 0
+                ? 'cancelled'
+                : 'failed';
+        const nowIso = new Date().toISOString();
+        const campaignFields: Record<string, unknown> = {
+          id: campaignId,
+          title: copy.pushTitle,
+          message: copy.pushBody,
+          category: 'admin_announcement',
+          destinationUrl,
+          targetAudience: 'specific_users',
+          targetUserIds: [studentId],
+          status: campaignStatus,
+          deliveryStats: {
+            targetedCount: pushTargetedCount,
+            sentCount: pushSentCount,
+            failedCount: pushFailedCount,
+            expiredCount: pushExpiredCount,
+            skippedPreferenceCount: pushSkippedPreferenceCount,
+          },
+          ...(pushSentCount > 0 ? { sentAt: nowIso } : {}),
+          ...(lastPushError ? { lastError: lastPushError.slice(0, 400) } : {}),
+          ...(actorUid ? { createdByUid: actorUid.slice(0, 128) } : {}),
+          ...(actorEmailOrId ? { createdByEmail: actorEmailOrId.slice(0, 200) } : {}),
+        };
+        try {
+          await fsCommit(
+            env,
+            [
+              {
+                collection: 'pushNotifications',
+                docId: campaignId,
+                fields: campaignFields,
+                serverTimestampFields: ['createdAt', 'updatedAt'],
+              },
+            ],
+            token
+          );
+          pushCampaignRecorded = true;
+        } catch (err) {
+          console.warn('[push:writing-feedback] campaign audit write failed', campaignId, err);
+        }
+      }
+    } catch (err) {
+      pushFailedCount += 1;
+      pushSkippedReason = pushSkippedReason || 'push_delivery_error';
+      console.warn('[push:writing-feedback] push delivery error', submissionId, err);
+    }
+
+    // Mark event processed when in-app succeeded, push succeeded, or user opted out via preferences.
+    // Leave unmarked on total transient failure so a retry can succeed.
+    if (
+      inAppCreated ||
+      pushSentCount > 0 ||
+      pushSkippedReason === 'push_disabled_by_user' ||
+      pushSkippedReason === 'category_disabled_by_user'
+    ) {
+      await stateKvSet(env, dedupeEventKey, true, null).catch(() => {});
+    }
+
+    return {
+      language,
+      alreadySent: false,
+      inAppCreated,
+      inAppNotificationId,
+      pushSentCount,
+      pushTargetedCount,
+      pushFailedCount,
+      pushExpiredCount,
+      pushCampaignRecorded,
+      pushCampaignId: campaignId,
+      ...(pushSkippedReason ? { pushSkippedReason } : {}),
+    };
+  } finally {
+    await releaseInFlightLock(env, lockKey).catch(() => {});
+  }
+}
+
 async function fsListAllDocs<T>(
   env: WorkerEnv,
   collectionName: string,
@@ -477,6 +943,8 @@ interface StoredPushSubscription {
   browser?: string;
   deviceLabel?: string;
   isStandalone?: boolean;
+  deviceSessionId?: string;
+  revokedByDeviceSession?: boolean;
   enabled: boolean;
   failureCount?: number;
   lastSuccessAt?: string;
@@ -557,8 +1025,11 @@ function isAdminCaller(env: WorkerEnv, caller: VerifiedFirebaseCaller): boolean 
   const adminEmail = getWorkerAdminEmail(env);
   return (
     caller.emailVerified === true &&
-    caller.signInProvider === 'google.com' &&
-    caller.email.trim().toLowerCase() === adminEmail
+    caller.email.trim().toLowerCase() === adminEmail &&
+    (caller.signInProvider === 'google.com' ||
+      (caller.signInProvider === 'custom' &&
+        caller.deviceAuthProvider === 'google.com' &&
+        Boolean(caller.deviceSessionId)))
   );
 }
 
@@ -1157,7 +1628,18 @@ function jsonErr(c: Context, err: unknown, fallback: string) {
 }
 
 async function requireUser(c: PushHonoContext): Promise<VerifiedFirebaseCaller> {
-  return verifyBearerHeader(c.req.header('Authorization'), c.env);
+  const caller = await verifyBearerHeader(c.req.header('Authorization'), c.env);
+  const check = await enforceDeviceSessionForRequest(
+    c.env,
+    caller.uid,
+    c.req.header('X-Device-Session-Id'),
+    caller.deviceSessionId,
+    { failClosed: true }
+  );
+  if (!check.ok) {
+    throw new HttpError(check.status, check.error, check.code);
+  }
+  return caller;
 }
 
 async function requireAdmin(c: PushHonoContext): Promise<{
@@ -1165,6 +1647,16 @@ async function requireAdmin(c: PushHonoContext): Promise<{
   token: string;
 }> {
   const caller = await verifyBearerHeader(c.req.header('Authorization'), c.env);
+  const check = await enforceDeviceSessionForRequest(
+    c.env,
+    caller.uid,
+    c.req.header('X-Device-Session-Id'),
+    caller.deviceSessionId,
+    { failClosed: true }
+  );
+  if (!check.ok) {
+    throw new HttpError(check.status, check.error, check.code);
+  }
   if (!isAdminCaller(c.env, caller)) {
     throw new HttpError(403, 'Administrator access is required.');
   }
@@ -1262,15 +1754,57 @@ export function registerPushRoutes(app: PushHonoApp): void {
       const deviceLabel =
         typeof body.deviceLabel === 'string' ? body.deviceLabel.trim().slice(0, 120) : '';
       const isStandalone = Boolean(body.isStandalone);
+      const rawHeaderSessionId = (c.req.header('X-Device-Session-Id') || '').trim();
+      const rawBodySessionId =
+        typeof body.deviceSessionId === 'string' ? body.deviceSessionId.trim() : '';
+      if (caller.deviceSessionId && rawBodySessionId && rawBodySessionId !== caller.deviceSessionId) {
+        throw new HttpError(
+          403,
+          'Device session body does not match your authenticated session.',
+          'DEVICE_SESSION_MISMATCH'
+        );
+      }
+      if (rawHeaderSessionId && rawBodySessionId && rawHeaderSessionId !== rawBodySessionId) {
+        throw new HttpError(
+          403,
+          'Device session header and request body do not match.',
+          'DEVICE_SESSION_MISMATCH'
+        );
+      }
+      const deviceSessionId =
+        caller.deviceSessionId || sanitizeDeviceSessionId(rawHeaderSessionId) || '';
 
       const writeToken = await resolveUserFirestoreToken(c.env, caller);
 
+      // Do not swallow non-404 errors (e.g. 403/500) so ownership checks fail closed.
       const existingSub = await fsGetDoc<StoredPushSubscription>(
         c.env,
         'pushSubscriptions',
         subscriptionId,
         writeToken
-      ).catch(() => null);
+      );
+
+      if (existingSub && existingSub.userId !== caller.uid) {
+        throw new HttpError(
+          409,
+          'This browser subscription belongs to another account. Please sign out of that account or reset notifications in browser settings.',
+          'PUSH_SUBSCRIPTION_OWNED_BY_ANOTHER_ACCOUNT'
+        );
+      }
+
+      if (
+        existingSub &&
+        existingSub.enabled === true &&
+        existingSub.revokedByDeviceSession !== true &&
+        existingSub.deviceSessionId &&
+        existingSub.deviceSessionId !== deviceSessionId
+      ) {
+        throw new HttpError(
+          409,
+          'This push subscription is actively bound to another device session.',
+          'DEVICE_SUBSCRIPTION_CONFLICT'
+        );
+      }
 
       const subFields: Record<string, unknown> = {
         id: subscriptionId,
@@ -1282,17 +1816,11 @@ export function registerPushRoutes(app: PushHonoApp): void {
         browser,
         deviceLabel,
         isStandalone,
+        ...(deviceSessionId ? { deviceSessionId } : {}),
         enabled: true,
+        revokedByDeviceSession: false,
         failureCount: 0,
       };
-
-      const usingServiceAccount = hasServiceAccountSecret(c.env);
-      if (existingSub && existingSub.userId !== caller.uid && !usingServiceAccount) {
-        throw new HttpError(
-          409,
-          'This browser subscription belongs to another account. Please sign out of that account or reset notifications in browser settings.'
-        );
-      }
 
       const writes = [
         existingSub
@@ -1301,7 +1829,6 @@ export function registerPushRoutes(app: PushHonoApp): void {
               docId: subscriptionId,
               fields: subFields,
               updateMaskPaths: [
-                'userId',
                 'endpoint',
                 'endpointHash',
                 'keys',
@@ -1309,7 +1836,9 @@ export function registerPushRoutes(app: PushHonoApp): void {
                 'browser',
                 'deviceLabel',
                 'isStandalone',
+                ...(deviceSessionId ? ['deviceSessionId'] : []),
                 'enabled',
+                'revokedByDeviceSession',
                 'failureCount',
                 'updatedAt',
               ],
@@ -1321,6 +1850,7 @@ export function registerPushRoutes(app: PushHonoApp): void {
               docId: subscriptionId,
               fields: subFields,
               serverTimestampFields: ['createdAt', 'updatedAt'],
+              mustExist: false,
             },
       ];
 
@@ -1342,10 +1872,19 @@ export function registerPushRoutes(app: PushHonoApp): void {
             categories: DEFAULT_PUSH_CATEGORIES,
           },
           serverTimestampFields: ['updatedAt'],
+          mustExist: false,
         });
       }
 
       await fsCommit(c.env, writes, writeToken);
+
+      if (deviceSessionId && c.env.CFO_STATE) {
+        await heartbeatDeviceSessionAtomic(c.env, {
+          userId: caller.uid,
+          sessionId: deviceSessionId,
+          pushSubscriptionId: subscriptionId,
+        }).catch(() => {});
+      }
 
       return c.json({
         ok: true,
@@ -1943,6 +2482,88 @@ export function registerPushRoutes(app: PushHonoApp): void {
       });
     } catch (err) {
       return jsonErr(c, err, 'Unable to send test push notification.');
+    }
+  });
+
+  // Trigger student notification (in-app + Web Push) AFTER a teacher/admin saves writing feedback.
+  app.post('/api/writing/notify-feedback', async (c) => {
+    try {
+      const caller = await requireUser(c);
+      const rl = await hitRateLimit(c.env, {
+        bucket: `writing-fb-notify:${caller.uid}`,
+        windowMs: 60_000,
+        maxCount: 20,
+      });
+      if (!rl.allowed) {
+        return c.json(
+          { error: 'Too many notification attempts. Please wait a moment and try again.' },
+          429
+        );
+      }
+
+      const membership = await resolveCallerMembership(c.env, caller);
+      if (!membership.isTeacher && !membership.isAdmin) {
+        return c.json(
+          { error: 'Only authorized teachers or administrators can send feedback notifications.' },
+          403
+        );
+      }
+
+      const body = (await c.req.json().catch(() => ({}))) as { submissionId?: unknown };
+      const submissionId = typeof body.submissionId === 'string' ? body.submissionId.trim() : '';
+      if (!submissionId || !isValidFirestoreId(submissionId)) {
+        return c.json({ error: 'A valid submissionId is required.' }, 400);
+      }
+
+      // Always read the authoritative saved submission from Firestore (never trust client fields)
+      const submission = await fsGetDoc<{
+        id?: string;
+        studentId?: string;
+        lessonId?: string;
+        lessonTitle?: string;
+        status?: string;
+      }>(c.env, 'writingSubmissions', submissionId, caller.idToken);
+      if (!submission) {
+        return c.json({ error: 'Writing submission not found.' }, 404);
+      }
+
+      if (submission.status !== 'reviewed' && submission.status !== 'needs_revision') {
+        return c.json({
+          ok: false,
+          skipped: true,
+          reason: 'Feedback has not been saved as reviewed or needs_revision yet.',
+        });
+      }
+
+      const studentId = typeof submission.studentId === 'string' ? submission.studentId.trim() : '';
+      if (!studentId || !isValidFirestoreId(studentId)) {
+        return c.json({ error: 'Submission is missing a valid studentId.' }, 400);
+      }
+
+      const result = await sendWritingFeedbackNotification(c.env, {
+        submissionId,
+        studentId,
+        lessonId: submission.lessonId,
+        lessonTitle: submission.lessonTitle,
+        status: submission.status,
+        actorUid: caller.uid,
+        actorEmailOrId: caller.email || caller.uid,
+        adminBearerToken: caller.idToken,
+      });
+
+      const ok =
+        result.alreadySent ||
+        result.inAppCreated ||
+        result.pushSentCount > 0 ||
+        result.pushSkippedReason === 'push_disabled_by_user' ||
+        result.pushSkippedReason === 'category_disabled_by_user';
+
+      return c.json({
+        ok,
+        ...result,
+      });
+    } catch (err) {
+      return jsonErr(c, err, 'Unable to send writing feedback notification.');
     }
   });
 }

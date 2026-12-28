@@ -1,4 +1,10 @@
-import { resolveApiUrl } from './apiClient';
+import {
+  apiFetch,
+  checkResponseForDeviceRevocation,
+  getDeviceSessionHeaders,
+  getStoredDeviceSessionId,
+  resolveApiUrl,
+} from './apiClient';
 import { auth } from '../firebase';
 import type {
   AdminPushStatus,
@@ -181,6 +187,41 @@ export function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuf
   return outputArray;
 }
 
+const PUSH_LAST_OWNER_KEY = 'ep_push_last_owner_uid';
+
+export function getLastPushOwnerUid(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return (window.localStorage.getItem(PUSH_LAST_OWNER_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function setLastPushOwnerUid(uid: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (uid) {
+      window.localStorage.setItem(PUSH_LAST_OWNER_KEY, uid);
+    } else {
+      window.localStorage.removeItem(PUSH_LAST_OWNER_KEY);
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+/**
+ * Returns true when a silent background push sync is safe for `uid`.
+ * Prevents a newly signed-in account on a shared browser from silently
+ * taking over a previous user's active push subscription.
+ */
+export function canSilentlySyncPushForUser(uid: string): boolean {
+  if (!uid) return false;
+  const owner = getLastPushOwnerUid();
+  return !owner || owner === uid;
+}
+
 async function getAuthHeaders(): Promise<Record<string, string>> {
   const user = auth.currentUser;
   if (!user) {
@@ -190,12 +231,14 @@ async function getAuthHeaders(): Promise<Record<string, string>> {
   return {
     Authorization: `Bearer ${token}`,
     'Content-Type': 'application/json',
+    ...getDeviceSessionHeaders(user.uid),
   };
 }
 
 async function parseJsonOrThrow<T>(res: Response, fallbackMsg: string): Promise<T> {
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string; code?: string };
   if (!res.ok) {
+    checkResponseForDeviceRevocation(res.status, data);
     throw new Error(data?.error || fallbackMsg);
   }
   return data;
@@ -265,9 +308,11 @@ async function postSubscriptionToBackend(
   sub: PushSubscription,
   env: PushEnvironmentInfo
 ): Promise<{ subscriptionId: string; endpoint: string }> {
+  const user = auth.currentUser;
+  const deviceSessionId = getStoredDeviceSessionId(user?.uid);
   const serialized = sub.toJSON();
   const headers = await getAuthHeaders();
-  const res = await fetch(resolveApiUrl('/api/push/subscribe'), {
+  const res = await apiFetch(resolveApiUrl('/api/push/subscribe'), {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -279,12 +324,16 @@ async function postSubscriptionToBackend(
       browser: env.browser,
       deviceLabel: env.deviceLabel,
       isStandalone: env.isStandalone,
+      ...(deviceSessionId ? { deviceSessionId } : {}),
     }),
   });
   const data = await parseJsonOrThrow<{ ok: boolean; subscriptionId: string }>(
     res,
     'Failed to save push notification subscription.'
   );
+  if (user?.uid) {
+    setLastPushOwnerUid(user.uid);
+  }
   return { subscriptionId: data.subscriptionId, endpoint: sub.endpoint };
 }
 
@@ -299,7 +348,7 @@ async function ensureMatchingPushSubscription(
     if (staleEndpoint && auth.currentUser) {
       const headers = await getAuthHeaders().catch(() => null);
       if (headers) {
-        await fetch(resolveApiUrl('/api/push/unsubscribe'), {
+        await apiFetch(resolveApiUrl('/api/push/unsubscribe'), {
           method: 'POST',
           headers,
           body: JSON.stringify({ endpoint: staleEndpoint }),
@@ -366,17 +415,18 @@ export async function unsubscribeCurrentDevice(): Promise<void> {
   }
   if (endpoint && auth.currentUser) {
     const headers = await getAuthHeaders();
-    await fetch(resolveApiUrl('/api/push/unsubscribe'), {
+    await apiFetch(resolveApiUrl('/api/push/unsubscribe'), {
       method: 'POST',
       headers,
       body: JSON.stringify({ endpoint }),
     }).catch(() => {});
   }
+  setLastPushOwnerUid('');
 }
 
 export async function removeUserPushDevice(subscriptionId: string): Promise<void> {
   const headers = await getAuthHeaders();
-  const res = await fetch(resolveApiUrl('/api/push/unsubscribe'), {
+  const res = await apiFetch(resolveApiUrl('/api/push/unsubscribe'), {
     method: 'POST',
     headers,
     body: JSON.stringify({ subscriptionId }),
@@ -401,7 +451,7 @@ export async function fetchUserPushPreferences(): Promise<{
   firestoreError?: string;
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch(resolveApiUrl('/api/push/preferences'), { headers });
+  const res = await apiFetch(resolveApiUrl('/api/push/preferences'), { headers });
   return parseJsonOrThrow(res, 'Unable to load notification preferences.');
 }
 
@@ -410,7 +460,7 @@ export async function saveUserPushPreferences(payload: {
   categories: PushCategoryPreferences;
 }): Promise<PushPreferences> {
   const headers = await getAuthHeaders();
-  const res = await fetch(resolveApiUrl('/api/push/preferences'), {
+  const res = await apiFetch(resolveApiUrl('/api/push/preferences'), {
     method: 'PUT',
     headers,
     body: JSON.stringify(payload),
@@ -426,13 +476,13 @@ export async function saveUserPushPreferences(payload: {
 
 export async function fetchAdminPushStatus(): Promise<AdminPushStatus> {
   const headers = await getAuthHeaders();
-  const res = await fetch(resolveApiUrl('/api/admin/push/status'), { headers });
+  const res = await apiFetch(resolveApiUrl('/api/admin/push/status'), { headers });
   return parseJsonOrThrow<AdminPushStatus>(res, 'Unable to load Web Push status.');
 }
 
 export async function fetchAdminPushCampaigns(): Promise<PushCampaign[]> {
   const headers = await getAuthHeaders();
-  const res = await fetch(resolveApiUrl('/api/admin/push/campaigns'), { headers });
+  const res = await apiFetch(resolveApiUrl('/api/admin/push/campaigns'), { headers });
   const data = await parseJsonOrThrow<{ campaigns: PushCampaign[] }>(
     res,
     'Unable to load push campaigns.'
@@ -456,7 +506,7 @@ export async function createAdminPushCampaign(
   input: SavePushCampaignInput
 ): Promise<{ campaign: PushCampaign; stats?: PushDeliveryStats; vapidMissing?: boolean }> {
   const headers = await getAuthHeaders();
-  const res = await fetch(resolveApiUrl('/api/admin/push/campaigns'), {
+  const res = await apiFetch(resolveApiUrl('/api/admin/push/campaigns'), {
     method: 'POST',
     headers,
     body: JSON.stringify(input),
@@ -469,7 +519,7 @@ export async function updateAdminPushCampaign(
   input: Omit<SavePushCampaignInput, 'mode'> & { mode?: 'draft' | 'scheduled' }
 ): Promise<{ campaign: PushCampaign }> {
   const headers = await getAuthHeaders();
-  const res = await fetch(resolveApiUrl(`/api/admin/push/campaigns/${encodeURIComponent(id)}`), {
+  const res = await apiFetch(resolveApiUrl(`/api/admin/push/campaigns/${encodeURIComponent(id)}`), {
     method: 'PUT',
     headers,
     body: JSON.stringify(input),
@@ -481,7 +531,7 @@ export async function sendAdminPushCampaignNow(
   id: string
 ): Promise<{ campaign: PushCampaign; stats: PushDeliveryStats; vapidMissing?: boolean }> {
   const headers = await getAuthHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     resolveApiUrl(`/api/admin/push/campaigns/${encodeURIComponent(id)}/send`),
     { method: 'POST', headers }
   );
@@ -490,7 +540,7 @@ export async function sendAdminPushCampaignNow(
 
 export async function cancelAdminPushCampaign(id: string): Promise<{ campaign: PushCampaign }> {
   const headers = await getAuthHeaders();
-  const res = await fetch(
+  const res = await apiFetch(
     resolveApiUrl(`/api/admin/push/campaigns/${encodeURIComponent(id)}/cancel`),
     { method: 'POST', headers }
   );
@@ -499,7 +549,7 @@ export async function cancelAdminPushCampaign(id: string): Promise<{ campaign: P
 
 export async function deleteAdminPushCampaign(id: string): Promise<void> {
   const headers = await getAuthHeaders();
-  const res = await fetch(resolveApiUrl(`/api/admin/push/campaigns/${encodeURIComponent(id)}`), {
+  const res = await apiFetch(resolveApiUrl(`/api/admin/push/campaigns/${encodeURIComponent(id)}`), {
     method: 'DELETE',
     headers,
   });
@@ -515,7 +565,7 @@ export async function sendAdminSelfTestPush(): Promise<{
   vapidMissing?: boolean;
 }> {
   const headers = await getAuthHeaders();
-  const res = await fetch(resolveApiUrl('/api/admin/push/test-self'), {
+  const res = await apiFetch(resolveApiUrl('/api/admin/push/test-self'), {
     method: 'POST',
     headers,
   });

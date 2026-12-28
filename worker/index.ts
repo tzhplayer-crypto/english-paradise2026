@@ -7,6 +7,19 @@ import {
   setSavedUserLanguage,
 } from './pushRoutes.ts';
 import { registerWritingTelegramRoutes } from './writingTelegramRoutes.ts';
+import {
+  enforceDeviceSessionForRequest,
+  registerDeviceSessionRoutes,
+} from './deviceSessionRoutes.ts';
+import {
+  buildUnexpectedOcrFailureResult,
+  handleScheduledPaymentAiRetries,
+  hasDurablePaymentProof,
+  listPaymentAiRetryJobs,
+  processPaymentAiRetryJob,
+  recordPaymentAiFailure,
+  recordPaymentAiProofUnavailable,
+} from './paymentAiRetry.ts';
 import { getVapidConfigStatus } from './webPush.ts';
 import {
   formatBackendMediaUrl,
@@ -465,7 +478,7 @@ app.use('*', async (c, next) => {
         headers: {
           'Access-Control-Allow-Origin': origin,
           'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Requested-With',
+          'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Requested-With, X-Device-Session-Id',
           'Access-Control-Allow-Credentials': 'true',
           'Access-Control-Max-Age': '86400',
           Vary: 'Origin',
@@ -489,11 +502,27 @@ app.use('*', async (c, next) => {
 const requireAuth = async (c: AppContext, next: () => Promise<void>) => {
   try {
     const caller = await verifyBearerHeader(c.req.header('authorization'), c.env);
+    const sessionCheck = await enforceDeviceSessionForRequest(
+      c.env,
+      caller.uid,
+      c.req.header('x-device-session-id'),
+      caller.deviceSessionId,
+      { failClosed: true }
+    );
+    if (!sessionCheck.ok) {
+      return c.json(
+        { error: sessionCheck.error, code: sessionCheck.code },
+        sessionCheck.status
+      );
+    }
     c.set('verifiedCaller', caller);
     await next();
   } catch (err) {
     if (err instanceof HttpError) {
-      return c.json({ error: err.message }, err.status as 401 | 403 | 500);
+      return c.json(
+        { error: err.message, ...(err.code ? { code: err.code } : {}) },
+        err.status as 401 | 403 | 500 | 503
+      );
     }
     return c.json({ error: 'Authentication required.' }, 401);
   }
@@ -1521,8 +1550,8 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
         try {
           if (imagekitUploadStatus === 'failed') {
             const paymentOcrReason = imagekitUploadError
-              ? `Private ImageKit screenshot upload failed: ${imagekitUploadError}. Manual review required.`
-              : 'Private ImageKit screenshot upload failed. Manual review required.';
+              ? `Private ImageKit screenshot upload failed: ${imagekitUploadError}. Review via Telegram or ask student to re-upload.`
+              : 'Private ImageKit screenshot upload failed. Review via Telegram or ask student to re-upload.';
             await fsCommit(
               envSnapshot,
               [
@@ -1547,6 +1576,13 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
               ],
               paymentFirestoreToken
             ).catch(() => {});
+            await recordPaymentAiProofUnavailable(envSnapshot, {
+              paymentId: subId,
+              userId: callerUid,
+              errorCode: 'IMAGEKIT_UPLOAD_FAILED',
+              reason: paymentOcrReason,
+              firestoreToken: paymentFirestoreToken,
+            }).catch(() => {});
           } else {
             const ocrResult = await verifyPaymentScreenshotWithGemini(envSnapshot, {
               imageBytes: validatedImage.bytes,
@@ -1764,15 +1800,46 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
                   reason: sanitizeOcrError(persistErr, [envSnapshot.GEMINI_API_KEY]),
                 });
               });
+
+              if (persistedResult.status === 'failed') {
+                if (
+                  imagekitUploadStatus === 'stored' &&
+                  hasDurablePaymentProof(uploadedIkFilePath)
+                ) {
+                  await recordPaymentAiFailure(envSnapshot, {
+                    paymentId: subId,
+                    userId: callerUid,
+                    ocrResult: persistedResult,
+                    proofAvailable: true,
+                    screenshotStorageFilePath: uploadedIkFilePath,
+                    firestoreToken: paymentFirestoreToken,
+                  }).catch((retryErr) => {
+                    console.warn('[payments/submit] Unable to enqueue payment AI retry job', {
+                      subscriptionId: subId,
+                      reason: sanitizeOcrError(retryErr, [envSnapshot.GEMINI_API_KEY]),
+                    });
+                  });
+                } else {
+                  await recordPaymentAiProofUnavailable(envSnapshot, {
+                    paymentId: subId,
+                    userId: callerUid,
+                    errorCode: 'PROOF_UNAVAILABLE',
+                    reason:
+                      'Payment proof is not stored in private ImageKit; automatic AI retry is disabled. Manual review required.',
+                    firestoreToken: paymentFirestoreToken,
+                  }).catch(() => {});
+                }
+              }
             }
           }
         } catch (ocrErr) {
-          const safeOcrErr = sanitizeOcrError(ocrErr, [
+          const ocrSecrets = [
             envSnapshot.GEMINI_API_KEY,
             envSnapshot.IMAGEKIT_PRIVATE_KEY,
             envSnapshot.IMAGEKIT_PUBLIC_KEY,
             envSnapshot.IMAGEKIT_URL_ENDPOINT,
-          ]);
+          ];
+          const safeOcrErr = sanitizeOcrError(ocrErr, ocrSecrets);
           console.warn('[payments/submit] Gemini OCR failed unexpectedly', {
             subscriptionId: subId,
             reason: safeOcrErr,
@@ -1801,6 +1868,34 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
             ],
             paymentFirestoreToken
           ).catch(() => {});
+          if (imagekitUploadStatus === 'stored' && hasDurablePaymentProof(uploadedIkFilePath)) {
+            const unexpectedOcrResult = buildUnexpectedOcrFailureResult(ocrErr, ocrSecrets);
+            await recordPaymentAiFailure(envSnapshot, {
+              paymentId: subId,
+              userId: callerUid,
+              ocrResult: unexpectedOcrResult,
+              proofAvailable: true,
+              screenshotStorageFilePath: uploadedIkFilePath,
+              firestoreToken: paymentFirestoreToken,
+            }).catch((retryErr) => {
+              console.warn('[payments/submit] Unable to classify unexpected OCR failure for retry', {
+                subscriptionId: subId,
+                reason: sanitizeOcrError(retryErr, ocrSecrets),
+              });
+            });
+          } else {
+            await recordPaymentAiProofUnavailable(envSnapshot, {
+              paymentId: subId,
+              userId: callerUid,
+              errorCode:
+                imagekitUploadStatus === 'failed'
+                  ? 'IMAGEKIT_UPLOAD_FAILED'
+                  : 'PROOF_UNAVAILABLE',
+              reason:
+                'Unexpected OCR error occurred and payment proof is not stored in private ImageKit. Manual review required.',
+              firestoreToken: paymentFirestoreToken,
+            }).catch(() => {});
+          }
         }
       }
 
@@ -4745,6 +4840,43 @@ app.get('/api/private/writing-attachments/:filename', requireAuth, async (c) => 
   }
 });
 
+// Admin-only Payment AI Retry Queue endpoints
+app.get('/api/admin/payments/ai-retries', requireAuth, async (c) => {
+  try {
+    const caller = c.get('verifiedCaller');
+    const membership = await resolveCallerMembership(c.env, caller);
+    if (!membership.isAdmin) {
+      return c.json({ error: 'Only authorized administrators can view AI retry jobs.' }, 403);
+    }
+    const token = hasServiceAccountSecret(c.env)
+      ? (await mintServiceAccountFirestoreToken(c.env).catch(() => null)) || caller.idToken
+      : caller.idToken;
+    const result = await listPaymentAiRetryJobs(c.env, token);
+    return c.json({ ok: true, ...result });
+  } catch (err) {
+    return errorResponse(c, err, 'Unable to load payment AI retry jobs.');
+  }
+});
+
+app.post('/api/admin/payments/ai-retries/:jobId/retry', requireAuth, async (c) => {
+  try {
+    const caller = c.get('verifiedCaller');
+    const membership = await resolveCallerMembership(c.env, caller);
+    if (!membership.isAdmin) {
+      return c.json({ error: 'Only authorized administrators can retry payment AI jobs.' }, 403);
+    }
+    const jobId = c.req.param('jobId') || '';
+    if (!isValidFirestoreId(jobId) || !jobId.startsWith('pair_')) {
+      return c.json({ error: 'Invalid retry job ID.' }, 400);
+    }
+    const outcome = await processPaymentAiRetryJob(c.env, jobId, { forceManual: true });
+    return c.json({ ok: true, ...outcome });
+  } catch (err) {
+    return errorResponse(c, err, 'Unable to retry payment AI job.');
+  }
+});
+
+registerDeviceSessionRoutes(app);
 registerPushRoutes(app);
 registerWritingTelegramRoutes(app);
 
@@ -4758,6 +4890,11 @@ export default {
     env: WorkerEnv,
     ctx: ExecutionContext
   ) => {
-    ctx.waitUntil(handleScheduledPush(env));
+    ctx.waitUntil(
+      Promise.allSettled([
+        handleScheduledPush(env),
+        handleScheduledPaymentAiRetries(env),
+      ])
+    );
   },
 };

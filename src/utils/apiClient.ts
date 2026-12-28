@@ -92,3 +92,188 @@ export function isBackendProtectedApiUrl(url: string): boolean {
     return false;
   }
 }
+
+export const DEVICE_SESSION_STORAGE_PREFIX = 'ep_device_session_id:';
+export const DEVICE_SESSION_REVOKED_EVENT = 'ep:device-session-revoked';
+
+export function getStoredDeviceSessionId(uid?: string | null): string {
+  if (!uid || typeof window === 'undefined') return '';
+  try {
+    return (window.localStorage.getItem(`${DEVICE_SESSION_STORAGE_PREFIX}${uid}`) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredDeviceSessionId(uid: string, sessionId: string): void {
+  if (!uid || typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(`${DEVICE_SESSION_STORAGE_PREFIX}${uid}`, sessionId);
+  } catch {
+    // Non-fatal in private browsing contexts
+  }
+}
+
+export function clearStoredDeviceSessionId(uid?: string | null): void {
+  if (!uid || typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(`${DEVICE_SESSION_STORAGE_PREFIX}${uid}`);
+  } catch {
+    // Non-fatal
+  }
+}
+
+export function getDeviceSessionHeaders(uid?: string | null): Record<string, string> {
+  const sessionId = getStoredDeviceSessionId(uid);
+  return sessionId ? { 'X-Device-Session-Id': sessionId } : {};
+}
+
+export function notifyDeviceSessionRevoked(message?: string, code = 'DEVICE_SESSION_REVOKED'): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent(DEVICE_SESSION_REVOKED_EVENT, {
+      detail: { code, message: message || 'This device was signed out from another session.' },
+    })
+  );
+}
+
+/**
+ * Checks a JSON API response payload for server-enforced device revocation
+ * and dispatches the global revocation event when detected.
+ */
+export function checkResponseForDeviceRevocation(status: number, data: unknown): boolean {
+  if (status !== 401 && status !== 403) return false;
+  const payload = data as { code?: string; error?: string } | null;
+  if (payload?.code === 'DEVICE_SESSION_REVOKED' || payload?.code === 'DEVICE_SESSION_INACTIVE') {
+    notifyDeviceSessionRevoked(payload.error, payload.code);
+    return true;
+  }
+  return false;
+}
+
+let activeUidProvider: () => string | null = () => null;
+let fetchInterceptorInstalled = false;
+let capturedNativeFetch: typeof fetch | null = null;
+
+export function setActiveDeviceSessionUidProvider(fn: () => string | null): void {
+  activeUidProvider = fn;
+}
+
+function isOurBackendApiEndpoint(rawUrl: string): boolean {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/api/')) return true;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    if (!parsed.pathname.startsWith('/api/')) return false;
+    const base = getApiBaseUrl();
+    const apiOrigin = base ? new URL(base).origin : '';
+    const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+    return Boolean(
+      (apiOrigin && parsed.origin === apiOrigin) ||
+        (currentOrigin && parsed.origin === currentOrigin)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getBaseFetch(): typeof fetch {
+  if (capturedNativeFetch) return capturedNativeFetch;
+  if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
+    return window.fetch.bind(window);
+  }
+  return globalThis.fetch.bind(globalThis);
+}
+
+/**
+ * Wrapper around `fetch` that:
+ * 1. Attaches `X-Device-Session-Id` ONLY to authenticated `/api/*` requests targeting our own backend.
+ * 2. Detects `DEVICE_SESSION_REVOKED` / `DEVICE_SESSION_INACTIVE` responses and notifies AppContext immediately.
+ * Works reliably even in sandboxed/preview environments where `window.fetch` is a read-only getter.
+ */
+export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const baseFetch = getBaseFetch();
+  const urlStr =
+    typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+
+  if (!isOurBackendApiEndpoint(urlStr)) {
+    return baseFetch(input, init);
+  }
+
+  const headers = new Headers(
+    init?.headers ?? (input instanceof Request ? input.headers : undefined)
+  );
+  const hasAuth = headers.has('Authorization');
+  if (hasAuth && !headers.has('X-Device-Session-Id')) {
+    const uid = activeUidProvider();
+    const sessionId = getStoredDeviceSessionId(uid);
+    if (sessionId) {
+      headers.set('X-Device-Session-Id', sessionId);
+    }
+  }
+
+  const nextInit: RequestInit = hasAuth ? { ...(init || {}), headers } : init || {};
+  const response = await baseFetch(input, nextInit);
+
+  if (hasAuth && (response.status === 401 || response.status === 403)) {
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      void response
+        .clone()
+        .json()
+        .then((body) => {
+          checkResponseForDeviceRevocation(response.status, body);
+        })
+        .catch(() => {});
+    }
+  }
+
+  return response;
+}
+
+/**
+ * Installs a single idempotent fetch wrapper on `window.fetch` when the host
+ * environment permits redefining it. Safely no-ops if `window.fetch` is a
+ * non-configurable or getter-only property (in which case direct `apiFetch`
+ * calls still enforce device session headers and revocation detection).
+ */
+export function installDeviceSessionFetchInterceptor(): void {
+  if (fetchInterceptorInstalled || typeof window === 'undefined' || typeof window.fetch !== 'function') {
+    return;
+  }
+  fetchInterceptorInstalled = true;
+  capturedNativeFetch = window.fetch.bind(window);
+
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(window, 'fetch');
+    if (descriptor && !descriptor.configurable && !descriptor.writable) {
+      return;
+    }
+    const wrappedFetch: typeof fetch = (input: RequestInfo | URL, init?: RequestInit) =>
+      apiFetch(input, init);
+
+    if (descriptor && !descriptor.writable) {
+      Object.defineProperty(window, 'fetch', {
+        value: wrappedFetch,
+        configurable: true,
+        writable: true,
+      });
+    } else if (!descriptor) {
+      Object.defineProperty(window, 'fetch', {
+        value: wrappedFetch,
+        configurable: true,
+        writable: true,
+      });
+    } else {
+      window.fetch = wrappedFetch;
+    }
+  } catch {
+    // Host environment exposes a read-only/getter-only window.fetch; rely on apiFetch() directly.
+  }
+}

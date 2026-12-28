@@ -373,7 +373,7 @@ export const EN_MESSAGES = {
 
   // Post-Sign-In Notification Prompt
   'pushPrompt.title': 'Stay Updated!',
-  'pushPrompt.description': 'Receive important updates about new lessons, writing feedback, membership status, and announcements.',
+  'pushPrompt.description': 'Enable notifications to receive important updates about your lessons, assignments, teacher feedback, and membership.',
   'pushPrompt.allowBtn': 'Allow Notifications',
   'pushPrompt.allowingBtn': 'Enabling...',
   'pushPrompt.maybeLaterBtn': 'Maybe Later',
@@ -382,12 +382,28 @@ export const EN_MESSAGES = {
   'pushPrompt.doneBtn': 'Done',
   'pushPrompt.deniedTitle': 'Notifications Are Blocked',
   'pushPrompt.deniedBody': 'To receive alerts later, open your browser or device settings for English Paradise, change Notifications to Allow, and refresh the page.',
+  'pushPrompt.openSettingsBtn': 'Notification Settings',
   'pushPrompt.iosTitle': 'Enable Notifications on iPhone & iPad',
   'pushPrompt.iosBody': 'On iPhone and iPad, tap Share and choose Add to Home Screen. Open English Paradise from your Home Screen to enable notifications.',
   'pushPrompt.gotItBtn': 'Got It',
   'pushPrompt.closeAria': 'Close notification prompt',
   'pushPrompt.retryBtn': 'Try Again',
   'pushPrompt.genericError': 'Could not enable notifications right now. Please try again or enable them from your Student Portal.',
+
+  // Security & Device Management
+  'devices.sectionTitle': 'Security & Manage Devices',
+  'devices.sectionSubtitle': 'Up to 2 active devices can be signed in to your English Paradise account at the same time.',
+  'devices.currentBadge': 'Current Device',
+  'devices.signOutBtn': 'Sign Out',
+  'devices.confirmTitle': 'Sign Out Device?',
+  'devices.confirmBody': 'This device will be signed out immediately and will need to sign in again to access your account.',
+  'devices.confirmBtn': 'Yes, Sign Out',
+  'devices.cancelBtn': 'Cancel',
+  'devices.limitTitle': 'Device Limit Reached',
+  'devices.limitBody': 'Your account is already active on 2 devices. Please sign out from one of your existing devices before using English Paradise on this device.',
+  'devices.limitSignOutBtn': 'Sign Out of This Device',
+  'devices.limitRetryBtn': 'Check Again',
+  'devices.revokedNotice': 'This device was signed out from another session. Please sign in again.',
 
   // About & Contact Pages
   'about.fallbackTitle': 'About English Paradise',
