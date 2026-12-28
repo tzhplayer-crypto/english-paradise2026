@@ -23,6 +23,7 @@ import {
 import { getVapidConfigStatus } from './webPush.ts';
 import {
   formatBackendMediaUrl,
+  getWorkerAdminEmail,
   HttpError,
   isValidFirestoreId,
   type VerifiedFirebaseCaller,
@@ -717,6 +718,11 @@ app.get('/api/membership/status', requireAuth, async (c) => {
   try {
     const caller = c.get('verifiedCaller');
     const membership = await resolveCallerMembership(c.env, caller);
+    const adminReauthRequired = Boolean(
+      caller.emailVerified &&
+        caller.email.trim().toLowerCase() === getWorkerAdminEmail(c.env) &&
+        !membership.isAdmin
+    );
     return c.json({
       uid: membership.uid,
       email: membership.email,
@@ -729,6 +735,7 @@ app.get('/api/membership/status', requireAuth, async (c) => {
       allowedModules: membership.allowedModules,
       isAdmin: membership.isAdmin,
       isTeacher: membership.isTeacher,
+      ...(adminReauthRequired ? { adminReauthRequired: true } : {}),
       hasLessonAccess: membership.hasLessonAccess,
       r2Configured: isR2Configured(c.env),
       r2Status: getR2Status(c.env),

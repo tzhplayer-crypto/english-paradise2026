@@ -1399,5 +1399,224 @@ test('Admin Dashboard contract: preserves Membership & Role management and adds 
   assert.ok(modalSrc.includes('Last active:'));
 });
 
+test('registerDeviceSessionForUser prefers boundClaimSessionId, heals localStorage, returns httpStatus, and clears revoked ID', async () => {
+  const prevWindow = globalThis.window;
+  const prevNavigator = globalThis.navigator;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevFetch = globalThis.fetch;
+
+  const store = new Map();
+  const mockLocalStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => {
+      store.set(String(k), String(v));
+    },
+    removeItem: (k) => {
+      store.delete(String(k));
+    },
+    clear: () => store.clear(),
+  };
+
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      location: { origin: 'https://ais-dev-test.run.app', hostname: 'ais-dev-test.run.app' },
+      localStorage: mockLocalStorage,
+      matchMedia: () => ({ matches: false }),
+      dispatchEvent: () => true,
+    },
+  });
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) Chrome/130.0.0.0 Safari/537.36' },
+  });
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: mockLocalStorage,
+  });
+
+  const captured = [];
+  let nextResponse = { status: 200, body: { ok: true, maxDevices: 2, activeCount: 1 } };
+
+  globalThis.fetch = async (input, init = {}) => {
+    const headers = new Headers(init.headers || {});
+    captured.push({
+      url: String(input),
+      headerSessionId: headers.get('X-Device-Session-Id'),
+      body: init.body ? JSON.parse(String(init.body)) : null,
+    });
+    return new Response(JSON.stringify(nextResponse.body), {
+      status: nextResponse.status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  try {
+    const cacheBust = `?t=${Date.now()}`;
+    const { registerDeviceSessionForUser } = await import(
+      `../src/utils/deviceSessionClient.ts${cacheBust}`
+    );
+    const { getStoredDeviceSessionId, setStoredDeviceSessionId } = await import(
+      `../src/utils/apiClient.ts${cacheBust}`
+    );
+
+    const uid = 'uid_admin_bound_01';
+    const boundClaim = 'ds_bound_claim_abcdef123456';
+
+    // 1. Cleared/empty localStorage + bound ID-token claim -> uses bound claim & heals localStorage
+    store.clear();
+    const okRes = await registerDeviceSessionForUser(uid, 'tok_bound_1', boundClaim);
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.sessionId, boundClaim);
+    assert.equal(captured[0].headerSessionId, boundClaim);
+    assert.equal(captured[0].body.deviceSessionId, boundClaim);
+    assert.equal(getStoredDeviceSessionId(uid), boundClaim);
+
+    // 2. Stale mismatched localStorage + bound claim -> still prefers authoritative claim
+    setStoredDeviceSessionId(uid, 'ds_stale_mismatched_999999');
+    const okHeal = await registerDeviceSessionForUser(uid, 'tok_bound_2', boundClaim);
+    assert.equal(okHeal.ok, true);
+    assert.equal(okHeal.sessionId, boundClaim);
+    assert.equal(captured[1].headerSessionId, boundClaim);
+    assert.equal(getStoredDeviceSessionId(uid), boundClaim);
+
+    // 3. Non-OK failure returns httpStatus and code cleanly
+    nextResponse = {
+      status: 403,
+      body: { code: 'DEVICE_SESSION_MISMATCH', error: 'Device session mismatch.' },
+    };
+    const errRes = await registerDeviceSessionForUser(uid, 'tok_bound_3', boundClaim);
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.code, 'DEVICE_SESSION_MISMATCH');
+    assert.equal(errRes.httpStatus, 403);
+
+    // 4. Revoked session clears stored ID and returns httpStatus 401
+    nextResponse = {
+      status: 401,
+      body: { code: 'DEVICE_SESSION_REVOKED', error: 'Device revoked.' },
+    };
+    const revRes = await registerDeviceSessionForUser(uid, 'tok_bound_4', boundClaim);
+    assert.equal(revRes.ok, false);
+    assert.equal(revRes.code, 'DEVICE_SESSION_REVOKED');
+    assert.equal(revRes.httpStatus, 401);
+    assert.equal(getStoredDeviceSessionId(uid), '');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevWindow === undefined) delete globalThis.window;
+    else Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWindow });
+    if (prevNavigator === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNavigator });
+    if (prevLocalStorage === undefined) delete globalThis.localStorage;
+    else Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevLocalStorage });
+  }
+});
+
+test('resolveCallerMembership normalizes admin email and enforces Google-origin custom token; /api/membership/status scopes adminReauthRequired strictly to verified admin email', async () => {
+  const { resolveCallerMembership } = await import('../worker/firestoreClient.ts');
+  const prevFetch = globalThis.fetch;
+
+  const env = {
+    ADMIN_EMAIL: 'tzhplayer6@gmail.com',
+    FIREBASE_PROJECT_ID: 'gen-lang-client-0307998828',
+    FIRESTORE_DATABASE_ID: 'ai-studio-47e56bec-009f-4b38-90d4-91910b935708',
+    FIREBASE_SERVICE_ACCOUNT_JSON: '',
+  };
+
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ error: { status: 'NOT_FOUND', message: 'Not found' } }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  try {
+    // 1. Google-origin device-bound custom token with whitespace/uppercase email -> isAdmin true
+    const googleBoundAdmin = await resolveCallerMembership(env, {
+      uid: 'uid_admin_01',
+      email: '  TZHPLAYER6@GMAIL.COM  ',
+      emailVerified: true,
+      idToken: 'tok_admin',
+      signInProvider: 'custom',
+      deviceSessionId: 'ds_admin_session_01',
+      deviceAuthProvider: 'google.com',
+    });
+    assert.equal(googleBoundAdmin.isAdmin, true);
+    assert.equal(googleBoundAdmin.isTeacher, true);
+
+    // 2. Legacy/unbound custom token missing deviceAuthProvider -> isAdmin false
+    const legacyCustomAdmin = await resolveCallerMembership(env, {
+      uid: 'uid_admin_01',
+      email: 'tzhplayer6@gmail.com',
+      emailVerified: true,
+      idToken: 'tok_admin_legacy',
+      signInProvider: 'custom',
+      deviceSessionId: 'ds_admin_session_01',
+      deviceAuthProvider: '',
+    });
+    assert.equal(legacyCustomAdmin.isAdmin, false);
+
+    // 3. Password/unverified admin email -> isAdmin false
+    const unverifiedAdmin = await resolveCallerMembership(env, {
+      uid: 'uid_admin_01',
+      email: 'tzhplayer6@gmail.com',
+      emailVerified: false,
+      idToken: 'tok_admin_unverified',
+      signInProvider: 'google.com',
+      deviceSessionId: '',
+      deviceAuthProvider: '',
+    });
+    assert.equal(unverifiedAdmin.isAdmin, false);
+
+    // 4. Non-admin student -> isAdmin false
+    const student = await resolveCallerMembership(env, {
+      uid: 'uid_student_01',
+      email: 'student@example.com',
+      emailVerified: true,
+      idToken: 'tok_student',
+      signInProvider: 'custom',
+      deviceSessionId: 'ds_student_session_01',
+      deviceAuthProvider: 'google.com',
+    });
+    assert.equal(student.isAdmin, false);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+
+  // Verify /api/membership/status only returns adminReauthRequired when verified admin email lacks isAdmin
+  const workerIdx = fs.readFileSync(new URL('../worker/index.ts', import.meta.url), 'utf8');
+  const statusStart = workerIdx.indexOf("app.get('/api/membership/status'");
+  const statusBlock = workerIdx.slice(statusStart, workerIdx.indexOf("app.post('/api/upload'", statusStart));
+  assert.ok(statusBlock.includes('caller.emailVerified'));
+  assert.ok(statusBlock.includes('caller.email.trim().toLowerCase() === getWorkerAdminEmail(c.env)'));
+  assert.ok(statusBlock.includes('!membership.isAdmin'));
+  assert.ok(statusBlock.includes('...(adminReauthRequired ? { adminReauthRequired: true } : {})'));
+});
+
+test('AppContext and AdminDashboardPage surface diagnosable auth/admin errors without weakening access gates', () => {
+  const appCtx = fs.readFileSync(new URL('../src/context/AppContext.tsx', import.meta.url), 'utf8');
+  const adminSrc = fs.readFileSync(new URL('../src/pages/AdminDashboardPage.tsx', import.meta.url), 'utf8');
+
+  // AppContext error state & authoritative session propagation
+  assert.ok(appCtx.includes('export interface AuthStatusErrorState'));
+  assert.ok(appCtx.includes('authStatusError'));
+  assert.ok(appCtx.includes('adminDataError'));
+  assert.ok(appCtx.includes('retryAuthStatusSync'));
+  assert.ok(appCtx.includes('boundClaimSessionId'));
+  assert.ok(appCtx.includes("DEVICE_SESSION_INACTIVE"));
+  assert.ok(appCtx.includes('GOOGLE_REAUTH_REQUIRED'));
+  assert.ok(appCtx.includes('EMAIL_NOT_VERIFIED'));
+  assert.ok(appCtx.includes('INVALID_STATUS_RESPONSE'));
+  assert.ok(appCtx.includes("'X-Device-Session-Id': effectiveSessionId"));
+  // Admin check must never be weakened to bypass emailVerified or server isAdmin
+  assert.ok(appCtx.includes('Boolean(user.emailVerified && statusPayload?.isAdmin)'));
+
+  // AdminDashboardPage renders diagnosable alert banners for both authStatusError and adminDataError
+  assert.ok(adminSrc.includes('authStatusError'));
+  assert.ok(adminSrc.includes('adminDataError'));
+  assert.ok(adminSrc.includes('Retry verification'));
+  assert.ok(adminSrc.includes('Sign out &amp; sign in again'));
+  assert.ok(adminSrc.includes('refreshUserAndAdminData'));
+  assert.ok(adminSrc.includes('role="alert"'));
+});
+
 
 

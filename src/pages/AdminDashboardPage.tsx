@@ -100,7 +100,13 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
     firebaseUser,
     isAdmin,
     isTeacher,
+    authStatusError,
+    adminDataError,
+    retryAuthStatusSync,
+    refreshUserAndAdminData,
     signIn,
+    signOut,
+    setAuthModalOpen,
     navigate,
     levels,
     lessons,
@@ -567,6 +573,59 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
         <p className="text-sm text-[var(--theme-text-secondary)]">
           {t('admin.accessRestrictedDesc', { email: firebaseUser.email || '' })}
         </p>
+        {authStatusError && (
+          <div
+            role="alert"
+            className="text-left p-4 rounded-xl border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100 space-y-3"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-5 h-5 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
+              <div className="space-y-1 min-w-0">
+                <p className="text-sm font-semibold">
+                  Permission verification could not complete
+                  {authStatusError.code ? ` (${authStatusError.code})` : ''}
+                </p>
+                <p className="text-xs leading-relaxed text-amber-900 dark:text-amber-200">
+                  {authStatusError.message}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2 pl-7">
+              <button
+                type="button"
+                disabled={signingIn}
+                onClick={async () => {
+                  setSigningIn(true);
+                  try {
+                    await retryAuthStatusSync();
+                  } finally {
+                    setSigningIn(false);
+                  }
+                }}
+                className="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${signingIn ? 'animate-spin' : ''}`} />
+                <span>{signingIn ? 'Retrying...' : 'Retry verification'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={signingIn}
+                onClick={async () => {
+                  setSigningIn(true);
+                  try {
+                    await signOut();
+                    setAuthModalOpen(true);
+                  } finally {
+                    setSigningIn(false);
+                  }
+                }}
+                className="px-3.5 py-2 rounded-lg border border-amber-400 dark:border-amber-700 text-amber-950 dark:text-amber-100 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-xs font-semibold disabled:opacity-60"
+              >
+                Sign out &amp; sign in again
+              </button>
+            </div>
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-center gap-3">
           <button
             type="button"
@@ -695,6 +754,28 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
           )}
         </div>
       </div>
+
+      {adminDataError && (
+        <div
+          role="alert"
+          className="p-4 rounded-xl border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-5 h-5 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
+            <p className="text-sm">{adminDataError}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              void refreshUserAndAdminData();
+            }}
+            className="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Retry</span>
+          </button>
+        </div>
+      )}
 
       {toast && (
         <div

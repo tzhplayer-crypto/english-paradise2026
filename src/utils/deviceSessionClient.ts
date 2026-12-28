@@ -127,20 +127,30 @@ export function detectDeviceMetadata(): {
   };
 }
 
+const DEVICE_SESSION_ID_RE = /^[a-zA-Z0-9_-]{16,96}$/;
+
 export async function registerDeviceSessionForUser(
   uid: string,
-  token: string
+  token: string,
+  boundClaimSessionId?: string | null
 ): Promise<
   | { ok: true; sessionId: string; maxDevices: number; activeCount: number; customToken?: string | null }
   | {
       ok: false;
       code: string;
       message: string;
+      httpStatus?: number;
       maxDevices?: number;
       activeDevices?: DeviceLimitActiveSummary[];
     }
 > {
-  let sessionId = getOrCreateDeviceSessionId(uid);
+  const safeBoundClaim =
+    typeof boundClaimSessionId === 'string' && DEVICE_SESSION_ID_RE.test(boundClaimSessionId.trim())
+      ? boundClaimSessionId.trim()
+      : '';
+  // Prefer the Firebase ID token's authoritative signed deviceSessionId claim when present so
+  // cleared or stale localStorage never creates a mismatched random ID that breaks API auth.
+  const sessionId = safeBoundClaim || getOrCreateDeviceSessionId(uid);
   const meta = detectDeviceMetadata();
 
   const attempt = async (candidateId: string) => {
@@ -168,16 +178,16 @@ export async function registerDeviceSessionForUser(
     return { res, data };
   };
 
-  let { res, data } = await attempt(sessionId);
+  const { res, data } = await attempt(sessionId);
 
-  // If this locally cached session ID was previously revoked, clear it immediately and
-  // issue a fresh session ID ONLY when the user explicitly signs back in (checked atomically
-  // against the 2-device limit on the backend).
+  // If this session ID was previously revoked, clear it immediately and
+  // require fresh explicit sign-in (checked atomically against the 2-device limit on the backend).
   if (!res.ok && data.code === 'DEVICE_SESSION_REVOKED') {
     clearStoredDeviceSessionId(uid);
     return {
       ok: false,
       code: 'DEVICE_SESSION_REVOKED',
+      httpStatus: res.status,
       message:
         data.error || 'This device was signed out from another session. Please sign in again.',
     };
@@ -197,6 +207,7 @@ export async function registerDeviceSessionForUser(
   return {
     ok: false,
     code: data.code || 'DEVICE_SESSION_ERROR',
+    httpStatus: res.status,
     message: data.error || 'Unable to verify device limit.',
     maxDevices: data.maxDevices,
     activeDevices: data.activeDevices,

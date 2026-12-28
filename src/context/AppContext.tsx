@@ -124,6 +124,12 @@ import type {
   WritingSubmission,
 } from '../types';
 
+export interface AuthStatusErrorState {
+  message: string;
+  code?: string;
+  httpStatus?: number;
+}
+
 interface AppContextValue {
   route: AppRoute;
   navigate: (route: AppRoute) => void;
@@ -142,6 +148,9 @@ interface AppContextValue {
   canAccessModule: (module: SkillModule) => boolean;
   isAdmin: boolean;
   isTeacher: boolean;
+  authStatusError: AuthStatusErrorState | null;
+  adminDataError: string | null;
+  retryAuthStatusSync: () => Promise<void>;
   authModalOpen: boolean;
   setAuthModalOpen: (open: boolean) => void;
   redirectAuthError: string | null;
@@ -707,6 +716,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [isAdminGrant, setIsAdminGrant] = useState(false);
   const [isTeacherGrant, setIsTeacherGrant] = useState(false);
+  const [authStatusError, setAuthStatusError] = useState<AuthStatusErrorState | null>(null);
+  const [adminDataError, setAdminDataError] = useState<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [redirectAuthError, setRedirectAuthError] = useState<string | null>(null);
   const clearRedirectAuthError = useCallback(() => setRedirectAuthError(null), []);
@@ -1411,35 +1422,57 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (isAdmin) {
-        const [usersSnap, subsSnap, msgSnap, adminNotifSnap] = await Promise.all([
-          getDocs(query(collection(db, 'users'), limit(200))),
-          getDocs(
-            query(collection(db, 'membershipSubscriptions'), orderBy('createdAt', 'desc'), limit(200))
-          ).catch(() => getDocs(query(collection(db, 'membershipSubscriptions'), limit(200)))),
-          getDocs(
-            query(collection(db, 'contactMessages'), orderBy('createdAt', 'desc'), limit(200))
-          ).catch(() => getDocs(query(collection(db, 'contactMessages'), limit(200)))),
-          getDocs(query(collection(db, 'notifications'), limit(100))).catch(() => null),
-        ]);
-        setAllUsers(usersSnap.docs.map((d) => d.data() as UserProfile));
-        setAllSubscriptions(
-          subsSnap.docs
-            .map((d) => d.data() as MembershipSubscription)
-            .sort((a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt))
-        );
-        setContactMessages(
-          msgSnap.docs
-            .map((d) => d.data() as ContactMessage)
-            .sort((a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt))
-        );
-        setAllNotifications(
-          (adminNotifSnap ? adminNotifSnap.docs.map((d) => d.data() as AppNotification) : []).sort(
-            (a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt)
-          )
-        );
+        try {
+          const [usersSnap, subsSnap, msgSnap, adminNotifSnap] = await Promise.all([
+            getDocs(query(collection(db, 'users'), limit(200))),
+            getDocs(
+              query(collection(db, 'membershipSubscriptions'), orderBy('createdAt', 'desc'), limit(200))
+            ).catch(() => getDocs(query(collection(db, 'membershipSubscriptions'), limit(200)))),
+            getDocs(
+              query(collection(db, 'contactMessages'), orderBy('createdAt', 'desc'), limit(200))
+            ).catch(() => getDocs(query(collection(db, 'contactMessages'), limit(200)))),
+            getDocs(query(collection(db, 'notifications'), limit(100))).catch(() => null),
+          ]);
+          setAllUsers(usersSnap.docs.map((d) => d.data() as UserProfile));
+          setAllSubscriptions(
+            subsSnap.docs
+              .map((d) => d.data() as MembershipSubscription)
+              .sort((a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt))
+          );
+          setContactMessages(
+            msgSnap.docs
+              .map((d) => d.data() as ContactMessage)
+              .sort((a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt))
+          );
+          setAllNotifications(
+            (adminNotifSnap ? adminNotifSnap.docs.map((d) => d.data() as AppNotification) : []).sort(
+              (a, b) => timestampToMillis(b.createdAt) - timestampToMillis(a.createdAt)
+            )
+          );
+          setAdminDataError(null);
+        } catch (adminErr) {
+          const errCode =
+            typeof adminErr === 'object' &&
+            adminErr !== null &&
+            'code' in adminErr &&
+            typeof (adminErr as { code?: unknown }).code === 'string'
+              ? (adminErr as { code: string }).code
+              : '';
+          setAdminDataError(
+            errCode === 'permission-denied'
+              ? 'Unable to load admin records from Firestore (permission-denied). Confirm Firestore Security Rules and your active device session are up to date, then retry.'
+              : 'Unable to load admin records from Firestore right now. Please retry in a moment.'
+          );
+          console.error('Admin Firestore data load error:', adminErr);
+        }
+      } else {
+        setAdminDataError(null);
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, 'user-dashboard-data');
+      console.error('Dashboard data load error:', error);
+      if (isAdmin) {
+        setAdminDataError('Unable to load dashboard records right now. Please retry in a moment.');
+      }
     }
   }, [authReady, firebaseUser, hasLessonAccess, isAdmin, isTeacher]);
 
@@ -1464,6 +1497,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setAllSubscriptions([]);
     setIsAdminGrant(false);
     setIsTeacherGrant(false);
+    setAuthStatusError(null);
+    setAdminDataError(null);
     await signOutUser().catch(() => {});
     setRoute({ name: 'home' });
     setAuthModalOpen(true);
@@ -1531,74 +1566,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const upgradedCustomTokenAttemptRef = useRef<string>('');
   const pendingSignupDisplayNameRef = useRef<string>('');
 
-  const retryDeviceRegistration = useCallback(async () => {
-    const user = auth.currentUser;
-    if (!user) return;
-    const tokenResult = await user.getIdTokenResult(true).catch(() => null);
-    if (!tokenResult?.token) return;
-    const reg = await registerDeviceSessionForUser(user.uid, tokenResult.token);
-    if (reg.ok) {
-      if (tokenResult.claims.deviceSessionId === reg.sessionId) {
-        upgradedCustomTokenAttemptRef.current = '';
-      } else if (reg.customToken) {
-        const attemptKey = `${user.uid}:${reg.sessionId}:${tokenResult.issuedAtTime || tokenResult.authTime || ''}:${tokenResult.signInProvider || ''}`;
-        if (upgradedCustomTokenAttemptRef.current !== attemptKey) {
-          upgradedCustomTokenAttemptRef.current = attemptKey;
-          try {
-            await signInWithCustomToken(auth, reg.customToken);
-            return;
-          } catch {
-            upgradedCustomTokenAttemptRef.current = '';
-          }
-        }
-      }
-      setDeviceLimitState(null);
-      setDeviceRevokedNotice(null);
-    } else if (reg.code === 'DEVICE_LIMIT_EXCEEDED') {
-      setDeviceLimitState({
-        exceeded: true,
-        maxDevices: reg.maxDevices || 2,
-        message: reg.message,
-        activeDevices: reg.activeDevices || [],
-      });
-    } else if (reg.code === 'DEVICE_SESSION_REVOKED') {
-      await handleForcedDeviceSignOut(reg.message);
-    }
-  }, [handleForcedDeviceSignOut]);
-
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
-      if (!user) {
-        setUserProfile(null);
-        setDeviceLimitState(null);
-        setLessons([]);
-        setStudentProgress([]);
-        setMySubmissions([]);
-        setMyPurchaseRequests([]);
-        setAllSubmissions([]);
-        setAllUsers([]);
-        setAllSubscriptions([]);
-        setIsAdminGrant(false);
-        upgradedCustomTokenAttemptRef.current = '';
-        pendingSignupDisplayNameRef.current = '';
-        setIsTeacherGrant(false);
-        setAuthReady(true);
-        return;
-      }
-
-      // Reset account-specific state immediately while syncing the active user
-      setUserProfile((prev) => (prev && prev.uid === user.uid ? prev : null));
-      setMyPurchaseRequests((prev) => (prev.length > 0 && prev[0]?.userId === user.uid ? prev : []));
-
+  const syncAuthUserSession = useCallback(
+    async (user: User, forceTokenRefresh = false) => {
       try {
-        const tokenResult = await user.getIdTokenResult();
+        const tokenResult = await user.getIdTokenResult(forceTokenRefresh);
         let token = tokenResult.token;
+        const boundClaimSessionId =
+          typeof tokenResult.claims.deviceSessionId === 'string' &&
+          tokenResult.claims.deviceSessionId.trim()
+            ? tokenResult.claims.deviceSessionId.trim()
+            : undefined;
 
         // Register/verify this device atomically against the 2-device cap before protected calls
-        const reg = await registerDeviceSessionForUser(user.uid, token).catch(() => null);
+        const reg = await registerDeviceSessionForUser(
+          user.uid,
+          token,
+          boundClaimSessionId
+        ).catch(() => null);
         if (reg && !reg.ok) {
           if (reg.code === 'DEVICE_LIMIT_EXCEEDED') {
+            setAuthStatusError(null);
             setDeviceLimitState({
               exceeded: true,
               maxDevices: reg.maxDevices || 2,
@@ -1608,7 +1595,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             setAuthReady(true);
             return;
           }
-          if (reg.code === 'DEVICE_SESSION_REVOKED') {
+          if (reg.code === 'DEVICE_SESSION_REVOKED' || reg.code === 'DEVICE_SESSION_INACTIVE') {
             await handleForcedDeviceSignOut(reg.message);
             setAuthReady(true);
             return;
@@ -1642,9 +1629,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setDeviceLimitState(null);
         setDeviceRevokedNotice(null);
 
+        const effectiveSessionId = (reg && reg.ok ? reg.sessionId : boundClaimSessionId) || '';
+        const statusHeaders: Record<string, string> = {
+          Authorization: `Bearer ${token}`,
+          ...(effectiveSessionId ? { 'X-Device-Session-Id': effectiveSessionId } : {}),
+        };
+
         const [statusRes, teacherDoc, userDoc] = await Promise.all([
           apiFetch(resolveApiUrl('/api/membership/status'), {
-            headers: { Authorization: `Bearer ${token}` },
+            headers: statusHeaders,
           }).catch((err) => {
             console.warn('Membership status request failed:', err);
             return null;
@@ -1653,24 +1646,91 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           getDoc(doc(db, 'users', user.uid)).catch(() => null),
         ]);
 
-        if (statusRes && !statusRes.ok) {
-          console.warn(
-            `Membership status request returned HTTP ${statusRes.status} from ${resolveApiUrl('/api/membership/status')}`
-          );
-        }
+        let nextAuthError: AuthStatusErrorState | null = null;
+        let statusPayload: {
+          isAdmin?: boolean;
+          isTeacher?: boolean;
+          adminReauthRequired?: boolean;
+        } | null = null;
 
-        const statusPayload =
-          statusRes && statusRes.ok
-            ? ((await statusRes.json().catch(() => null)) as {
-                isAdmin?: boolean;
-                isTeacher?: boolean;
-              } | null)
-            : null;
+        if (!statusRes) {
+          nextAuthError = {
+            code: 'NETWORK_ERROR',
+            message:
+              'Unable to reach the verification API to confirm your account permissions. Please check your connection and retry.',
+          };
+        } else if (!statusRes.ok) {
+          const errPayload = (await statusRes.json().catch(() => null)) as {
+            code?: string;
+            error?: string;
+          } | null;
+          const safeCode =
+            typeof errPayload?.code === 'string' && errPayload.code.trim()
+              ? errPayload.code.trim()
+              : `HTTP_${statusRes.status}`;
+          const safeMessage =
+            typeof errPayload?.error === 'string' && errPayload.error.trim()
+              ? errPayload.error.trim().slice(0, 220)
+              : `Account permission verification returned HTTP ${statusRes.status}. Please retry or sign in again.`;
+          if (safeCode === 'DEVICE_SESSION_REVOKED' || safeCode === 'DEVICE_SESSION_INACTIVE') {
+            await handleForcedDeviceSignOut(safeMessage);
+            return;
+          }
+          nextAuthError = {
+            code: safeCode,
+            httpStatus: statusRes.status,
+            message: safeMessage,
+          };
+          console.warn(
+            `Membership status request returned HTTP ${statusRes.status} (${safeCode}) from ${resolveApiUrl('/api/membership/status')}`
+          );
+        } else {
+          statusPayload = (await statusRes.json().catch(() => null)) as {
+            isAdmin?: boolean;
+            isTeacher?: boolean;
+            adminReauthRequired?: boolean;
+          } | null;
+          if (!statusPayload) {
+            nextAuthError = {
+              code: 'INVALID_STATUS_RESPONSE',
+              httpStatus: statusRes.status,
+              message:
+                'The verification API returned an unexpected response. Please retry or sign out and sign in again.',
+            };
+          } else if (statusPayload.adminReauthRequired) {
+            nextAuthError = {
+              code: 'GOOGLE_REAUTH_REQUIRED',
+              message:
+                'Please sign out and sign in with Google again to refresh your verified administrator session.',
+            };
+          } else if (statusPayload.isAdmin && !user.emailVerified) {
+            nextAuthError = {
+              code: 'EMAIL_NOT_VERIFIED',
+              message:
+                'Your current session is missing a verified email flag. Please sign out and sign in with Google again.',
+            };
+          } else if (
+            reg &&
+            !reg.ok &&
+            reg.httpStatus !== 404 &&
+            (reg.code === 'DEVICE_SESSION_MISMATCH' ||
+              reg.code === 'DEVICE_SESSION_INVALID' ||
+              reg.code === 'DEVICE_SESSION_REQUIRED' ||
+              reg.code === 'DEVICE_SESSION_CHECK_UNAVAILABLE')
+          ) {
+            nextAuthError = {
+              code: reg.code,
+              httpStatus: reg.httpStatus,
+              message: reg.message,
+            };
+          }
+        }
 
         const hasAdminGrant = Boolean(user.emailVerified && statusPayload?.isAdmin);
         const hasTeacherGrant = Boolean(
           user.emailVerified && (statusPayload?.isTeacher || teacherDoc?.exists())
         );
+        setAuthStatusError(nextAuthError);
         setIsAdminGrant(hasAdminGrant);
         setIsTeacherGrant(hasTeacherGrant);
 
@@ -1712,12 +1772,101 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (error) {
         console.error('Auth profile sync error:', error);
+        setAuthStatusError({
+          code: 'AUTH_SYNC_ERROR',
+          message:
+            'An error occurred while verifying your account permissions. Please retry or sign in again.',
+        });
       } finally {
         setAuthReady(true);
       }
+    },
+    [handleForcedDeviceSignOut]
+  );
+
+  const retryAuthStatusSync = useCallback(async () => {
+    const user = auth.currentUser;
+    if (!user) return;
+    await syncAuthUserSession(user, true);
+  }, [syncAuthUserSession]);
+
+  const retryDeviceRegistration = useCallback(async () => {
+    const user = auth.currentUser;
+    if (!user) return;
+    const tokenResult = await user.getIdTokenResult(true).catch(() => null);
+    if (!tokenResult?.token) return;
+    const boundClaimSessionId =
+      typeof tokenResult.claims.deviceSessionId === 'string' &&
+      tokenResult.claims.deviceSessionId.trim()
+        ? tokenResult.claims.deviceSessionId.trim()
+        : undefined;
+    const reg = await registerDeviceSessionForUser(
+      user.uid,
+      tokenResult.token,
+      boundClaimSessionId
+    );
+    if (reg.ok) {
+      if (tokenResult.claims.deviceSessionId === reg.sessionId) {
+        upgradedCustomTokenAttemptRef.current = '';
+      } else if (reg.customToken) {
+        const attemptKey = `${user.uid}:${reg.sessionId}:${tokenResult.issuedAtTime || tokenResult.authTime || ''}:${tokenResult.signInProvider || ''}`;
+        if (upgradedCustomTokenAttemptRef.current !== attemptKey) {
+          upgradedCustomTokenAttemptRef.current = attemptKey;
+          try {
+            await signInWithCustomToken(auth, reg.customToken);
+            return;
+          } catch {
+            upgradedCustomTokenAttemptRef.current = '';
+          }
+        }
+      }
+      setDeviceLimitState(null);
+      setDeviceRevokedNotice(null);
+      setAuthStatusError(null);
+      await syncAuthUserSession(user, false);
+    } else if (reg.code === 'DEVICE_LIMIT_EXCEEDED') {
+      setDeviceLimitState({
+        exceeded: true,
+        maxDevices: reg.maxDevices || 2,
+        message: reg.message,
+        activeDevices: reg.activeDevices || [],
+      });
+    } else if (reg.code === 'DEVICE_SESSION_REVOKED' || reg.code === 'DEVICE_SESSION_INACTIVE') {
+      await handleForcedDeviceSignOut(reg.message);
+    }
+  }, [handleForcedDeviceSignOut, syncAuthUserSession]);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      if (!user) {
+        setUserProfile(null);
+        setDeviceLimitState(null);
+        setLessons([]);
+        setStudentProgress([]);
+        setMySubmissions([]);
+        setMyPurchaseRequests([]);
+        setAllSubmissions([]);
+        setAllUsers([]);
+        setAllSubscriptions([]);
+        setIsAdminGrant(false);
+        setAuthStatusError(null);
+        setAdminDataError(null);
+        upgradedCustomTokenAttemptRef.current = '';
+        pendingSignupDisplayNameRef.current = '';
+        setIsTeacherGrant(false);
+        setAuthReady(true);
+        return;
+      }
+
+      // Reset account-specific state immediately while syncing the active user
+      setUserProfile((prev) => (prev && prev.uid === user.uid ? prev : null));
+      setMyPurchaseRequests((prev) => (prev.length > 0 && prev[0]?.userId === user.uid ? prev : []));
+
+      await syncAuthUserSession(user, false);
     });
     return unsubscribe;
-  }, []);
+  }, [syncAuthUserSession]);
 
   useEffect(() => {
     if (authReady) {
@@ -3820,6 +3969,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     canAccessModule,
     isAdmin,
     isTeacher,
+    authStatusError,
+    adminDataError,
+    retryAuthStatusSync,
     authModalOpen,
     setAuthModalOpen,
     redirectAuthError,

@@ -666,7 +666,7 @@ export async function resolveCallerMembership(
 
   const isAuthorizedGoogleAdmin =
     caller.emailVerified &&
-    caller.email.toLowerCase() === adminEmail &&
+    caller.email.trim().toLowerCase() === adminEmail &&
     (caller.signInProvider === 'google.com' ||
       (caller.signInProvider === 'custom' &&
         caller.deviceAuthProvider === 'google.com' &&
