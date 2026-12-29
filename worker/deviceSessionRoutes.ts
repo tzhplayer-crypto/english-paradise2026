@@ -43,7 +43,7 @@ export function sanitizeDeviceSessionId(raw: unknown): string {
   return SESSION_ID_RE.test(s) ? s : '';
 }
 
-function sanitizeDeviceMeta(body: Record<string, unknown>) {
+export function sanitizeDeviceMeta(body: Record<string, unknown>) {
   const deviceName = String(body.deviceName || 'Unknown device')
     .replace(/[\r\n\t]+/g, ' ')
     .trim()
@@ -61,7 +61,7 @@ function sanitizeDeviceMeta(body: Record<string, unknown>) {
   return { deviceName: deviceName || 'Unknown device', deviceType, browserName: browserName || 'Browser', pushSubscriptionId };
 }
 
-async function syncDeviceSessionToFirestore(
+export async function syncDeviceSessionToFirestore(
   env: WorkerEnv,
   session: StoredDeviceSession,
   maxAttempts = 2

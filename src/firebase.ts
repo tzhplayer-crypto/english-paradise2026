@@ -11,7 +11,7 @@ import {
 import {
   doc,
   getDocFromServer,
-  getFirestore,
+  initializeFirestore,
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 import bundledFirebaseConfig from '../firebase-applet-config.json';
@@ -131,7 +131,11 @@ const firestoreDatabaseId = pickFirebaseValue(
 );
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firestoreDatabaseId);
+export const db = initializeFirestore(
+  app,
+  { experimentalAutoDetectLongPolling: true },
+  firestoreDatabaseId
+);
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 export const FIREBASE_STORAGE_BUCKET = firebaseConfig.storageBucket || '';
@@ -196,7 +200,7 @@ export async function testConnection(): Promise<void> {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+      console.warn('Cloud Firestore is temporarily unreachable; retrying automatically when connected.');
     }
   }
 }

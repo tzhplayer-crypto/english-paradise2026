@@ -1,5 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { AlertCircle, Bell, CheckCircle2, Loader2, Share, X } from 'lucide-react';
+import {
+  AlertCircle,
+  Bell,
+  BookOpen,
+  CheckCircle2,
+  CreditCard,
+  Loader2,
+  MessageSquareText,
+  Share,
+  X,
+} from 'lucide-react';
 import { auth } from '../firebase';
 import { useApp } from '../context/AppContext';
 import { useLanguage } from '../context/LanguageContext';
@@ -14,7 +24,7 @@ import {
   syncSubscriptionWithBackend,
 } from '../utils/webPushClient';
 
-type PromptView = 'prompt' | 'ios_install' | 'success' | 'denied' | 'error';
+type PromptView = 'prompt' | 'ios_install' | 'unsupported' | 'success' | 'denied' | 'error';
 
 export const PUSH_PROMPT_DISMISS_PREFIX = 'ep_push_prompt_dismissed_v1:';
 
@@ -35,7 +45,16 @@ export function markPushPromptDismissed(uid: string): void {
 }
 
 export function PushPromptModal() {
-  const { firebaseUser, authReady, authModalOpen, startupProgress, deviceLimitState, navigate } = useApp();
+  const {
+    firebaseUser,
+    authReady,
+    authModalOpen,
+    startupProgress,
+    deviceLimitState,
+    newlyRegisteredUid,
+    clearNewlyRegisteredUid,
+    navigate,
+  } = useApp();
   const { t } = useLanguage();
 
   const [open, setOpen] = useState(false);
@@ -70,13 +89,16 @@ export function PushPromptModal() {
     }
 
     const uid = firebaseUser.uid;
+    const isNewAccount = newlyRegisteredUid === uid;
     if (checkedUidRef.current === uid) return;
     if (isPushPromptDismissed(uid)) {
       checkedUidRef.current = uid;
+      if (isNewAccount) clearNewlyRegisteredUid();
       return;
     }
 
     let cancelled = false;
+    const delayMs = isNewAccount ? 250 : 650;
     const timer = window.setTimeout(() => {
       void (async () => {
         const env = detectPushEnvironment();
@@ -87,6 +109,33 @@ export function PushPromptModal() {
           if (env.permission === 'denied') {
             markPushPromptDismissed(uid);
           }
+          if (isNewAccount) clearNewlyRegisteredUid();
+          return;
+        }
+
+        // Respect iOS/iPadOS Home Screen PWA requirement without bypassing Safari rules
+        if (env.requiresHomeScreenInstall) {
+          const cfg = await fetchPushPublicConfig().catch(() => null);
+          if (cancelled) return;
+          if (!cfg?.configured || !cfg.vapidPublicKey) {
+            checkedUidRef.current = uid;
+            if (isNewAccount) clearNewlyRegisteredUid();
+            return;
+          }
+          setVapidPublicKey(cfg.vapidPublicKey);
+          checkedUidRef.current = uid;
+          setView('ios_install');
+          setOpen(true);
+          return;
+        }
+
+        // For newly registered accounts on unsupported browsers, show a friendly one-time explanation
+        if (!env.supportsPushApi) {
+          checkedUidRef.current = uid;
+          if (isNewAccount) {
+            setView('unsupported');
+            setOpen(true);
+          }
           return;
         }
 
@@ -94,23 +143,11 @@ export function PushPromptModal() {
         if (cancelled) return;
         if (!cfg?.configured || !cfg.vapidPublicKey) {
           checkedUidRef.current = uid;
+          if (isNewAccount) clearNewlyRegisteredUid();
           return;
         }
 
         setVapidPublicKey(cfg.vapidPublicKey);
-
-        // Respect iOS/iPadOS Home Screen PWA requirement without bypassing Safari rules
-        if (env.requiresHomeScreenInstall) {
-          checkedUidRef.current = uid;
-          setView('ios_install');
-          setOpen(true);
-          return;
-        }
-
-        if (!env.supportsPushApi) {
-          checkedUidRef.current = uid;
-          return;
-        }
 
         const [localSub, prefRes] = await Promise.all([
           getActiveBrowserSubscription().catch(() => null),
@@ -134,12 +171,14 @@ export function PushPromptModal() {
           if ((!localSub || !syncedOnBackend) && canSilentlySyncPushForUser(uid)) {
             await syncSubscriptionWithBackend(cfg.vapidPublicKey).catch(() => null);
           }
+          if (isNewAccount) clearNewlyRegisteredUid();
           return;
         }
 
         // If already subscribed on this device & backend, skip prompting
         if (localSub && syncedOnBackend) {
           checkedUidRef.current = uid;
+          if (isNewAccount) clearNewlyRegisteredUid();
           return;
         }
 
@@ -148,13 +187,21 @@ export function PushPromptModal() {
         setErrorMsg('');
         setOpen(true);
       })();
-    }, 650);
+    }, delayMs);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [authModalOpen, authReady, deviceLimitState?.exceeded, firebaseUser, startupProgress.isReady]);
+  }, [
+    authModalOpen,
+    authReady,
+    clearNewlyRegisteredUid,
+    deviceLimitState?.exceeded,
+    firebaseUser,
+    newlyRegisteredUid,
+    startupProgress.isReady,
+  ]);
 
   const handleDismiss = () => {
     if (autoCloseTimerRef.current !== null) {
@@ -163,6 +210,9 @@ export function PushPromptModal() {
     }
     if (firebaseUser) {
       markPushPromptDismissed(firebaseUser.uid);
+      if (newlyRegisteredUid === firebaseUser.uid) {
+        clearNewlyRegisteredUid();
+      }
     }
     setOpen(false);
   };
@@ -173,11 +223,29 @@ export function PushPromptModal() {
     setBusy(true);
     setErrorMsg('');
     try {
-      await subscribeCurrentDevice(vapidPublicKey);
+      const subResult = await subscribeCurrentDevice(vapidPublicKey);
       if (auth.currentUser?.uid !== targetUid) return;
+
+      // Confirm the backend saved this subscription for the authenticated user
+      const prefs = await fetchUserPushPreferences().catch(() => null);
+      if (auth.currentUser?.uid !== targetUid) return;
+      if (prefs && Array.isArray(prefs.devices)) {
+        const verified = prefs.devices.some(
+          (d) => d.id === subResult.subscriptionId && d.enabled
+        );
+        if (!verified) {
+          setErrorMsg(t('pushPrompt.verifyFailed'));
+          setView('error');
+          return;
+        }
+      }
+
       setView('success');
       if (targetUid) {
         markPushPromptDismissed(targetUid);
+        if (newlyRegisteredUid === targetUid) {
+          clearNewlyRegisteredUid();
+        }
       }
       autoCloseTimerRef.current = window.setTimeout(() => {
         setOpen(false);
@@ -190,6 +258,9 @@ export function PushPromptModal() {
         setView('denied');
         if (targetUid) {
           markPushPromptDismissed(targetUid);
+          if (newlyRegisteredUid === targetUid) {
+            clearNewlyRegisteredUid();
+          }
         }
       } else {
         setErrorMsg(
@@ -218,7 +289,7 @@ export function PushPromptModal() {
         }
       }}
     >
-      <div className="relative w-full max-w-[400px] rounded-2xl border border-[var(--theme-border)] bg-[var(--theme-card-bg)] text-[var(--theme-text-primary)] shadow-2xl p-5 sm:p-6 space-y-4">
+      <div className="relative w-full max-w-[420px] rounded-2xl border border-[var(--theme-border)] bg-[var(--theme-card-bg)] text-[var(--theme-text-primary)] shadow-2xl p-5 sm:p-6 space-y-4">
         <button
           type="button"
           onClick={handleDismiss}
@@ -245,6 +316,20 @@ export function PushPromptModal() {
                 {t('pushPrompt.description')}
               </p>
             </div>
+            <ul className="space-y-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-hover-bg)]/60 p-3.5 text-xs text-[var(--theme-text-secondary)]">
+              <li className="flex items-center gap-2.5">
+                <BookOpen className="w-4 h-4 shrink-0 text-[var(--theme-accent)]" />
+                <span>{t('pushPrompt.benefitLessons')}</span>
+              </li>
+              <li className="flex items-center gap-2.5">
+                <MessageSquareText className="w-4 h-4 shrink-0 text-[var(--theme-accent)]" />
+                <span>{t('pushPrompt.benefitFeedback')}</span>
+              </li>
+              <li className="flex items-center gap-2.5">
+                <CreditCard className="w-4 h-4 shrink-0 text-[var(--theme-accent)]" />
+                <span>{t('pushPrompt.benefitMembership')}</span>
+              </li>
+            </ul>
             <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
               <button
                 type="button"
@@ -295,6 +380,34 @@ export function PushPromptModal() {
           </>
         )}
 
+        {view === 'unsupported' && (
+          <>
+            <div className="w-11 h-11 rounded-xl bg-amber-500/15 text-amber-700 dark:text-amber-300 flex items-center justify-center">
+              <AlertCircle className="w-5 h-5" />
+            </div>
+            <div className="space-y-1.5 pr-6">
+              <h2
+                id="push-prompt-title"
+                className="font-display text-lg font-semibold text-[var(--theme-text-primary)]"
+              >
+                {t('pushPrompt.unsupportedTitle')}
+              </h2>
+              <p className="text-sm leading-relaxed text-[var(--theme-text-secondary)]">
+                {t('pushPrompt.unsupportedBody')}
+              </p>
+            </div>
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={handleDismiss}
+                className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] text-sm font-semibold hover:opacity-90"
+              >
+                {t('pushPrompt.continueBtn')}
+              </button>
+            </div>
+          </>
+        )}
+
         {view === 'success' && (
           <>
             <div className="w-11 h-11 rounded-xl bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
@@ -337,6 +450,9 @@ export function PushPromptModal() {
               </h2>
               <p className="text-sm leading-relaxed text-[var(--theme-text-secondary)]">
                 {t('pushPrompt.deniedBody')}
+              </p>
+              <p className="text-xs leading-relaxed text-[var(--theme-text-secondary)]">
+                {t('pushPrompt.deniedAccountSafe')}
               </p>
             </div>
             <div className="flex flex-col sm:flex-row gap-2.5 pt-1">

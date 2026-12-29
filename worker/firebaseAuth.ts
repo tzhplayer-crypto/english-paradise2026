@@ -415,3 +415,290 @@ export async function mintFirebaseCustomToken(
   return `${signingInput}.${base64UrlEncodeBytes(new Uint8Array(signatureBuf))}`;
 }
 
+const IDENTITY_TOOLKIT_SCOPE = 'https://www.googleapis.com/auth/identitytoolkit';
+const IDENTITY_TOOLKIT_BASE = 'https://identitytoolkit.googleapis.com/v1/projects';
+
+let cachedIdentityToolkitToken: {
+  cacheKey: string;
+  accessToken: string;
+  expiresAtMs: number;
+} | null = null;
+
+/**
+ * Mints a short-lived Google OAuth2 access token scoped strictly to Firebase
+ * Identity Toolkit admin operations (lookup / create verified users after OTP).
+ */
+export async function mintServiceAccountIdentityToken(
+  env: WorkerEnv
+): Promise<string | null> {
+  const raw = (env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (!raw) return null;
+
+  let sa: ParsedServiceAccount;
+  try {
+    const parsed = JSON.parse(raw) as Partial<ParsedServiceAccount>;
+    if (
+      typeof parsed.client_email !== 'string' ||
+      !parsed.client_email.includes('@') ||
+      typeof parsed.private_key !== 'string' ||
+      !parsed.private_key.includes('PRIVATE KEY')
+    ) {
+      return null;
+    }
+    sa = {
+      client_email: parsed.client_email.trim(),
+      private_key: parsed.private_key,
+      token_uri:
+        typeof parsed.token_uri === 'string' &&
+        /^https:\/\/oauth2\.googleapis\.com\//i.test(parsed.token_uri)
+          ? parsed.token_uri
+          : GOOGLE_OAUTH_TOKEN_URL,
+    };
+  } catch {
+    return null;
+  }
+
+  const nowMs = Date.now();
+  const cacheKey = `${sa.client_email}:${sa.token_uri}:idtk`;
+  if (
+    cachedIdentityToolkitToken &&
+    cachedIdentityToolkitToken.cacheKey === cacheKey &&
+    cachedIdentityToolkitToken.expiresAtMs - nowMs > 60_000
+  ) {
+    return cachedIdentityToolkitToken.accessToken;
+  }
+
+  const iat = Math.floor(nowMs / 1000);
+  const exp = iat + 3600;
+  const headerB64 = base64UrlEncodeString(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claimB64 = base64UrlEncodeString(
+    JSON.stringify({
+      iss: sa.client_email,
+      scope: IDENTITY_TOOLKIT_SCOPE,
+      aud: sa.token_uri || GOOGLE_OAUTH_TOKEN_URL,
+      iat,
+      exp,
+    })
+  );
+  const signingInput = `${headerB64}.${claimB64}`;
+
+  const cryptoKey = await crypto.subtle.importKey(
+    'pkcs8',
+    pemToArrayBuffer(sa.private_key),
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const signatureBuf = await crypto.subtle.sign(
+    'RSASSA-PKCS1-v1_5',
+    cryptoKey,
+    new TextEncoder().encode(signingInput)
+  );
+  const assertion = `${signingInput}.${base64UrlEncodeBytes(new Uint8Array(signatureBuf))}`;
+
+  const tokenResp = await fetch(sa.token_uri || GOOGLE_OAUTH_TOKEN_URL, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion,
+    }),
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  if (!tokenResp.ok) return null;
+  const tokenData = (await tokenResp.json().catch(() => ({}))) as {
+    access_token?: string;
+    expires_in?: number;
+  };
+  if (!tokenData.access_token) return null;
+
+  const expiresInMs = Math.max(60, Number(tokenData.expires_in || 3600)) * 1000;
+  cachedIdentityToolkitToken = {
+    cacheKey,
+    accessToken: tokenData.access_token,
+    expiresAtMs: nowMs + expiresInMs,
+  };
+  return tokenData.access_token;
+}
+
+export async function lookupFirebaseUserByEmail(
+  env: WorkerEnv,
+  email: string
+): Promise<{ exists: boolean; uid?: string; emailVerified?: boolean; unavailable?: boolean }> {
+  const { projectId } = getWorkerFirebaseConfig(env);
+  if (!projectId) return { exists: false, unavailable: true };
+
+  const token = await mintServiceAccountIdentityToken(env).catch(() => null);
+  if (!token) return { exists: false, unavailable: true };
+
+  try {
+    const resp = await fetch(
+      `${IDENTITY_TOOLKIT_BASE}/${encodeURIComponent(projectId)}/accounts:lookup`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ email: [email] }),
+        signal: AbortSignal.timeout(10_000),
+      }
+    );
+    if (!resp.ok) return { exists: false, unavailable: true };
+    const data = (await resp.json().catch(() => ({}))) as {
+      users?: Array<{ localId?: string; emailVerified?: boolean }>;
+    };
+    const user = Array.isArray(data.users) && data.users.length > 0 ? data.users[0] : null;
+    if (!user?.localId) return { exists: false };
+    return {
+      exists: true,
+      uid: user.localId,
+      emailVerified: Boolean(user.emailVerified),
+    };
+  } catch {
+    return { exists: false, unavailable: true };
+  }
+}
+
+export async function createFirebaseAuthUserVerified(
+  env: WorkerEnv,
+  params: { email: string; password: string; displayName: string }
+): Promise<
+  | { ok: true; uid: string; email: string }
+  | { ok: false; code: string; httpStatus: number; error: string }
+> {
+  const { projectId } = getWorkerFirebaseConfig(env);
+  if (!projectId) {
+    return {
+      ok: false,
+      code: 'FIREBASE_NOT_CONFIGURED',
+      httpStatus: 503,
+      error: 'Account creation service is not configured yet.',
+    };
+  }
+
+  const token = await mintServiceAccountIdentityToken(env).catch(() => null);
+  if (!token) {
+    return {
+      ok: false,
+      code: 'FIREBASE_ADMIN_UNAVAILABLE',
+      httpStatus: 503,
+      error: 'Account creation service is temporarily unavailable. Please try again later.',
+    };
+  }
+
+  try {
+    const resp = await fetch(
+      `${IDENTITY_TOOLKIT_BASE}/${encodeURIComponent(projectId)}/accounts`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          email: params.email,
+          password: params.password,
+          displayName: params.displayName,
+          emailVerified: true,
+          disabled: false,
+        }),
+        signal: AbortSignal.timeout(12_000),
+      }
+    );
+
+    const data = (await resp.json().catch(() => ({}))) as {
+      localId?: string;
+      email?: string;
+      error?: { message?: string; code?: number };
+    };
+
+    if (!resp.ok || !data.localId) {
+      const rawCode = String(data?.error?.message || '').toUpperCase();
+      if (rawCode.includes('EMAIL_EXISTS')) {
+        return {
+          ok: false,
+          code: 'EMAIL_EXISTS',
+          httpStatus: 409,
+          error: 'An account with this Gmail address already exists. Please sign in instead.',
+        };
+      }
+      if (rawCode.includes('WEAK_PASSWORD')) {
+        return {
+          ok: false,
+          code: 'WEAK_PASSWORD',
+          httpStatus: 400,
+          error: 'Please choose a stronger password with at least 6 characters.',
+        };
+      }
+      if (rawCode.includes('INVALID_EMAIL')) {
+        return {
+          ok: false,
+          code: 'INVALID_EMAIL',
+          httpStatus: 400,
+          error: 'Please enter a valid Gmail address.',
+        };
+      }
+      return {
+        ok: false,
+        code: 'ACCOUNT_CREATION_FAILED',
+        httpStatus: 502,
+        error: 'Unable to create your account right now. Please try again shortly.',
+      };
+    }
+
+    return {
+      ok: true,
+      uid: data.localId,
+      email: data.email || params.email,
+    };
+  } catch {
+    return {
+      ok: false,
+      code: 'ACCOUNT_CREATION_FAILED',
+      httpStatus: 502,
+      error: 'Unable to reach the authentication service. Please try again shortly.',
+    };
+  }
+}
+
+/**
+ * Deletes a Firebase Auth user by UID using Identity Toolkit admin scope.
+ * ONLY call this with the UID returned by `createFirebaseAuthUserVerified` in the
+ * same request to roll back a partially completed registration.
+ */
+export async function deleteFirebaseAuthUser(
+  env: WorkerEnv,
+  uid: string
+): Promise<{ ok: boolean }> {
+  const safeUid = String(uid || '').trim();
+  if (!safeUid || safeUid.length > 128) return { ok: false };
+  const { projectId } = getWorkerFirebaseConfig(env);
+  if (!projectId) return { ok: false };
+
+  const token = await mintServiceAccountIdentityToken(env).catch(() => null);
+  if (!token) return { ok: false };
+
+  try {
+    const resp = await fetch(
+      `${IDENTITY_TOOLKIT_BASE}/${encodeURIComponent(projectId)}/accounts:delete`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ localId: safeUid }),
+        signal: AbortSignal.timeout(10_000),
+      }
+    );
+    return { ok: resp.ok };
+  } catch {
+    return { ok: false };
+  }
+}
+

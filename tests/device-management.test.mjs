@@ -19,7 +19,7 @@ function createMockDurableObject() {
       if (q.startsWith('CREATE TABLE') || q.startsWith('CREATE INDEX')) {
         return { toArray: () => [] };
       }
-      if (q.startsWith('DELETE FROM nonces') || q.startsWith('DELETE FROM processed_txs') || q.startsWith('DELETE FROM cfo_sent') || q.startsWith('DELETE FROM kv_state') || q.startsWith('DELETE FROM rate_limits') || q.startsWith('DELETE FROM inflight_locks')) {
+      if (q.startsWith('DELETE FROM nonces') || q.startsWith('DELETE FROM processed_txs') || q.startsWith('DELETE FROM cfo_sent') || q.startsWith('DELETE FROM kv_state') || q.startsWith('DELETE FROM rate_limits') || q.startsWith('DELETE FROM inflight_locks') || q.startsWith('DELETE FROM otp_challenges')) {
         return { toArray: () => [] };
       }
       if (q.startsWith('SELECT session_id, user_id, device_name')) {

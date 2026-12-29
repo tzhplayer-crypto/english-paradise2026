@@ -1,7 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
-  createUserWithEmailAndPassword,
   onAuthStateChanged,
   signInWithCustomToken,
   signInWithEmailAndPassword,
@@ -35,6 +34,7 @@ import {
   installDeviceSessionFetchInterceptor,
   resolveApiUrl,
   setActiveDeviceSessionUidProvider,
+  setStoredDeviceSessionId,
 } from '../utils/apiClient';
 import {
   logoutCurrentDeviceSessionOnServer,
@@ -162,6 +162,16 @@ interface AppContextValue {
   signIn: (mode?: GoogleSignInMode) => Promise<void>;
   signInWithEmail: (email: string, password: string) => Promise<void>;
   registerWithEmail: (displayName: string, email: string, password: string) => Promise<void>;
+  completeOtpRegistration: (params: {
+    uid: string;
+    email: string;
+    displayName: string;
+    password: string;
+    deviceSessionId?: string;
+    customToken?: string;
+  }) => Promise<void>;
+  newlyRegisteredUid: string | null;
+  clearNewlyRegisteredUid: () => void;
   signOut: () => Promise<void>;
   deviceLimitState: DeviceLimitState | null;
   retryDeviceRegistration: () => Promise<void>;
@@ -1565,6 +1575,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const upgradedCustomTokenAttemptRef = useRef<string>('');
   const pendingSignupDisplayNameRef = useRef<string>('');
+  const [newlyRegisteredUid, setNewlyRegisteredUid] = useState<string | null>(null);
+  const clearNewlyRegisteredUid = useCallback(() => setNewlyRegisteredUid(null), []);
 
   const syncAuthUserSession = useCallback(
     async (user: User, forceTokenRefresh = false) => {
@@ -1769,6 +1781,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             updatedAt: serverTimestamp(),
           });
           setUserProfile(newProfile);
+          setNewlyRegisteredUid(user.uid);
         }
       } catch (error) {
         console.error('Auth profile sync error:', error);
@@ -1911,13 +1924,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const registerWithEmail = useCallback(
-    async (displayName: string, email: string, password: string) => {
-      const cleanName = displayName.trim().slice(0, 120) || email.split('@')[0];
+    async (_displayName: string, _email: string, _password: string) => {
+      // Direct unverified client-side registration is disabled; callers must complete server-side
+      // Gmail OTP verification before account creation (see completeOtpRegistration).
+      throw new Error('Gmail OTP verification is required before creating an account.');
+    },
+    []
+  );
+
+  const completeOtpRegistration = useCallback(
+    async (params: {
+      uid: string;
+      email: string;
+      displayName: string;
+      password: string;
+      deviceSessionId?: string;
+      customToken?: string;
+    }) => {
+      if (!params.customToken || !params.deviceSessionId) {
+        throw new Error(
+          'Could not complete secure device-bound sign-in. Please request a new code or sign in again.'
+        );
+      }
+      const cleanName = params.displayName.trim().slice(0, 120) || params.email.split('@')[0];
       pendingSignupDisplayNameRef.current = cleanName;
-      const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-      await updateProfile(cred.user, { displayName: cleanName }).catch(() => null);
-      // Do NOT write users/{uid} before onAuthStateChanged registers this device and upgrades
-      // the session to a device-bound custom token (Firestore Rules require hasActiveDeviceSession()).
+      setStoredDeviceSessionId(params.uid, params.deviceSessionId);
+      await signInWithCustomToken(auth, params.customToken);
+      // Do NOT write users/{uid} before onAuthStateChanged confirms the active device-bound token.
+      setNewlyRegisteredUid(params.uid);
       setAuthModalOpen(false);
     },
     []
@@ -1928,6 +1962,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (currentUid) {
       await logoutCurrentDeviceSessionOnServer(currentUid).catch(() => {});
     }
+    setNewlyRegisteredUid(null);
     setDeviceLimitState(null);
     setLessons([]);
     await signOutUser();
@@ -3983,6 +4018,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     signIn,
     signInWithEmail,
     registerWithEmail,
+    completeOtpRegistration,
+    newlyRegisteredUid,
+    clearNewlyRegisteredUid,
     signOut,
     deviceLimitState,
     retryDeviceRegistration,

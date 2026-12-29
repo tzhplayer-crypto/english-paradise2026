@@ -11,6 +11,7 @@ import {
   enforceDeviceSessionForRequest,
   registerDeviceSessionRoutes,
 } from './deviceSessionRoutes.ts';
+import { registerOtpRoutes } from './otpRoutes.ts';
 import {
   buildUnexpectedOcrFailureResult,
   handleScheduledPaymentAiRetries,
@@ -4883,6 +4884,7 @@ app.post('/api/admin/payments/ai-retries/:jobId/retry', requireAuth, async (c) =
   }
 });
 
+registerOtpRoutes(app);
 registerDeviceSessionRoutes(app);
 registerPushRoutes(app);
 registerWritingTelegramRoutes(app);

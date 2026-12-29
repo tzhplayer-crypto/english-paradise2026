@@ -331,3 +331,102 @@ export async function logoutDeviceSessionAtomic(
   await callDo(env, '/device/logout', params);
 }
 
+// --- Atomic Gmail OTP Challenge Management ---
+
+export async function issueOtpChallengeAtomic(
+  env: WorkerEnv,
+  params: {
+    canonicalEmail: string;
+    purpose?: string;
+    ip: string;
+    challengeId: string;
+    otpSalt: string;
+    otpHash: string;
+    isDecoy?: boolean;
+    ttlMs?: number;
+    cooldownMs?: number;
+  }
+): Promise<
+  | { ok: true; challengeId: string; expiresInSeconds: number; resendCooldownSeconds: number }
+  | { ok: false; status: number; code: string; error: string; retryAfterSeconds?: number }
+> {
+  const { status, data } = await callDo<{
+    ok?: boolean;
+    challengeId?: string;
+    expiresInSeconds?: number;
+    resendCooldownSeconds?: number;
+    code?: string;
+    error?: string;
+    retryAfterSeconds?: number;
+  }>(env, '/otp/issue', params);
+  if (status >= 400 || !data.ok || !data.challengeId) {
+    return {
+      ok: false,
+      status,
+      code: data.code || 'OTP_ISSUE_FAILED',
+      error: data.error || 'Unable to issue verification code.',
+      ...(typeof data.retryAfterSeconds === 'number'
+        ? { retryAfterSeconds: data.retryAfterSeconds }
+        : {}),
+    };
+  }
+  return {
+    ok: true,
+    challengeId: data.challengeId,
+    expiresInSeconds: Number(data.expiresInSeconds || 300),
+    resendCooldownSeconds: Number(data.resendCooldownSeconds || 60),
+  };
+}
+
+export async function rollbackOtpChallengeAtomic(
+  env: WorkerEnv,
+  params: { challengeId: string; canonicalEmail: string; purpose?: string; ip: string }
+): Promise<void> {
+  await callDo(env, '/otp/rollback', params);
+}
+
+export async function verifyOtpChallengeAtomic(
+  env: WorkerEnv,
+  params: {
+    challengeId: string;
+    canonicalEmail: string;
+    purpose?: string;
+    otp: string;
+    ip: string;
+  }
+): Promise<
+  | { ok: true; challengeId: string }
+  | {
+      ok: false;
+      status: number;
+      code: string;
+      error: string;
+      attemptsRemaining?: number;
+      retryAfterSeconds?: number;
+    }
+> {
+  const { status, data } = await callDo<{
+    ok?: boolean;
+    verified?: boolean;
+    challengeId?: string;
+    code?: string;
+    error?: string;
+    attemptsRemaining?: number;
+    retryAfterSeconds?: number;
+  }>(env, '/otp/verify', params);
+  if (status >= 400 || !data.ok || !data.verified) {
+    return {
+      ok: false,
+      status,
+      code: data.code || 'OTP_INVALID',
+      error: data.error || 'Verification code is invalid or expired.',
+      ...(typeof data.attemptsRemaining === 'number'
+        ? { attemptsRemaining: data.attemptsRemaining }
+        : {}),
+      ...(typeof data.retryAfterSeconds === 'number'
+        ? { retryAfterSeconds: data.retryAfterSeconds }
+        : {}),
+    };
+  }
+  return { ok: true, challengeId: data.challengeId || params.challengeId };
+}

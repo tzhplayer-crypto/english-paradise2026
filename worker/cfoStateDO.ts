@@ -73,6 +73,21 @@ export class CfoStateDurableObject {
         revoked_by_session_id TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_device_sessions_user_status ON device_sessions(user_id, status);
+      CREATE TABLE IF NOT EXISTS otp_challenges (
+        challenge_id TEXT PRIMARY KEY,
+        canonical_email TEXT NOT NULL,
+        purpose TEXT NOT NULL,
+        otp_salt TEXT NOT NULL,
+        otp_hash TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 5,
+        status TEXT NOT NULL,
+        is_decoy INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        consumed_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_otp_challenges_email_status ON otp_challenges(canonical_email, purpose, status);
     `);
     this.initialized = true;
   }
@@ -85,6 +100,7 @@ export class CfoStateDurableObject {
     sql.exec('DELETE FROM kv_state WHERE expires_at IS NOT NULL AND expires_at <= ?', now);
     sql.exec('DELETE FROM rate_limits WHERE reset_at <= ?', now);
     sql.exec('DELETE FROM inflight_locks WHERE expires_at <= ?', now);
+    sql.exec('DELETE FROM otp_challenges WHERE expires_at <= ?', now - 15 * 60 * 1000);
   }
 
   private json(body: unknown, status = 200): Response {
@@ -794,6 +810,413 @@ export class CfoStateDurableObject {
           'revoked'
         );
         return this.json({ ok: true });
+      }
+
+      // 8. Atomic Gmail OTP Challenge Storage & Single-Use Verification
+      const OTP_DEFAULT_TTL_MS = 5 * 60 * 1000;
+      const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
+      const OTP_EMAIL_WINDOW_MS = 15 * 60 * 1000;
+      const OTP_EMAIL_MAX_SENDS = 5;
+      const OTP_IP_WINDOW_MS = 15 * 60 * 1000;
+      const OTP_IP_MAX_SENDS = 10;
+      const OTP_IP_MAX_VERIFIES = 20;
+      const OTP_MAX_ATTEMPTS = 5;
+      const OTP_CHALLENGE_ID_RE = /^otpc_[a-f0-9]{24,64}$/;
+      const OTP_CODE_RE = /^\d{6}$/;
+
+      const sha256Hex = async (input: string): Promise<string> => {
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+        return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+      };
+      const timingSafeEq = (a: string, b: string): boolean => {
+        if (a.length !== b.length) return false;
+        let diff = 0;
+        for (let i = 0; i < a.length; i += 1) {
+          diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+        }
+        return diff === 0;
+      };
+      const checkRateBucket = (
+        bucket: string,
+        windowMs: number,
+        maxCount: number,
+        cooldownMs: number
+      ): { allowed: boolean; reason?: 'cooldown' | 'limit'; retryAfterSeconds: number; count: number } => {
+        const rows = sql
+          .exec('SELECT count, reset_at, last_at FROM rate_limits WHERE bucket = ?', bucket)
+          .toArray();
+        if (rows.length === 0 || Number(rows[0].reset_at) <= now) {
+          return { allowed: true, retryAfterSeconds: 0, count: 0 };
+        }
+        const currentCount = Number(rows[0].count);
+        const resetAt = Number(rows[0].reset_at);
+        const lastAt = Number(rows[0].last_at);
+        if (cooldownMs > 0 && now - lastAt < cooldownMs) {
+          return {
+            allowed: false,
+            reason: 'cooldown',
+            retryAfterSeconds: Math.max(1, Math.ceil((cooldownMs - (now - lastAt)) / 1000)),
+            count: currentCount,
+          };
+        }
+        if (currentCount >= maxCount) {
+          return {
+            allowed: false,
+            reason: 'limit',
+            retryAfterSeconds: Math.max(1, Math.ceil((resetAt - now) / 1000)),
+            count: currentCount,
+          };
+        }
+        return { allowed: true, retryAfterSeconds: 0, count: currentCount };
+      };
+      const incrementRateBucket = (bucket: string, windowMs: number): void => {
+        const rows = sql
+          .exec('SELECT count, reset_at, last_at FROM rate_limits WHERE bucket = ?', bucket)
+          .toArray();
+        if (rows.length === 0 || Number(rows[0].reset_at) <= now) {
+          sql.exec(
+            'INSERT OR REPLACE INTO rate_limits (bucket, count, reset_at, last_at) VALUES (?, ?, ?, ?)',
+            bucket,
+            1,
+            now + windowMs,
+            now
+          );
+          return;
+        }
+        sql.exec(
+          'UPDATE rate_limits SET count = ?, last_at = ? WHERE bucket = ?',
+          Number(rows[0].count) + 1,
+          now,
+          bucket
+        );
+      };
+      const decrementRateBucket = (bucket: string): void => {
+        const rows = sql
+          .exec('SELECT count, reset_at, last_at FROM rate_limits WHERE bucket = ?', bucket)
+          .toArray();
+        if (rows.length === 0) return;
+        const nextCount = Number(rows[0].count) - 1;
+        if (nextCount <= 0) {
+          sql.exec('DELETE FROM rate_limits WHERE bucket = ?', bucket);
+          return;
+        }
+        // Reset last_at to 0 so rollback immediately clears resend cooldown while keeping window count
+        sql.exec(
+          'UPDATE rate_limits SET count = ?, last_at = ? WHERE bucket = ?',
+          nextCount,
+          0,
+          bucket
+        );
+      };
+
+      if (path === '/otp/issue' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          canonicalEmail?: string;
+          purpose?: string;
+          ip?: string;
+          challengeId?: string;
+          otpSalt?: string;
+          otpHash?: string;
+          isDecoy?: boolean;
+          ttlMs?: number;
+          cooldownMs?: number;
+          maxEmailSends?: number;
+          maxIpSends?: number;
+          windowMs?: number;
+        };
+        const canonicalEmail = typeof body.canonicalEmail === 'string' ? body.canonicalEmail.trim().toLowerCase() : '';
+        const purpose = typeof body.purpose === 'string' ? body.purpose.trim().slice(0, 40) : 'register';
+        const ip = typeof body.ip === 'string' ? body.ip.trim().slice(0, 80) || 'unknown' : 'unknown';
+        const challengeId = typeof body.challengeId === 'string' ? body.challengeId.trim() : '';
+        const otpSalt = typeof body.otpSalt === 'string' ? body.otpSalt.trim() : '';
+        const otpHash = typeof body.otpHash === 'string' ? body.otpHash.trim().toLowerCase() : '';
+        const isDecoy = body.isDecoy === true ? 1 : 0;
+
+        if (!canonicalEmail || !OTP_CHALLENGE_ID_RE.test(challengeId) || !/^[a-f0-9]{32}$/i.test(otpSalt) || !/^[a-f0-9]{64}$/.test(otpHash)) {
+          return this.json({ ok: false, code: 'OTP_INVALID_REQUEST', error: 'Invalid OTP request.' }, 400);
+        }
+
+        const windowMs = Math.max(10_000, Math.min(60 * 60 * 1000, Number(body.windowMs || OTP_EMAIL_WINDOW_MS)));
+        const cooldownMs = Math.max(1_000, Math.min(10 * 60 * 1000, Number(body.cooldownMs || OTP_RESEND_COOLDOWN_MS)));
+        const maxEmailSends = Math.max(1, Math.min(20, Number(body.maxEmailSends || OTP_EMAIL_MAX_SENDS)));
+        const maxIpSends = Math.max(1, Math.min(100, Number(body.maxIpSends || OTP_IP_MAX_SENDS)));
+        const ttlMs = Math.max(10_000, Math.min(15 * 60 * 1000, Number(body.ttlMs || OTP_DEFAULT_TTL_MS)));
+
+        const emailBucket = `otp_send_email:${purpose}:${canonicalEmail}`;
+        const ipBucket = `otp_send_ip:${purpose}:${ip}`;
+
+        const emailCheck = checkRateBucket(emailBucket, windowMs, maxEmailSends, cooldownMs);
+        if (!emailCheck.allowed) {
+          return this.json(
+            {
+              ok: false,
+              code: emailCheck.reason === 'cooldown' ? 'OTP_RESEND_COOLDOWN' : 'OTP_RATE_LIMITED',
+              retryAfterSeconds: emailCheck.retryAfterSeconds,
+              error:
+                emailCheck.reason === 'cooldown'
+                  ? `Please wait ${emailCheck.retryAfterSeconds} seconds before requesting a new code.`
+                  : 'Too many verification code requests for this email. Please wait before trying again.',
+            },
+            429
+          );
+        }
+
+        const ipCheck = checkRateBucket(ipBucket, OTP_IP_WINDOW_MS, maxIpSends, 0);
+        if (!ipCheck.allowed) {
+          return this.json(
+            {
+              ok: false,
+              code: 'OTP_IP_RATE_LIMITED',
+              retryAfterSeconds: ipCheck.retryAfterSeconds,
+              error: 'Too many verification code requests from this network. Please wait before trying again.',
+            },
+            429
+          );
+        }
+
+        // Invalidate all previous pending challenges for this email + purpose atomically
+        sql.exec(
+          'UPDATE otp_challenges SET status = ? WHERE canonical_email = ? AND purpose = ? AND status = ?',
+          'superseded',
+          canonicalEmail,
+          purpose,
+          'pending'
+        );
+
+        sql.exec(
+          'INSERT INTO otp_challenges (challenge_id, canonical_email, purpose, otp_salt, otp_hash, attempts, max_attempts, status, is_decoy, created_at, expires_at, consumed_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, NULL)',
+          challengeId,
+          canonicalEmail,
+          purpose,
+          otpSalt,
+          otpHash,
+          OTP_MAX_ATTEMPTS,
+          'pending',
+          isDecoy,
+          now,
+          now + ttlMs
+        );
+
+        incrementRateBucket(emailBucket, windowMs);
+        incrementRateBucket(ipBucket, OTP_IP_WINDOW_MS);
+
+        return this.json({
+          ok: true,
+          challengeId,
+          expiresInSeconds: Math.floor(ttlMs / 1000),
+          resendCooldownSeconds: Math.floor(cooldownMs / 1000),
+        });
+      }
+
+      if (path === '/otp/rollback' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          challengeId?: string;
+          canonicalEmail?: string;
+          purpose?: string;
+          ip?: string;
+        };
+        const challengeId = typeof body.challengeId === 'string' ? body.challengeId.trim() : '';
+        const canonicalEmail = typeof body.canonicalEmail === 'string' ? body.canonicalEmail.trim().toLowerCase() : '';
+        const purpose = typeof body.purpose === 'string' ? body.purpose.trim().slice(0, 40) : 'register';
+        const ip = typeof body.ip === 'string' ? body.ip.trim().slice(0, 80) || 'unknown' : 'unknown';
+
+        if (challengeId && canonicalEmail) {
+          const rows = sql
+            .exec(
+              'SELECT status FROM otp_challenges WHERE challenge_id = ? AND canonical_email = ? AND purpose = ?',
+              challengeId,
+              canonicalEmail,
+              purpose
+            )
+            .toArray();
+          if (rows.length > 0 && String(rows[0].status) === 'pending') {
+            sql.exec(
+              'DELETE FROM otp_challenges WHERE challenge_id = ? AND canonical_email = ? AND purpose = ? AND status = ?',
+              challengeId,
+              canonicalEmail,
+              purpose,
+              'pending'
+            );
+            decrementRateBucket(`otp_send_email:${purpose}:${canonicalEmail}`);
+            decrementRateBucket(`otp_send_ip:${purpose}:${ip}`);
+          }
+        }
+        return this.json({ ok: true });
+      }
+
+      if (path === '/otp/verify' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          challengeId?: string;
+          canonicalEmail?: string;
+          purpose?: string;
+          otp?: string;
+          ip?: string;
+        };
+        const challengeId = typeof body.challengeId === 'string' ? body.challengeId.trim() : '';
+        const canonicalEmail = typeof body.canonicalEmail === 'string' ? body.canonicalEmail.trim().toLowerCase() : '';
+        const purpose = typeof body.purpose === 'string' ? body.purpose.trim().slice(0, 40) : 'register';
+        const otp = typeof body.otp === 'string' ? body.otp.trim() : '';
+        const ip = typeof body.ip === 'string' ? body.ip.trim().slice(0, 80) || 'unknown' : 'unknown';
+
+        const ipVerifyBucket = `otp_verify_ip:${purpose}:${ip}`;
+        const ipVerifyCheck = checkRateBucket(ipVerifyBucket, OTP_IP_WINDOW_MS, OTP_IP_MAX_VERIFIES, 0);
+        if (!ipVerifyCheck.allowed) {
+          return this.json(
+            {
+              ok: false,
+              code: 'OTP_IP_RATE_LIMITED',
+              retryAfterSeconds: ipVerifyCheck.retryAfterSeconds,
+              error: 'Too many verification attempts from this network. Please wait before trying again.',
+            },
+            429
+          );
+        }
+        incrementRateBucket(ipVerifyBucket, OTP_IP_WINDOW_MS);
+
+        if (!OTP_CHALLENGE_ID_RE.test(challengeId) || !canonicalEmail || !OTP_CODE_RE.test(otp)) {
+          return this.json(
+            { ok: false, code: 'OTP_INVALID', error: 'Invalid verification code.' },
+            400
+          );
+        }
+
+        const initialRows = sql
+          .exec(
+            'SELECT challenge_id, canonical_email, purpose, otp_salt, otp_hash, attempts, max_attempts, status, is_decoy, expires_at FROM otp_challenges WHERE challenge_id = ? AND canonical_email = ? AND purpose = ?',
+            challengeId,
+            canonicalEmail,
+            purpose
+          )
+          .toArray();
+        if (initialRows.length === 0) {
+          return this.json(
+            { ok: false, code: 'OTP_INVALID', error: 'Verification code is invalid or expired.' },
+            400
+          );
+        }
+
+        const snapshot = initialRows[0];
+        const snapStatus = String(snapshot.status);
+        if (snapStatus === 'consumed') {
+          return this.json(
+            { ok: false, code: 'OTP_ALREADY_USED', error: 'This verification code has already been used.' },
+            409
+          );
+        }
+        if (snapStatus === 'superseded') {
+          return this.json(
+            { ok: false, code: 'OTP_SUPERSEDED', error: 'A newer verification code was sent. Please use the latest code.' },
+            409
+          );
+        }
+        if (snapStatus === 'locked' || Number(snapshot.attempts) >= Number(snapshot.max_attempts)) {
+          return this.json(
+            { ok: false, code: 'OTP_MAX_ATTEMPTS', error: 'Too many incorrect attempts. Please request a new code.' },
+            429
+          );
+        }
+        if (Number(snapshot.expires_at) <= now) {
+          sql.exec(
+            'UPDATE otp_challenges SET status = ? WHERE challenge_id = ? AND status = ?',
+            'expired',
+            challengeId,
+            'pending'
+          );
+          return this.json(
+            { ok: false, code: 'OTP_EXPIRED', error: 'Verification code has expired. Please request a new code.' },
+            410
+          );
+        }
+
+        const expectedHash = String(snapshot.otp_hash);
+        const otpSalt = String(snapshot.otp_salt);
+        const candidateHash = await sha256Hex(`${otpSalt}:${challengeId}:${canonicalEmail}:${purpose}:${otp}`);
+        const hashMatches = Number(snapshot.is_decoy) === 0 && timingSafeEq(candidateHash, expectedHash);
+
+        // Re-read synchronously right after await so concurrent verify requests cannot race
+        const freshNow = Date.now();
+        const freshRows = sql
+          .exec(
+            'SELECT attempts, max_attempts, status, expires_at FROM otp_challenges WHERE challenge_id = ? AND canonical_email = ? AND purpose = ?',
+            challengeId,
+            canonicalEmail,
+            purpose
+          )
+          .toArray();
+        if (freshRows.length === 0) {
+          return this.json(
+            { ok: false, code: 'OTP_EXPIRED', error: 'Verification code has expired. Please request a new code.' },
+            410
+          );
+        }
+        const fresh = freshRows[0];
+        const freshStatus = String(fresh.status);
+        const freshAttempts = Number(fresh.attempts);
+        const maxAttempts = Number(fresh.max_attempts);
+
+        if (freshStatus === 'consumed') {
+          return this.json(
+            { ok: false, code: 'OTP_ALREADY_USED', error: 'This verification code has already been used.' },
+            409
+          );
+        }
+        if (freshStatus === 'superseded') {
+          return this.json(
+            { ok: false, code: 'OTP_SUPERSEDED', error: 'A newer verification code was sent. Please use the latest code.' },
+            409
+          );
+        }
+        if (freshStatus === 'locked' || freshAttempts >= maxAttempts) {
+          return this.json(
+            { ok: false, code: 'OTP_MAX_ATTEMPTS', error: 'Too many incorrect attempts. Please request a new code.' },
+            429
+          );
+        }
+        if (Number(fresh.expires_at) <= freshNow || freshStatus !== 'pending') {
+          sql.exec(
+            'UPDATE otp_challenges SET status = ? WHERE challenge_id = ? AND status = ?',
+            'expired',
+            challengeId,
+            'pending'
+          );
+          return this.json(
+            { ok: false, code: 'OTP_EXPIRED', error: 'Verification code has expired. Please request a new code.' },
+            410
+          );
+        }
+
+        if (!hashMatches) {
+          const nextAttempts = freshAttempts + 1;
+          const locked = nextAttempts >= maxAttempts;
+          sql.exec(
+            'UPDATE otp_challenges SET attempts = ?, status = ? WHERE challenge_id = ? AND status = ?',
+            nextAttempts,
+            locked ? 'locked' : 'pending',
+            challengeId,
+            'pending'
+          );
+          const attemptsRemaining = Math.max(0, maxAttempts - nextAttempts);
+          return this.json(
+            {
+              ok: false,
+              code: locked ? 'OTP_MAX_ATTEMPTS' : 'OTP_INVALID',
+              attemptsRemaining,
+              error: locked
+                ? 'Too many incorrect attempts. Please request a new verification code.'
+                : `Incorrect verification code. ${attemptsRemaining} attempt${attemptsRemaining === 1 ? '' : 's'} remaining.`,
+            },
+            locked ? 429 : 400
+          );
+        }
+
+        sql.exec(
+          'UPDATE otp_challenges SET status = ?, consumed_at = ? WHERE challenge_id = ? AND status = ?',
+          'consumed',
+          freshNow,
+          challengeId,
+          'pending'
+        );
+        return this.json({ ok: true, verified: true, challengeId });
       }
 
       return this.json({ ok: false, error: 'not_found' }, 404);
