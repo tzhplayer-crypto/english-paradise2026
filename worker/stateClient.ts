@@ -109,7 +109,16 @@ export async function stateKvSet(
   value: unknown,
   ttlMs?: number | null
 ): Promise<void> {
-  await callDo(env, '/kv/set', { key, value, ttlMs: ttlMs ?? null });
+  const { status, data } = await callDo<{ ok?: boolean; error?: string }>(env, '/kv/set', {
+    key,
+    value,
+    ttlMs: ttlMs ?? null,
+  });
+  if (status >= 400 || data?.ok === false) {
+    throw new Error(
+      `Durable Object KV write failed (HTTP ${status}${data?.error ? `: ${data.error}` : ''}).`
+    );
+  }
 }
 
 export async function stateKvTake<T>(env: WorkerEnv, key: string): Promise<T | null> {

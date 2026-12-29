@@ -25,6 +25,8 @@
     "ADMIN_EMAIL": "tzhplayer6@gmail.com",
     "ADMIN_NOTIFICATION_EMAIL": "tzhplayer6@gmail.com",
     "APP_URL": "https://english-paradise.tzhplayer6.workers.dev",
+    "API_PUBLIC_BASE_URL": "https://english-paradise-api.tzhplayer6.workers.dev",
+    "GMAIL_REDIRECT_URI": "https://english-paradise-api.tzhplayer6.workers.dev/api/gmail/oauth/callback",
     "ALLOWED_ORIGINS": "https://english-paradise.tzhplayer6.workers.dev,http://localhost:3000,http://localhost:5173",
     "CFO_AUTO_APPROVAL_ENABLED": "true",
     "CFO_EXPECTED_RECEIVER_NAME": "Thein Zaw Hein",

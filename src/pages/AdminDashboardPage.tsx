@@ -4531,6 +4531,54 @@ function AdminIntegrationsStatusPanel() {
 
   React.useEffect(() => {
     if (!isAdmin || !firebaseUser) return;
+    const params = new URLSearchParams(window.location.search);
+    const gmailStatusParam = params.get('gmail');
+    const gmailErrorParam = params.get('gmail_error');
+    if (!gmailStatusParam && !gmailErrorParam) return;
+
+    if (gmailStatusParam === 'connected') {
+      setGmailActionError('');
+      setGmailActionNotice(
+        'Gmail OAuth callback succeeded and tokens were persisted. Refreshing status...'
+      );
+      void loadStatus();
+    } else if (gmailErrorParam) {
+      const errorLabels: Record<string, string> = {
+        oauth_error: 'Google authorization was cancelled or returned an error.',
+        missing_code_or_state: 'Gmail callback was missing the authorization code or state.',
+        invalid_state:
+          'Gmail OAuth state expired or did not match this browser session. Click Connect Gmail to restart.',
+        missing_credentials:
+          'GMAIL_CLIENT_ID or GMAIL_CLIENT_SECRET is missing on the API Worker.',
+        redirect_uri_mismatch:
+          'Google rejected the redirect URI. Verify https://english-paradise-api.tzhplayer6.workers.dev/api/gmail/oauth/callback is listed in Google Cloud Console.',
+        invalid_grant:
+          'Google rejected the authorization code (expired, already used, or client/redirect mismatch). Click Reconnect Gmail to retry.',
+        missing_scopes:
+          'Both gmail.readonly and gmail.send permissions are required. Click Reconnect Gmail and approve both.',
+        missing_refresh_token:
+          'Google did not return an offline refresh token. Remove prior app access at myaccount.google.com/permissions and reconnect with consent.',
+        persistence_failed:
+          'Gmail tokens could not be confirmed after saving on the API Worker. Please retry.',
+        token_exchange_failed:
+          'Gmail authorization code exchange failed on the API Worker. Please retry.',
+      };
+      setGmailActionNotice('');
+      setGmailActionError(
+        errorLabels[gmailErrorParam] || 'Gmail authorization did not complete. Please retry.'
+      );
+      void loadStatus();
+    }
+
+    params.delete('gmail');
+    params.delete('gmail_error');
+    const nextSearch = params.toString();
+    const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+    window.history.replaceState(null, '', nextUrl);
+  }, [firebaseUser, isAdmin, loadStatus]);
+
+  React.useEffect(() => {
+    if (!isAdmin || !firebaseUser) return;
     const handleOAuthEvent = (payload: unknown) => {
       if (!payload || typeof payload !== 'object') return;
       const msg = payload as { type?: string; provider?: string; error?: string };
@@ -4801,11 +4849,19 @@ function AdminIntegrationsStatusPanel() {
                 )}
 
                 {gmail.redirectUri && (
-                  <div className="text-[11px]">
-                    <span className="opacity-75">Authorized Redirect URI: </span>
-                    <span className="font-mono-tabular break-all text-[var(--theme-text-primary)]">
-                      {gmail.redirectUri}
-                    </span>
+                  <div className="space-y-1 text-[11px]">
+                    <div>
+                      <span className="opacity-75">API Callback (Authorized Redirect URI): </span>
+                      <span className="font-mono-tabular break-all text-[var(--theme-text-primary)]">
+                        {gmail.redirectUri}
+                      </span>
+                    </div>
+                    {gmail.redirectUri.startsWith(`${window.location.origin}/`) &&
+                      window.location.hostname === 'english-paradise.tzhplayer6.workers.dev' && (
+                        <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/45 border border-amber-200 dark:border-amber-800/70 text-amber-900 dark:text-amber-100">
+                          This callback points to the frontend Worker instead of the API Worker. Deploy the updated <span className="font-mono-tabular">english-paradise-api</span> Worker so it uses <span className="font-mono-tabular">https://english-paradise-api.tzhplayer6.workers.dev/api/gmail/oauth/callback</span>.
+                        </div>
+                      )}
                   </div>
                 )}
               </div>

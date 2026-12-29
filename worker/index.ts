@@ -110,6 +110,8 @@ import {
   GMAIL_CALLBACK_PATH,
   GMAIL_START_PATH,
   GMAIL_STATE_COOKIE_NAME,
+  GmailOAuthFlowError,
+  buildFrontendGmailIntegrationsRedirectUrl,
   clearGmailOAuthError,
   consumeGmailOAuthHandoffTicket,
   consumeGmailOAuthState,
@@ -123,6 +125,7 @@ import {
   getGmailOAuthError,
   getGmailPaymentMessageDetail,
   listPaymentNotificationMessages,
+  logGmailOAuthEvent,
   normalizeRequestHost,
   parseCookieHeader,
   recordGmailOAuthError,
@@ -668,7 +671,7 @@ app.post('/api/payment-listener/kpay-event', async (c) => {
 // 1. GET /api/health
 app.get('/api/health', async (c) => {
   const storage = getStorageSummary(c.env);
-  const gmailDiagnostics = await getGmailConfigDiagnostics(c.env);
+  const gmailDiagnostics = await getGmailConfigDiagnostics(c.env, resolveApiPublicOrigin(c));
   const autoState = await getEffectiveAutoApprovalStateFromStore(c.env);
 
   return c.json({
@@ -2465,7 +2468,7 @@ app.get('/api/admin/integrations/status', requireAuth, async (c) => {
 
     const r2Status = getR2Status(c.env);
     const emailDiag = await getEmailSetupDiagnostics(c.env);
-    const gmailDiag = await getGmailConfigDiagnostics(c.env);
+    const gmailDiag = await getGmailConfigDiagnostics(c.env, resolveApiPublicOrigin(c));
     const lastOAuthError = await getGmailOAuthError(c.env, caller.uid);
 
     return c.json({
@@ -2554,7 +2557,7 @@ app.get('/api/admin/gmail/status', requireAuth, async (c) => {
       );
     }
     return c.json({
-      ...(await getGmailConfigDiagnostics(c.env)),
+      ...(await getGmailConfigDiagnostics(c.env, resolveApiPublicOrigin(c))),
       lastOAuthError: await getGmailOAuthError(c.env, caller.uid),
     });
   } catch (err) {
@@ -2588,7 +2591,7 @@ const handleGetGmailOAuthUrl = async (c: AppContext) => {
     return c.json(
       {
         error: err instanceof Error ? err.message : 'Unable to initialize Gmail OAuth handoff.',
-        diagnostics: await getGmailConfigDiagnostics(c.env),
+        diagnostics: await getGmailConfigDiagnostics(c.env, resolveApiPublicOrigin(c)),
       },
       status as 400 | 401 | 403 | 500
     );
@@ -2613,7 +2616,10 @@ const handleGmailStart = async (c: AppContext) => {
     host: getRequestHost(c),
   });
   if (!check.ok) {
-    return c.html(renderGmailOAuthCallbackHtml(false, check.error), 400);
+    return c.html(
+      renderGmailOAuthCallbackHtml(false, check.error, getAppBaseUrlFromEnv(c.env)),
+      400
+    );
   }
 
   try {
@@ -2639,7 +2645,10 @@ const handleGmailStart = async (c: AppContext) => {
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unable to start Gmail OAuth.';
     await recordGmailOAuthError(c.env, check.adminUid, message);
-    return c.html(renderGmailOAuthCallbackHtml(false, message), 400);
+    return c.html(
+      renderGmailOAuthCallbackHtml(false, message, getAppBaseUrlFromEnv(c.env)),
+      400
+    );
   }
 };
 
@@ -2661,58 +2670,72 @@ const handleGmailCallback = async (c: AppContext) => {
     path: GMAIL_CALLBACK_PATH,
   });
 
-  const htmlResp = (html: string, status: 200 | 400) =>
-    new Response(html, {
-      status,
+  const redirectToFrontend = (
+    result: { ok: true } | { ok: false; errorCode: GmailOAuthFlowError['code'] }
+  ) =>
+    new Response(null, {
+      status: 302,
       headers: {
-        'Content-Type': 'text/html; charset=utf-8',
+        Location: buildFrontendGmailIntegrationsRedirectUrl(c.env, result),
         'Cache-Control': 'private, no-store',
         'Set-Cookie': clearCookie,
       },
     });
 
   if (oauthError) {
+    const safeProviderErr = oauthErrorDesc || oauthError;
+    logGmailOAuthEvent('warn', 'oauth_provider_error', {
+      providerError: oauthError.slice(0, 80),
+    });
     if (state && nonce) {
       const canceledState = await consumeGmailOAuthState(c.env, state, nonce);
       if (canceledState) {
-        await recordGmailOAuthError(c.env, canceledState.adminUid, oauthErrorDesc || oauthError);
+        await recordGmailOAuthError(c.env, canceledState.adminUid, safeProviderErr);
       }
     }
-    return htmlResp(renderGmailOAuthCallbackHtml(false, oauthErrorDesc || oauthError), 400);
+    return redirectToFrontend({ ok: false, errorCode: 'oauth_error' });
   }
 
   if (!code || !state) {
-    return htmlResp(
-      renderGmailOAuthCallbackHtml(false, 'Missing Gmail authorization code or state.'),
-      400
-    );
+    logGmailOAuthEvent('warn', 'missing_code_or_state', {
+      hasCode: Boolean(code),
+      hasState: Boolean(state),
+    });
+    return redirectToFrontend({ ok: false, errorCode: 'missing_code_or_state' });
   }
 
   const stateRecord = await consumeGmailOAuthState(c.env, state, nonce);
   if (!stateRecord) {
-    return htmlResp(
-      renderGmailOAuthCallbackHtml(
-        false,
-        'Invalid or expired Gmail OAuth state. Please restart authorization from the Admin Dashboard.'
-      ),
-      400
-    );
+    logGmailOAuthEvent('warn', 'invalid_state', {
+      hasNonceCookie: Boolean(nonce),
+    });
+    return redirectToFrontend({ ok: false, errorCode: 'invalid_state' });
   }
 
   try {
     const exchanged = await exchangeGmailAuthCode(c.env, code, stateRecord);
-    const diag = await getGmailConfigDiagnostics(c.env);
-    if (!diag.readScopeGranted || !diag.sendScopeGranted || !exchanged.hasRefreshToken) {
-      throw new Error(
-        'Gmail authorization did not grant both gmail.readonly and gmail.send permissions with an offline refresh token.'
+    const diag = await getGmailConfigDiagnostics(c.env, resolveApiPublicOrigin(c));
+    if (
+      !diag.readScopeGranted ||
+      !diag.sendScopeGranted ||
+      !exchanged.hasRefreshToken ||
+      !diag.readyToSend ||
+      !diag.readyToRead ||
+      diag.tokenExpired
+    ) {
+      throw new GmailOAuthFlowError(
+        'persistence_failed',
+        'Gmail authorization completed, but saved token readiness could not be confirmed.'
       );
     }
     await clearGmailOAuthError(c.env, stateRecord.adminUid);
-    return htmlResp(renderGmailOAuthCallbackHtml(true), 200);
+    return redirectToFrontend({ ok: true });
   } catch (err) {
+    const errorCode =
+      err instanceof GmailOAuthFlowError ? err.code : 'token_exchange_failed';
     const message = err instanceof Error ? err.message : 'Gmail OAuth token exchange failed.';
     await recordGmailOAuthError(c.env, stateRecord.adminUid, message);
-    return htmlResp(renderGmailOAuthCallbackHtml(false, message), 400);
+    return redirectToFrontend({ ok: false, errorCode });
   }
 };
 
@@ -2728,7 +2751,10 @@ app.post('/api/admin/gmail/oauth/disconnect', requireAuth, async (c) => {
       return c.json({ error: 'Only authorized administrators can disconnect Gmail.' }, 403);
     }
     await disconnectGmailOAuthSession(c.env);
-    return c.json({ ok: true, diagnostics: await getGmailConfigDiagnostics(c.env) });
+    return c.json({
+      ok: true,
+      diagnostics: await getGmailConfigDiagnostics(c.env, resolveApiPublicOrigin(c)),
+    });
   } catch (err) {
     return errorResponse(c, err, 'Unable to disconnect Gmail session.');
   }

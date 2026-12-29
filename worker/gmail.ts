@@ -22,12 +22,34 @@ import {
   stateKvTake,
 } from './stateClient.ts';
 
+export const CANONICAL_PRODUCTION_API_URL = 'https://english-paradise-api.tzhplayer6.workers.dev';
 export const GMAIL_START_PATH = '/api/gmail/oauth/start';
 export const GMAIL_CALLBACK_PATH = '/api/gmail/oauth/callback';
 export const GMAIL_STATE_COOKIE_NAME = 'eclub4u_gmail_oauth_nonce';
 export const GMAIL_READONLY_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
 export const GMAIL_SEND_SCOPE = 'https://www.googleapis.com/auth/gmail.send';
 export const GMAIL_REQUIRED_SCOPES = [GMAIL_READONLY_SCOPE, GMAIL_SEND_SCOPE];
+
+export type GmailOAuthErrorCode =
+  | 'oauth_error'
+  | 'missing_code_or_state'
+  | 'invalid_state'
+  | 'missing_credentials'
+  | 'redirect_uri_mismatch'
+  | 'invalid_grant'
+  | 'missing_scopes'
+  | 'missing_refresh_token'
+  | 'persistence_failed'
+  | 'token_exchange_failed';
+
+export class GmailOAuthFlowError extends Error {
+  code: GmailOAuthErrorCode;
+  constructor(code: GmailOAuthErrorCode, message: string) {
+    super(message);
+    this.name = 'GmailOAuthFlowError';
+    this.code = code;
+  }
+}
 
 const GOOGLE_AUTHORIZE_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -129,19 +151,60 @@ export function getAppBaseUrlFromEnv(env: WorkerEnv): string {
   return 'http://localhost:3000';
 }
 
+function extractOrigin(rawUrl: string | undefined): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed || trimmed === 'MY_APP_URL' || !/^https?:\/\//i.test(trimmed)) return '';
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return '';
+  }
+}
+
+export function getCanonicalApiBaseUrlFromEnv(env: WorkerEnv, requestOrigin?: string): string {
+  const configuredApi = extractOrigin(env.API_PUBLIC_BASE_URL);
+  if (configuredApi) return configuredApi;
+  const reqOrigin = extractOrigin(requestOrigin);
+  if (reqOrigin) return reqOrigin;
+  return CANONICAL_PRODUCTION_API_URL;
+}
+
 export function getGmailRedirectUri(env: WorkerEnv, requestOrigin?: string): string {
   const configured = (env.GMAIL_REDIRECT_URI || '').trim();
   if (configured && /^https?:\/\//i.test(configured)) {
     return configured.replace(/\/+$/, '');
   }
-  const envBase = (env.APP_URL || '').trim().replace(/\/+$/, '');
-  if (envBase && envBase !== 'MY_APP_URL' && /^https?:\/\//i.test(envBase)) {
-    return `${envBase}${GMAIL_CALLBACK_PATH}`;
+  const apiBase = getCanonicalApiBaseUrlFromEnv(env, requestOrigin);
+  return `${apiBase}${GMAIL_CALLBACK_PATH}`;
+}
+
+export function buildFrontendGmailIntegrationsRedirectUrl(
+  env: WorkerEnv,
+  result: { ok: true } | { ok: false; errorCode: GmailOAuthErrorCode }
+): string {
+  const frontendBase = getAppBaseUrlFromEnv(env);
+  const query = result.ok
+    ? 'gmail=connected'
+    : `gmail_error=${encodeURIComponent(result.errorCode)}`;
+  return `${frontendBase}/admin/integrations?${query}`;
+}
+
+export function logGmailOAuthEvent(
+  level: 'info' | 'warn',
+  event: string,
+  meta: Record<string, string | number | boolean | undefined>
+): void {
+  const payload = JSON.stringify({
+    scope: 'gmail_oauth',
+    event,
+    at: new Date().toISOString(),
+    ...meta,
+  });
+  if (level === 'warn') {
+    console.warn('[GMAIL_OAUTH]', payload);
+  } else {
+    console.info('[GMAIL_OAUTH]', payload);
   }
-  if (requestOrigin && /^https?:\/\//i.test(requestOrigin)) {
-    return `${requestOrigin.replace(/\/+$/, '')}${GMAIL_CALLBACK_PATH}`;
-  }
-  return `${getAppBaseUrlFromEnv(env)}${GMAIL_CALLBACK_PATH}`;
 }
 
 export async function recordGmailOAuthError(
@@ -188,7 +251,7 @@ async function setServerTokenStore(
   next: ServerGmailTokenStore | null
 ): Promise<void> {
   if (!next) {
-    await stateKvDelete(env, GMAIL_TOKEN_KV_KEY).catch(() => {});
+    await stateKvDelete(env, GMAIL_TOKEN_KV_KEY);
     return;
   }
   await stateKvSet(env, GMAIL_TOKEN_KV_KEY, next);
@@ -221,7 +284,8 @@ function hasGmailSendScope(grantedScope: string | undefined, envRefreshToken: bo
 }
 
 export async function getGmailConfigDiagnostics(
-  env: WorkerEnv
+  env: WorkerEnv,
+  requestOrigin?: string
 ): Promise<GmailConfigDiagnostics> {
   const clientId = (env.GMAIL_CLIENT_ID || '').trim();
   const clientSecret = (env.GMAIL_CLIENT_SECRET || '').trim();
@@ -240,7 +304,13 @@ export async function getGmailConfigDiagnostics(
   const oauthSessionConnected = Boolean(
     tokenStore && (tokenStore.refreshToken || tokenStore.accessToken)
   );
-  const redirectUri = getGmailRedirectUri(env);
+  const redirectUri = getGmailRedirectUri(env, requestOrigin);
+  const frontendOrigin = extractOrigin(env.APP_URL);
+  const apiOrigin = getCanonicalApiBaseUrlFromEnv(env, requestOrigin);
+  const redirectOrigin = extractOrigin(redirectUri);
+  const redirectTargetsFrontend = Boolean(
+    frontendOrigin && apiOrigin && frontendOrigin !== apiOrigin && redirectOrigin === frontendOrigin
+  );
 
   const hasAuthToken = refreshTokenEnvConfigured || oauthSessionConnected;
   const readScopeGranted =
@@ -297,6 +367,12 @@ export async function getGmailConfigDiagnostics(
   } else if (reconnectRequired) {
     setupSteps.push(
       'Click "Reconnect Gmail" in Admin Dashboard -> Integrations to grant both gmail.readonly and gmail.send.'
+    );
+  }
+
+  if (redirectTargetsFrontend) {
+    setupSteps.push(
+      `GMAIL_REDIRECT_URI currently points to the frontend origin (${frontendOrigin}). Update it to the API Worker callback URI: ${apiOrigin}${GMAIL_CALLBACK_PATH}.`
     );
   }
 
@@ -370,7 +446,7 @@ export async function createGmailOAuthHandoffTicket(
   const cleanOrigin =
     params.baseOrigin && /^https?:\/\//i.test(params.baseOrigin)
       ? params.baseOrigin.replace(/\/+$/, '')
-      : getAppBaseUrlFromEnv(env);
+      : getCanonicalApiBaseUrlFromEnv(env);
   const startPath = `${GMAIL_START_PATH}?ticket=${encodeURIComponent(ticket)}`;
 
   return {
@@ -488,7 +564,12 @@ export async function consumeGmailOAuthState(
   return entry;
 }
 
-export function renderGmailOAuthCallbackHtml(success: boolean, errorMessage?: string): string {
+export function renderGmailOAuthCallbackHtml(
+  success: boolean,
+  errorMessage?: string,
+  frontendOrigin?: string
+): string {
+  const safeFrontendOrigin = extractOrigin(frontendOrigin) || '';
   const payload = success
     ? { type: 'OAUTH_AUTH_SUCCESS', provider: 'gmail' }
     : {
@@ -497,14 +578,16 @@ export function renderGmailOAuthCallbackHtml(success: boolean, errorMessage?: st
         error: errorMessage || 'Gmail authorization failed.',
       };
   const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const safeTargetOriginJson = JSON.stringify(safeFrontendOrigin).replace(/</g, '\\u003c');
   const statusHeading = success ? 'Gmail Connected' : 'Gmail Authorization Incomplete';
   const statusText = success
-    ? 'Gmail API read and send permissions are now authorized. You can close this window.'
+    ? 'Gmail API read and send permissions are now authorized. You can return to Admin Integrations.'
     : errorMessage || 'Gmail API authorization did not complete. Please close this window and retry.';
 
-  const fallbackRedirect = success
+  const fallbackPath = success
     ? '/admin/integrations?gmail=connected'
-    : `/admin/integrations?gmail_error=${encodeURIComponent(errorMessage || 'Gmail authorization failed.')}`;
+    : `/admin/integrations?gmail_error=${encodeURIComponent(errorMessage || 'oauth_error')}`;
+  const fallbackRedirect = safeFrontendOrigin ? `${safeFrontendOrigin}${fallbackPath}` : fallbackPath;
   const safeFallbackUrl = escapeHtml(fallbackRedirect);
 
   return `<!doctype html>
@@ -526,6 +609,7 @@ export function renderGmailOAuthCallbackHtml(success: boolean, errorMessage?: st
     <script>
       (function () {
         var msg = ${safeJson};
+        var targetOrigin = ${safeTargetOriginJson} || window.location.origin;
         try {
           if (typeof BroadcastChannel !== 'undefined') {
             var bc = new BroadcastChannel('eclub4u_gmail_oauth');
@@ -533,8 +617,8 @@ export function renderGmailOAuthCallbackHtml(success: boolean, errorMessage?: st
             bc.close();
           }
         } catch (e) {}
-        if (window.opener) {
-          try { window.opener.postMessage(msg, window.location.origin); } catch (e) {}
+        if (window.opener && targetOrigin) {
+          try { window.opener.postMessage(msg, targetOrigin); } catch (e) {}
           try { window.close(); } catch (e) {}
         }
       })();
@@ -551,7 +635,10 @@ export async function exchangeGmailAuthCode(
   const clientId = (env.GMAIL_CLIENT_ID || '').trim();
   const clientSecret = (env.GMAIL_CLIENT_SECRET || '').trim();
   if (!clientId || !clientSecret) {
-    throw new Error('GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET must be configured on the Worker.');
+    throw new GmailOAuthFlowError(
+      'missing_credentials',
+      'GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET must be configured on the API Worker.'
+    );
   }
 
   const tokenResp = await fetch(GOOGLE_TOKEN_URL, {
@@ -581,8 +668,37 @@ export async function exchangeGmailAuthCode(
   };
 
   if (!tokenResp.ok || !tokenData.access_token) {
-    throw new Error(
-      tokenData.error_description || tokenData.error || `Token exchange failed (${tokenResp.status}).`
+    const providerError = (tokenData.error || '').trim().toLowerCase();
+    const providerDesc = (tokenData.error_description || '').trim();
+    const combined = `${providerError} ${providerDesc}`;
+    if (providerError === 'redirect_uri_mismatch' || /redirect_uri_mismatch/i.test(combined)) {
+      logGmailOAuthEvent('warn', 'redirect_uri_mismatch', {
+        httpStatus: tokenResp.status,
+        redirectUri: stateRecord.redirectUri,
+      });
+      throw new GmailOAuthFlowError(
+        'redirect_uri_mismatch',
+        `Google rejected the OAuth callback URI (${stateRecord.redirectUri}). Verify it matches Authorized Redirect URIs in Google Cloud Console exactly.`
+      );
+    }
+    if (providerError === 'invalid_grant' || /invalid_grant/i.test(combined)) {
+      logGmailOAuthEvent('warn', 'invalid_grant', {
+        httpStatus: tokenResp.status,
+        redirectUri: stateRecord.redirectUri,
+      });
+      throw new GmailOAuthFlowError(
+        'invalid_grant',
+        'Google rejected the authorization code (expired, already used, or redirect/client mismatch). Click Reconnect Gmail to retry.'
+      );
+    }
+    logGmailOAuthEvent('warn', 'token_exchange_failed', {
+      httpStatus: tokenResp.status,
+      providerError: providerError || 'unknown',
+      redirectUri: stateRecord.redirectUri,
+    });
+    throw new GmailOAuthFlowError(
+      'token_exchange_failed',
+      providerDesc || providerError || `Gmail token exchange failed (HTTP ${tokenResp.status}).`
     );
   }
 
@@ -590,32 +706,44 @@ export async function exchangeGmailAuthCode(
   if (!hasGmailReadScope(tokenData.scope, false)) missingScopes.push(GMAIL_READONLY_SCOPE);
   if (!hasGmailSendScope(tokenData.scope, false)) missingScopes.push(GMAIL_SEND_SCOPE);
   if (missingScopes.length > 0) {
-    throw new Error(
+    logGmailOAuthEvent('warn', 'missing_scopes', {
+      missingCount: missingScopes.length,
+      readScopeGranted: hasGmailReadScope(tokenData.scope, false),
+      sendScopeGranted: hasGmailSendScope(tokenData.scope, false),
+    });
+    throw new GmailOAuthFlowError(
+      'missing_scopes',
       `Google OAuth did not grant required Gmail permissions (${missingScopes.join(', ')}).`
     );
   }
 
   const existing = await getServerTokenStore(env);
   const existingHasSendScope = hasGmailSendScope(existing?.scope, false);
+  const existingUsableRefreshToken =
+    existing?.refreshToken && !existing.tokenExpired && existingHasSendScope
+      ? existing.refreshToken
+      : '';
   const incomingRefreshToken = (tokenData.refresh_token || '').trim();
+  const envRefreshToken = (env.GMAIL_REFRESH_TOKEN || '').trim();
 
-  if (!incomingRefreshToken) {
-    if (existing?.refreshToken && !existingHasSendScope) {
-      throw new Error(
-        'Google did not issue a new offline refresh token with gmail.send permission. Revoke access at myaccount.google.com/permissions and reconnect.'
-      );
-    }
-    if (!existing?.refreshToken && !(env.GMAIL_REFRESH_TOKEN || '').trim()) {
-      throw new Error(
-        'Google did not return an offline refresh token for Gmail. Remove prior app access and reconnect with consent.'
-      );
-    }
+  if (!incomingRefreshToken && !existingUsableRefreshToken && !envRefreshToken) {
+    logGmailOAuthEvent('warn', 'missing_refresh_token', {
+      hadExistingToken: Boolean(existing?.refreshToken),
+      existingTokenExpired: Boolean(existing?.tokenExpired),
+      existingHadSendScope: existingHasSendScope,
+      redirectUri: stateRecord.redirectUri,
+    });
+    throw new GmailOAuthFlowError(
+      'missing_refresh_token',
+      'Google did not return an offline refresh token with gmail.send and gmail.readonly permissions. Remove prior app access at myaccount.google.com/permissions and reconnect with consent.'
+    );
   }
 
   let connectedEmail: string | undefined;
   try {
     const profileResp = await fetch(`${GMAIL_API_BASE}/profile`, {
       headers: { Authorization: `Bearer ${tokenData.access_token}` },
+      signal: AbortSignal.timeout(GMAIL_FETCH_TIMEOUT_MS),
     });
     if (profileResp.ok) {
       const profile = (await profileResp.json().catch(() => ({}))) as { emailAddress?: string };
@@ -625,23 +753,61 @@ export async function exchangeGmailAuthCode(
     // Optional lookup
   }
 
-  const refreshToken = incomingRefreshToken || existing?.refreshToken;
+  const refreshToken = incomingRefreshToken || existingUsableRefreshToken || undefined;
   const expiresInMs = Math.max(60, Number(tokenData.expires_in || 3600)) * 1000;
-
-  await setServerTokenStore(env, {
+  const recordToPersist: ServerGmailTokenStore = {
     accessToken: tokenData.access_token,
-    refreshToken,
+    ...(refreshToken ? { refreshToken } : {}),
     expiresAt: Date.now() + expiresInMs,
     scope: tokenData.scope,
     connectedEmail: connectedEmail || existing?.connectedEmail,
     connectedByUid: stateRecord.adminUid,
     connectedAt: new Date().toISOString(),
+  };
+
+  try {
+    await setServerTokenStore(env, recordToPersist);
+  } catch (err) {
+    logGmailOAuthEvent('warn', 'persistence_write_failed', {
+      reason: err instanceof Error ? err.message.slice(0, 120) : 'write_error',
+    });
+    throw new GmailOAuthFlowError(
+      'persistence_failed',
+      'Failed to persist Gmail OAuth tokens in Durable Object storage. Please retry.'
+    );
+  }
+
+  // Read-back confirmation: never report success unless persistence is confirmed.
+  const persisted = await getServerTokenStore(env);
+  const persistedHasRefreshToken = Boolean(persisted?.refreshToken || envRefreshToken);
+  const persistedReadOk = hasGmailReadScope(persisted?.scope, Boolean(envRefreshToken));
+  const persistedSendOk = hasGmailSendScope(persisted?.scope, Boolean(envRefreshToken));
+  if (!persisted || persisted.tokenExpired || !persistedHasRefreshToken || !persistedReadOk || !persistedSendOk) {
+    logGmailOAuthEvent('warn', 'persistence_verification_failed', {
+      found: Boolean(persisted),
+      hasRefreshToken: persistedHasRefreshToken,
+      readScopeGranted: persistedReadOk,
+      sendScopeGranted: persistedSendOk,
+      tokenExpired: Boolean(persisted?.tokenExpired),
+    });
+    throw new GmailOAuthFlowError(
+      'persistence_failed',
+      'Gmail OAuth tokens could not be confirmed after saving. Please reconnect Gmail.'
+    );
+  }
+
+  logGmailOAuthEvent('info', 'callback_succeeded', {
+    connectedEmail: persisted.connectedEmail || 'unknown',
+    hasRefreshToken: persistedHasRefreshToken,
+    readScopeGranted: persistedReadOk,
+    sendScopeGranted: persistedSendOk,
+    redirectUri: stateRecord.redirectUri,
   });
 
   return {
-    connectedEmail,
-    scope: tokenData.scope,
-    hasRefreshToken: Boolean(refreshToken || (env.GMAIL_REFRESH_TOKEN || '').trim()),
+    connectedEmail: persisted.connectedEmail,
+    scope: persisted.scope,
+    hasRefreshToken: persistedHasRefreshToken,
   };
 }
 
