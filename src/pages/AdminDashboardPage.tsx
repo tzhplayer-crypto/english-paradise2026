@@ -4465,7 +4465,15 @@ function AdminIntegrationsStatusPanel() {
   const { firebaseUser, isAdmin } = useApp();
   const [loading, setLoading] = useState(true);
   const [statusData, setStatusData] = useState<AdminIntegrationsStatus | null>(null);
+  const [gmailDetails, setGmailDetails] = useState<
+    (AdminIntegrationsStatus['gmail'] & { error?: string }) | null
+  >(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [gmailActionBusy, setGmailActionBusy] = useState(false);
+  const [gmailActionError, setGmailActionError] = useState('');
+  const [gmailActionNotice, setGmailActionNotice] = useState('');
+  const [gmailHandoffUrl, setGmailHandoffUrl] = useState('');
+  const [gmailDisconnectConfirm, setGmailDisconnectConfirm] = useState(false);
 
   const loadStatus = React.useCallback(async () => {
     if (!firebaseUser || !isAdmin) return;
@@ -4473,10 +4481,17 @@ function AdminIntegrationsStatusPanel() {
     setErrorMsg('');
     try {
       const token = await firebaseUser.getIdToken();
-      const res = await apiFetch(resolveApiUrl('/api/admin/integrations/status'), {
-        headers: { Authorization: `Bearer ${token}` },
-        cache: 'no-store',
-      });
+      const headers = { Authorization: `Bearer ${token}` };
+      const [res, gmailRes] = await Promise.all([
+        apiFetch(resolveApiUrl('/api/admin/integrations/status'), {
+          headers,
+          cache: 'no-store',
+        }),
+        apiFetch(resolveApiUrl('/api/admin/gmail/status'), {
+          headers,
+          cache: 'no-store',
+        }).catch(() => null),
+      ]);
       const contentType = (res.headers.get('content-type') || '').toLowerCase();
       if (!contentType.includes('application/json')) {
         throw new Error(
@@ -4492,6 +4507,17 @@ function AdminIntegrationsStatusPanel() {
         throw new Error(data?.error || 'Unable to load integration status.');
       }
       setStatusData(data as AdminIntegrationsStatus);
+
+      if (gmailRes && gmailRes.ok) {
+        const gmailJson = (await gmailRes.json().catch(() => null)) as
+          | (AdminIntegrationsStatus['gmail'] & { error?: string })
+          | null;
+        if (gmailJson) {
+          setGmailDetails(gmailJson);
+        }
+      } else if (data.gmail) {
+        setGmailDetails(data.gmail);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to load integration status.');
     } finally {
@@ -4503,7 +4529,171 @@ function AdminIntegrationsStatusPanel() {
     loadStatus();
   }, [loadStatus]);
 
+  React.useEffect(() => {
+    if (!isAdmin || !firebaseUser) return;
+    const handleOAuthEvent = (payload: unknown) => {
+      if (!payload || typeof payload !== 'object') return;
+      const msg = payload as { type?: string; provider?: string; error?: string };
+      if (msg.provider !== 'gmail') return;
+      if (msg.type === 'OAUTH_AUTH_SUCCESS') {
+        setGmailHandoffUrl('');
+        setGmailActionError('');
+        setGmailActionNotice('Gmail OAuth authorization completed. Verifying connection...');
+        void loadStatus();
+      } else if (msg.type === 'OAUTH_AUTH_ERROR') {
+        setGmailHandoffUrl('');
+        setGmailActionNotice('');
+        setGmailActionError(msg.error || 'Gmail authorization did not complete.');
+        void loadStatus();
+      }
+    };
+
+    const onWindowMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) {
+        try {
+          const apiOrigin = new URL(resolveApiUrl('/api/admin/gmail/status'), window.location.origin).origin;
+          if (event.origin !== apiOrigin) return;
+        } catch {
+          return;
+        }
+      }
+      handleOAuthEvent(event.data);
+    };
+
+    window.addEventListener('message', onWindowMessage);
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel('eclub4u_gmail_oauth');
+        channel.onmessage = (event) => handleOAuthEvent(event.data);
+      } catch {
+        channel = null;
+      }
+    }
+    return () => {
+      window.removeEventListener('message', onWindowMessage);
+      try {
+        channel?.close();
+      } catch {
+        // Ignore close errors
+      }
+    };
+  }, [firebaseUser, isAdmin, loadStatus]);
+
+  const handlePrepareGmailOAuth = React.useCallback(async () => {
+    if (!firebaseUser || !isAdmin) return;
+    setGmailActionBusy(true);
+    setGmailActionError('');
+    setGmailActionNotice('');
+    setGmailHandoffUrl('');
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await apiFetch(resolveApiUrl('/api/admin/gmail/oauth/url'), {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        url?: string;
+        expiresInSeconds?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.url) {
+        throw new Error(data.error || 'Unable to start Gmail OAuth authorization.');
+      }
+      setGmailHandoffUrl(data.url);
+      setGmailActionNotice(
+        `Authorization link ready (expires in ${data.expiresInSeconds || 90}s). Click "Open Google Authorization" below to grant gmail.readonly and gmail.send.`
+      );
+    } catch (err) {
+      setGmailActionError(
+        err instanceof Error ? err.message : 'Unable to start Gmail OAuth authorization.'
+      );
+    } finally {
+      setGmailActionBusy(false);
+    }
+  }, [firebaseUser, isAdmin]);
+
+  const handleDisconnectGmail = React.useCallback(async () => {
+    if (!firebaseUser || !isAdmin) return;
+    setGmailActionBusy(true);
+    setGmailActionError('');
+    setGmailActionNotice('');
+    setGmailHandoffUrl('');
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await apiFetch(resolveApiUrl('/api/admin/gmail/oauth/disconnect'), {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Unable to disconnect Gmail.');
+      }
+      setGmailDisconnectConfirm(false);
+      setGmailActionNotice('Gmail OAuth session disconnected.');
+      await loadStatus();
+    } catch (err) {
+      setGmailActionError(err instanceof Error ? err.message : 'Unable to disconnect Gmail.');
+    } finally {
+      setGmailActionBusy(false);
+    }
+  }, [firebaseUser, isAdmin, loadStatus]);
+
   if (!isAdmin || !firebaseUser) return null;
+
+  const gmail = gmailDetails || statusData?.gmail;
+  const gmailStateKey = !gmail
+    ? 'loading'
+    : gmail.tokenExpired
+      ? 'token_expired'
+      : !gmail.credentialsConfigured
+        ? 'not_configured'
+        : gmail.readyToSend && gmail.readyToRead
+          ? 'connected'
+          : gmail.oauthSessionConnected || gmail.refreshTokenEnvConfigured
+            ? 'missing_scope'
+            : 'ready_to_authorize';
+
+  const gmailBadge = (() => {
+    switch (gmailStateKey) {
+      case 'connected':
+        return {
+          label: 'Connected (Ready for OTP)',
+          cls: 'bg-emerald-50 dark:bg-emerald-950/45 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70',
+        };
+      case 'missing_scope':
+        return {
+          label: 'Missing gmail.send — Reconnect',
+          cls: 'bg-amber-50 dark:bg-amber-950/45 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800/70',
+        };
+      case 'token_expired':
+        return {
+          label: 'Token Expired — Reconnect',
+          cls: 'bg-rose-50 dark:bg-rose-950/45 text-rose-800 dark:text-rose-200 border-rose-200 dark:border-rose-800/70',
+        };
+      case 'ready_to_authorize':
+        return {
+          label: 'Ready to Connect',
+          cls: 'bg-sky-50 dark:bg-sky-950/45 text-sky-800 dark:text-sky-200 border-sky-200 dark:border-sky-800/70',
+        };
+      case 'not_configured':
+        return {
+          label: 'Not Configured',
+          cls: 'bg-rose-50 dark:bg-rose-950/45 text-rose-800 dark:text-rose-200 border-rose-200 dark:border-rose-800/70',
+        };
+      default:
+        return {
+          label: 'Checking...',
+          cls: 'bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700',
+        };
+    }
+  })();
+
+  const canLaunchOAuth = Boolean(gmail?.credentialsConfigured);
+  const showReconnect =
+    gmailStateKey === 'missing_scope' ||
+    gmailStateKey === 'token_expired' ||
+    gmailStateKey === 'connected';
 
   return (
     <div className="bg-[var(--theme-card-bg)] border border-[var(--theme-border)] rounded-2xl p-4 sm:p-6 space-y-4">
@@ -4513,7 +4703,7 @@ function AdminIntegrationsStatusPanel() {
             Integration Configuration Status
           </h2>
           <p className="text-xs text-[var(--theme-text-secondary)] mt-0.5">
-            All external services below are optional—English Paradise startup, preview, lessons, and payment verification work without any third-party secrets configured.
+            Manage Gmail OTP delivery and review backend service readiness. Secrets and tokens are never shown in the browser.
           </p>
         </div>
         <button
@@ -4539,7 +4729,163 @@ function AdminIntegrationsStatusPanel() {
         </div>
       ) : statusData ? (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-          {/* 1. Payment Verification Core */}
+          {/* 1. Gmail API & OTP Delivery */}
+          <div className="md:col-span-2 p-4 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-hover-bg)] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-[var(--theme-text-primary)]">
+                <Mail className="w-4 h-4 text-[var(--theme-accent)] shrink-0" />
+                <span>Gmail API &amp; OTP Email Delivery</span>
+              </div>
+              <span className={`px-2 py-0.5 rounded-md font-semibold border ${gmailBadge.cls}`}>
+                {gmailBadge.label}
+              </span>
+            </div>
+
+            {gmail && (
+              <div className="space-y-2 text-[var(--theme-text-secondary)] leading-relaxed">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
+                  <div className="p-2 rounded-lg bg-[var(--theme-card-bg)] border border-[var(--theme-border)]">
+                    <div className="opacity-75">OAuth Credentials</div>
+                    <div className="font-semibold text-[var(--theme-text-primary)] mt-0.5">
+                      {gmail.credentialsConfigured ? 'Configured' : 'Missing Secret(s)'}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-lg bg-[var(--theme-card-bg)] border border-[var(--theme-border)]">
+                    <div className="opacity-75">gmail.send Scope</div>
+                    <div className="font-semibold text-[var(--theme-text-primary)] mt-0.5">
+                      {gmail.sendScopeGranted ? 'Granted' : 'Not Granted'}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-lg bg-[var(--theme-card-bg)] border border-[var(--theme-border)]">
+                    <div className="opacity-75">gmail.readonly Scope</div>
+                    <div className="font-semibold text-[var(--theme-text-primary)] mt-0.5">
+                      {gmail.readScopeGranted ? 'Granted' : 'Not Granted'}
+                    </div>
+                  </div>
+                  <div className="p-2 rounded-lg bg-[var(--theme-card-bg)] border border-[var(--theme-border)]">
+                    <div className="opacity-75">Connected Account</div>
+                    <div className="font-semibold text-[var(--theme-text-primary)] mt-0.5 truncate">
+                      {gmail.connectedEmail ||
+                        (gmail.refreshTokenEnvConfigured
+                          ? 'Configured via Server Secret'
+                          : 'Not connected')}
+                    </div>
+                  </div>
+                </div>
+
+                {gmail.lastRefreshError && (
+                  <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/45 border border-rose-200 dark:border-rose-800/70 text-[11px] text-rose-900 dark:text-rose-100">
+                    {gmail.lastRefreshError}
+                  </div>
+                )}
+
+                {gmail.lastOAuthError?.error && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/45 border border-amber-200 dark:border-amber-800/70 text-[11px] text-amber-900 dark:text-amber-100">
+                    Last authorization issue: {gmail.lastOAuthError.error}
+                  </div>
+                )}
+
+                {gmail.missingEnvVars && gmail.missingEnvVars.length > 0 && (
+                  <div className="text-[11px]">
+                    <span className="font-semibold text-[var(--theme-text-primary)]">Missing: </span>
+                    <span className="font-mono-tabular">{gmail.missingEnvVars.join(', ')}</span>
+                  </div>
+                )}
+
+                {gmail.setupSteps && gmail.setupSteps.length > 0 && gmailStateKey !== 'connected' && (
+                  <ul className="list-disc pl-4 space-y-1 text-[11px]">
+                    {gmail.setupSteps.map((step) => (
+                      <li key={step}>{step}</li>
+                    ))}
+                  </ul>
+                )}
+
+                {gmail.redirectUri && (
+                  <div className="text-[11px]">
+                    <span className="opacity-75">Authorized Redirect URI: </span>
+                    <span className="font-mono-tabular break-all text-[var(--theme-text-primary)]">
+                      {gmail.redirectUri}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {gmailActionError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/45 border border-rose-200 dark:border-rose-800/70 text-[11px] text-rose-900 dark:text-rose-100">
+                {gmailActionError}
+              </div>
+            )}
+
+            {gmailActionNotice && (
+              <div className="p-2.5 rounded-lg bg-sky-50 dark:bg-sky-950/45 border border-sky-200 dark:border-sky-800/70 text-[11px] text-sky-900 dark:text-sky-100">
+                {gmailActionNotice}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {canLaunchOAuth && (
+                <button
+                  type="button"
+                  onClick={() => void handlePrepareGmailOAuth()}
+                  disabled={gmailActionBusy}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--theme-accent)] text-white hover:opacity-90 inline-flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  <span>{showReconnect ? 'Reconnect Gmail' : 'Connect Gmail'}</span>
+                </button>
+              )}
+
+              {gmailHandoffUrl && (
+                <a
+                  href={gmailHandoffUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 inline-flex items-center gap-1.5"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Open Google Authorization</span>
+                </a>
+              )}
+
+              {gmail?.oauthSessionConnected && !gmailDisconnectConfirm && (
+                <button
+                  type="button"
+                  onClick={() => setGmailDisconnectConfirm(true)}
+                  disabled={gmailActionBusy}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-60"
+                >
+                  Disconnect
+                </button>
+              )}
+
+              {gmail?.oauthSessionConnected && gmailDisconnectConfirm && (
+                <div className="inline-flex items-center gap-1.5">
+                  <span className="text-[11px] text-rose-700 dark:text-rose-300 font-semibold">
+                    Disconnect Gmail OTP?
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleDisconnectGmail()}
+                    disabled={gmailActionBusy}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-60"
+                  >
+                    Confirm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGmailDisconnectConfirm(false)}
+                    disabled={gmailActionBusy}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-[var(--theme-border)] text-[var(--theme-text-primary)]"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 2. Payment Verification Core */}
           <div className="p-4 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-hover-bg)] space-y-2">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 font-semibold text-[var(--theme-text-primary)]">
@@ -4555,7 +4901,7 @@ function AdminIntegrationsStatusPanel() {
             </p>
           </div>
 
-          {/* 2. Cloudflare R2 */}
+          {/* 3. Cloudflare R2 */}
           <div className="p-4 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-hover-bg)] space-y-2">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 font-semibold text-[var(--theme-text-primary)]">

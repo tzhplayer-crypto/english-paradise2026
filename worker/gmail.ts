@@ -67,6 +67,9 @@ export interface GmailConfigDiagnostics {
   readyToRead: boolean;
   readyToSend: boolean;
   reconnectRequired: boolean;
+  tokenExpired: boolean;
+  lastRefreshError?: string;
+  lastRefreshErrorAt?: string;
   missingEnvVars: string[];
   setupSteps: string[];
 }
@@ -245,16 +248,21 @@ export async function getGmailConfigDiagnostics(
   const sendScopeGranted =
     hasAuthToken && hasGmailSendScope(tokenStore?.scope, refreshTokenEnvConfigured);
 
-  const readyToRead = credentialsConfigured && hasAuthToken && readScopeGranted;
-  const readyToSend = credentialsConfigured && hasAuthToken && sendScopeGranted;
+  const tokenExpired = Boolean(tokenStore?.tokenExpired);
+  const readyToRead = credentialsConfigured && hasAuthToken && readScopeGranted && !tokenExpired;
+  const readyToSend = credentialsConfigured && hasAuthToken && sendScopeGranted && !tokenExpired;
   const reconnectRequired =
-    credentialsConfigured && hasAuthToken && (!readScopeGranted || !sendScopeGranted);
+    credentialsConfigured &&
+    hasAuthToken &&
+    (tokenExpired || !readScopeGranted || !sendScopeGranted);
 
   const missingEnvVars: string[] = [];
   if (!clientIdConfigured) missingEnvVars.push('GMAIL_CLIENT_ID');
   if (!clientSecretConfigured) missingEnvVars.push('GMAIL_CLIENT_SECRET');
   if (!hasAuthToken) {
     missingEnvVars.push('GMAIL_REFRESH_TOKEN (or authorize via Connect Gmail)');
+  } else if (tokenExpired) {
+    missingEnvVars.push('Gmail OAuth refresh token expired/revoked (Click Reconnect Gmail)');
   } else if (reconnectRequired) {
     missingEnvVars.push('Gmail OAuth scope: gmail.send (Click Reconnect Gmail)');
   }
@@ -282,7 +290,11 @@ export async function getGmailConfigDiagnostics(
       'Click "Connect Gmail" in Admin Dashboard -> Integrations to authorize gmail.readonly and gmail.send and store the server-side refresh token.'
     );
   }
-  if (reconnectRequired) {
+  if (tokenExpired) {
+    setupSteps.push(
+      'Your saved Gmail OAuth refresh token expired or was revoked. Click "Reconnect Gmail" to re-authorize gmail.readonly and gmail.send.'
+    );
+  } else if (reconnectRequired) {
     setupSteps.push(
       'Click "Reconnect Gmail" in Admin Dashboard -> Integrations to grant both gmail.readonly and gmail.send.'
     );
@@ -308,6 +320,11 @@ export async function getGmailConfigDiagnostics(
     readyToRead,
     readyToSend,
     reconnectRequired,
+    tokenExpired,
+    ...(tokenStore?.lastRefreshError ? { lastRefreshError: tokenStore.lastRefreshError } : {}),
+    ...(tokenStore?.lastRefreshErrorAt
+      ? { lastRefreshErrorAt: tokenStore.lastRefreshErrorAt }
+      : {}),
     missingEnvVars,
     setupSteps,
   };
@@ -679,6 +696,17 @@ async function getValidGmailAccessToken(env: WorkerEnv): Promise<string> {
     const isInvalidGrant =
       data.error === 'invalid_grant' ||
       /invalid_grant|expired or revoked|token has been expired or revoked/i.test(rawErr);
+    if (isInvalidGrant && existing) {
+      await setServerTokenStore(env, {
+        ...existing,
+        accessToken: '',
+        expiresAt: 0,
+        tokenExpired: true,
+        lastRefreshError:
+          'Saved Gmail OAuth refresh token expired or was revoked by Google. Click "Reconnect Gmail" to re-authorize.',
+        lastRefreshErrorAt: new Date().toISOString(),
+      });
+    }
     const err = new Error(
       isInvalidGrant
         ? 'Saved Gmail OAuth refresh token expired or was revoked by Google. Click "Reconnect Gmail" in Admin Dashboard -> Integrations.'

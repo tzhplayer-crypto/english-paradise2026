@@ -112,6 +112,9 @@ export interface ServerGmailTokenStore {
   connectedEmail?: string;
   connectedByUid?: string;
   connectedAt?: string;
+  tokenExpired?: boolean;
+  lastRefreshError?: string;
+  lastRefreshErrorAt?: string;
 }
 
 export interface PendingGmailOAuthState {

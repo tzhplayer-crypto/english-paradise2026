@@ -618,6 +618,9 @@ export interface AdminIntegrationsStatus {
     readyToRead: boolean;
     readyToSend: boolean;
     reconnectRequired: boolean;
+    tokenExpired?: boolean;
+    lastRefreshError?: string;
+    lastRefreshErrorAt?: string;
     missingEnvVars: string[];
     setupSteps: string[];
     requiredForPreview: boolean;

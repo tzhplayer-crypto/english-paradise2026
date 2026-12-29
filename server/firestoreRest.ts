@@ -679,8 +679,11 @@ export async function resolveCallerMembership(
 ): Promise<ServerCallerMembership> {
   const isAuthorizedGoogleAdmin =
     caller.emailVerified &&
-    caller.email.toLowerCase() === ADMIN_EMAIL &&
-    caller.signInProvider === 'google.com';
+    caller.email.trim().toLowerCase() === ADMIN_EMAIL &&
+    (caller.signInProvider === 'google.com' ||
+      (caller.signInProvider === 'custom' &&
+        caller.deviceAuthProvider === 'google.com' &&
+        Boolean(caller.deviceSessionId)));
 
   const hasAdminGrant = isAuthorizedGoogleAdmin;
 

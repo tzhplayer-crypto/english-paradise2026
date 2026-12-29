@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import {
+  ADMIN_EMAIL,
   HttpError,
   verifyBearerRequest,
   type VerifiedFirebaseCaller,
@@ -668,6 +669,11 @@ export async function createServerApp(): Promise<express.Express> {
     try {
       const caller = (req as AuthedRequest).verifiedCaller!;
       const membership = await resolveCallerMembership(caller);
+      const adminReauthRequired = Boolean(
+        caller.emailVerified &&
+          caller.email.trim().toLowerCase() === ADMIN_EMAIL &&
+          !membership.isAdmin
+      );
       res.json({
         uid: membership.uid,
         email: membership.email,
@@ -679,6 +685,7 @@ export async function createServerApp(): Promise<express.Express> {
         allowedModules: membership.allowedModules,
         isAdmin: membership.isAdmin,
         isTeacher: membership.isTeacher,
+        ...(adminReauthRequired ? { adminReauthRequired: true } : {}),
         hasLessonAccess: membership.hasLessonAccess,
         r2Configured: isR2Configured(),
         r2Status: getR2Status(),

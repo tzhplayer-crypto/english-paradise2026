@@ -1574,6 +1574,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [authReady, deviceLimitState?.exceeded, firebaseUser]);
 
   const upgradedCustomTokenAttemptRef = useRef<string>('');
+  const verifiedAdminUidRef = useRef<string>('');
   const pendingSignupDisplayNameRef = useRef<string>('');
   const [newlyRegisteredUid, setNewlyRegisteredUid] = useState<string | null>(null);
   const clearNewlyRegisteredUid = useCallback(() => setNewlyRegisteredUid(null), []);
@@ -1738,9 +1739,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
-        const hasAdminGrant = Boolean(user.emailVerified && statusPayload?.isAdmin);
+        const isTransientStatusFailure =
+          !statusRes ||
+          statusRes.status >= 500 ||
+          nextAuthError?.code === 'INVALID_STATUS_RESPONSE';
+
+        let hasAdminGrant = false;
+        if (statusPayload) {
+          hasAdminGrant = Boolean(user.emailVerified && statusPayload?.isAdmin);
+          if (hasAdminGrant) {
+            verifiedAdminUidRef.current = user.uid;
+          } else if (verifiedAdminUidRef.current === user.uid) {
+            verifiedAdminUidRef.current = '';
+          }
+        } else if (
+          isTransientStatusFailure &&
+          user.emailVerified &&
+          verifiedAdminUidRef.current === user.uid
+        ) {
+          // Keep the previously server-verified grant for the exact same UID during transient outages.
+          // Unverified sessions never receive admin privileges on failure.
+          hasAdminGrant = true;
+        } else {
+          verifiedAdminUidRef.current = '';
+        }
+
         const hasTeacherGrant = Boolean(
-          user.emailVerified && (statusPayload?.isTeacher || teacherDoc?.exists())
+          user.emailVerified &&
+            (statusPayload?.isTeacher || teacherDoc?.exists() || hasAdminGrant)
         );
         setAuthStatusError(nextAuthError);
         setIsAdminGrant(hasAdminGrant);
@@ -1866,6 +1892,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setAuthStatusError(null);
         setAdminDataError(null);
         upgradedCustomTokenAttemptRef.current = '';
+        verifiedAdminUidRef.current = '';
         pendingSignupDisplayNameRef.current = '';
         setIsTeacherGrant(false);
         setAuthReady(true);
@@ -1873,6 +1900,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
 
       // Reset account-specific state immediately while syncing the active user
+      if (verifiedAdminUidRef.current && verifiedAdminUidRef.current !== user.uid) {
+        verifiedAdminUidRef.current = '';
+        setIsAdminGrant(false);
+      }
       setUserProfile((prev) => (prev && prev.uid === user.uid ? prev : null));
       setMyPurchaseRequests((prev) => (prev.length > 0 && prev[0]?.userId === user.uid ? prev : []));
 

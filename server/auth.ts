@@ -91,6 +91,8 @@ export interface VerifiedFirebaseCaller {
   email: string;
   emailVerified: boolean;
   signInProvider: string;
+  deviceSessionId?: string;
+  deviceAuthProvider?: string;
   name: string;
   idToken: string;
 }
@@ -117,12 +119,22 @@ export async function verifyBearerRequest(req: Request): Promise<VerifiedFirebas
         : undefined;
     const signInProvider =
       typeof firebaseClaim?.sign_in_provider === 'string' ? firebaseClaim.sign_in_provider : '';
+    const deviceSessionId =
+      typeof decoded.deviceSessionId === 'string' && decoded.deviceSessionId.trim()
+        ? decoded.deviceSessionId.trim()
+        : undefined;
+    const deviceAuthProvider =
+      typeof decoded.deviceAuthProvider === 'string' && decoded.deviceAuthProvider.trim()
+        ? decoded.deviceAuthProvider.trim()
+        : undefined;
 
     return {
       uid: decoded.uid,
       email: typeof decoded.email === 'string' ? decoded.email : '',
       emailVerified: decoded.email_verified === true,
       signInProvider,
+      ...(deviceSessionId ? { deviceSessionId } : {}),
+      ...(deviceAuthProvider ? { deviceAuthProvider } : {}),
       name:
         typeof decoded.name === 'string' && decoded.name.trim()
           ? decoded.name

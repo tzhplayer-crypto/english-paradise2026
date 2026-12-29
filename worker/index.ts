@@ -2508,17 +2508,25 @@ app.get('/api/admin/integrations/status', requireAuth, async (c) => {
       gmail: {
         ...gmailDiag,
         lastOAuthError,
-        label: gmailDiag.reconnectRequired
-          ? 'Reconnect Required (Missing gmail.send)'
-          : gmailDiag.readyToSend && gmailDiag.readyToRead
-            ? 'Connected (Read & Send)'
-            : gmailDiag.status === 'ready_to_authorize'
-              ? 'Credentials Ready â€” Authorize OAuth'
-              : 'Optional â€” Setup Pending',
+        label: gmailDiag.tokenExpired
+          ? 'Token Expired — Reconnect Gmail'
+          : gmailDiag.reconnectRequired
+            ? 'Reconnect Required (Missing gmail.send)'
+            : gmailDiag.readyToSend && gmailDiag.readyToRead
+              ? 'Connected (Read & Send)'
+              : gmailDiag.status === 'ready_to_authorize'
+                ? 'Credentials Ready — Authorize OAuth'
+                : 'Not Configured',
         requiredForPreview: false,
-        note: gmailDiag.readyToSend && gmailDiag.readyToRead
-          ? `Gmail read-only verification and sending are authorized${gmailDiag.connectedEmail ? ` for ${gmailDiag.connectedEmail}` : ''}.`
-          : 'Gmail OAuth is optional until GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET are provisioned.',
+        note: gmailDiag.tokenExpired
+          ? 'The saved Gmail refresh token expired or was revoked. Reconnect Gmail to restore email OTP delivery.'
+          : gmailDiag.reconnectRequired
+            ? 'Gmail is connected but missing the required gmail.send or gmail.readonly scope. Reconnect Gmail to grant both permissions.'
+            : gmailDiag.readyToSend && gmailDiag.readyToRead
+              ? `Gmail read-only verification and sending are authorized${gmailDiag.connectedEmail ? ` for ${gmailDiag.connectedEmail}` : ''}.`
+              : gmailDiag.status === 'ready_to_authorize'
+                ? 'OAuth client secrets are configured. Click Connect Gmail to grant gmail.readonly and gmail.send.'
+                : 'Gmail OTP delivery requires GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET on the Worker, followed by OAuth consent.',
       },
       paymentVerification: {
         operational: true,
