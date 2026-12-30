@@ -132,9 +132,9 @@ export function AdminGoogleSheetsCard({ onToast }: { onToast: (msg: string) => v
       const paymentsTab = wb.tabs?.find((t) => t.tabName === 'Payments');
       const colINote =
         paymentsTab?.paymentsColumnIPreserved === true
-          ? ' Payments column I preserved.'
+          ? ' Payments column J preserved.'
           : paymentsTab?.paymentsColumnIPreserved === false
-            ? ' Verify Payments column I header.'
+            ? ' Verify Payments column J header.'
             : '';
       setInspectSummary(`${wb.title || 'Workbook'}: ${missing}${colINote}`);
       onToast('Google Sheet structure inspected.');

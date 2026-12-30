@@ -491,9 +491,9 @@ test('Telegram CFO extension creates deterministic membershipSubscriptions ledge
   assert.equal(direct.writes.length, 2);
 });
 
-// ── 5. Payment Methods, Column I Preservation, Formula Protection & Income ──
+// ── 5. Payment Methods, Column J Preservation, Formula Protection & Income ──
 
-test('Payments sheet preserves column I, maps all 3 payment methods, neutralizes formula injection, and excludes revoked revenue', () => {
+test('Payments sheet preserves column J, maps all 3 payment methods, neutralizes formula injection, and excludes revoked revenue', () => {
   assert.equal(formatPaymentMethodSheetLabel('kbzpay'), 'KBZPay');
   assert.equal(formatPaymentMethodSheetLabel('wavepay'), 'WavePay');
   assert.equal(formatPaymentMethodSheetLabel('ayapay'), 'AYA Pay');
@@ -510,18 +510,19 @@ test('Payments sheet preserves column I, maps all 3 payment methods, neutralizes
     'Plan Name',
     'Amount',
     'Currency',
-    'Payment Method', // Column I (index 8)
+    'Approved Date',
+    'Payment Method', // Column J (index 9)
     'Transaction ID',
     'Status',
-    'Calculated Total', // Formula column (index 11)
+    'Calculated Total', // Formula column (index 12)
   ];
   const formulaRows = [
     headers,
-    ['sub_1', '2026-06-01', 'u1', 'Alice', 'a@b.com', '1 Month', 10000, 'MMK', 'KBZPay', 'TX1', 'Approved', '=G2*1'],
+    ['sub_1', '2026-06-01', 'u1', 'Alice', 'a@b.com', '1 Month', 10000, 'MMK', '2026-06-02', 'KBZPay', 'TX1', 'Approved', '=G2*1'],
   ];
   const colMap = buildDynamicColumnMap(SHEET_TABS.PAYMENTS, formulaRows, formulaRows);
   assert.equal(colMap.fieldToCol.paymentMethod, PAYMENTS_PAYMENT_METHOD_COL_INDEX);
-  assert.deepEqual(colMap.formulaColumns, [11]);
+  assert.deepEqual(colMap.formulaColumns, [12]);
 
   const { writes } = buildPaymentSheetRowWrites(colMap, {
     id: 'sub_aya',
@@ -544,8 +545,8 @@ test('Payments sheet preserves column I, maps all 3 payment methods, neutralizes
   assert.equal(dateWrite?.value, '2027-01-01');
   const nameWrite = writes.find((w) => w.colIndex === 3);
   assert.equal(nameWrite?.value, "'=Bob");
-  // Formula column 11 MUST NEVER be written
-  assert.equal(writes.some((w) => w.colIndex === 11), false);
+  // Formula column 12 MUST NEVER be written
+  assert.equal(writes.some((w) => w.colIndex === 12), false);
 
   const revokedSub = {
     id: 'sub_rev',
@@ -583,8 +584,8 @@ test('Google Sheets client updates existing rows without duplicates and protects
       ['u_existing', 'Old Name', 'old@example.com', 'Active', '1 Month', '=ROW()'],
     ],
     Payments: [
-      ['Subscription ID', 'Payment Date', 'Firebase UID', 'Customer Name', 'Email', 'Plan', 'Amount', 'Currency', 'Payment Method', 'Transaction ID', 'Status'],
-      ['sub_existing', '2026-06-01', 'u_existing', 'Old Name', 'old@example.com', '1 Month', 10000, 'MMK', 'KBZPay', 'TX1', 'Approved'],
+      ['Payment ID', 'Customer ID', 'Customer Name', 'Email', 'Plan', 'Amount (MMK)', 'Payment Status', 'Payment Date', 'Approved Date', 'Payment Method'],
+      ['sub_existing', 'u_existing', 'Old Name', 'old@example.com', '1 Month', 10000, 'Approved', '2026-06-01', '2026-06-02', 'KBZPay'],
     ],
     'Membership History': [
       ['Event ID', 'Event Date', 'Firebase UID', 'Email', 'Customer Name', 'Subscription ID', 'Event Type', 'Plan', 'New Status'],
@@ -632,7 +633,7 @@ test('Google Sheets client updates existing rows without duplicates and protects
   const info = await inspectWorkbookStructure(client);
   assert.equal(info.missingTabs.length, 0);
   const paymentsMeta = info.tabs.find((t) => t.tabName === 'Payments');
-  assert.equal(paymentsMeta.paymentsColumnIPreserved, true);
+  assert.equal(paymentsMeta.paymentsColumnJPreserved, true);
 
   // Update existing customer -> MUST target row 2 and skip formula column F!
   const custOutcome = await upsertCustomerToSheet(
@@ -645,7 +646,7 @@ test('Google Sheets client updates existing rows without duplicates and protects
   assert.ok(batchWrites.every((w) => w.range.includes('!A2') || w.range.includes('!B2') || w.range.includes('!C2') || w.range.includes('!D2') || w.range.includes('!E2')));
   assert.equal(batchWrites.some((w) => w.range.includes('F2')), false);
 
-  // Insert new payment -> targets row 3 and writes column I ('WavePay')
+  // Insert new payment -> targets row 3 and writes column J ('WavePay')
   batchWrites.length = 0;
   const payOutcome = await upsertPaymentToSheet(client, {
     id: 'sub_new',
@@ -660,8 +661,8 @@ test('Google Sheets client updates existing rows without duplicates and protects
     status: 'pending_verification',
   });
   assert.equal(payOutcome, 'created');
-  const colIWrite = batchWrites.find((w) => w.range === "'Payments'!I3");
-  assert.equal(colIWrite?.values?.[0]?.[0], 'WavePay');
+  const colJWrite = batchWrites.find((w) => w.range === "'Payments'!J3");
+  assert.equal(colJWrite?.values?.[0]?.[0], 'WavePay');
 
   // Idempotent history event skip
   const skipped = await upsertMembershipHistoryEventToSheet(client, {

@@ -48,9 +48,9 @@ export const ALL_EXPECTED_SHEET_TABS: SheetTabName[] = [
 ];
 
 /**
- * Existing `Payments` sheet preserves Payment Method in column I (0-based index 8).
+ * Existing `Payments` sheet preserves Payment Method in column J (0-based index 9).
  */
-export const PAYMENTS_PAYMENT_METHOD_COL_INDEX = 8;
+export const PAYMENTS_PAYMENT_METHOD_COL_INDEX = 9;
 
 export function columnIndexToA1(index: number): string {
   let n = Math.max(0, Math.floor(index));
@@ -79,7 +79,7 @@ export function sanitizeSheetText(value: unknown): string {
 
 /**
  * Maps internal payment method IDs (`kbzpay`, `wavepay`, `ayapay`) to the
- * exact display labels preserved in Payments column I (`KBZPay`, `WavePay`, `AYA Pay`).
+ * exact display labels preserved in Payments column J (`KBZPay`, `WavePay`, `AYA Pay`).
  */
 export function formatPaymentMethodSheetLabel(raw: unknown): string {
   const normalized = normalizePaymentMethodId(raw);
@@ -311,7 +311,7 @@ export function buildDynamicColumnMap(
     }
   }
 
-  // Strictly preserve Payments Payment Method column I (index 8) when unmapped or blank,
+  // Strictly preserve Payments Payment Method column J (index 9) when unmapped or blank,
   // provided column I is not a formula column.
   if (
     tabName === SHEET_TABS.PAYMENTS &&
