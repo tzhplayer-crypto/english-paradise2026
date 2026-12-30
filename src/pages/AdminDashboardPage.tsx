@@ -895,6 +895,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
       {tab === 'integrations' && isAdmin && (
         <div className="space-y-6">
           <AdminIntegrationsStatusPanel />
+          <AdminGoogleSheetsCard onToast={showToast} />
         </div>
       )}
 

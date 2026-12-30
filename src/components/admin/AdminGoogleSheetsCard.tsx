@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { FileSpreadsheet, RefreshCw, Play, CheckCircle2, AlertTriangle, Database } from 'lucide-react';
-import { apiFetch } from '../../utils/apiClient';
+import { useApp } from '../../context/AppContext';
+import { apiFetch, getDeviceSessionHeaders, resolveApiUrl } from '../../utils/apiClient';
 
 interface SheetsStatusResponse {
   ok: boolean;
@@ -43,7 +44,26 @@ interface SheetsStatusResponse {
   setupSteps?: string[];
 }
 
+async function parseSheetsJsonResponse(res: Response, fallbackMessage: string): Promise<Record<string, unknown>> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    if (res.status === 404) {
+      throw new Error(
+        'Google Sheets sync endpoint is not available on this server. Ensure the Cloudflare API Worker (english-paradise-api) is deployed and VITE_API_BASE_URL points to it.'
+      );
+    }
+    throw new Error(`Unexpected non-JSON response (HTTP ${res.status}) from Google Sheets API.`);
+  }
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    const errText = typeof data?.error === 'string' && data.error.trim() ? data.error : fallbackMessage;
+    throw new Error(errText);
+  }
+  return data;
+}
+
 export function AdminGoogleSheetsCard({ onToast }: { onToast: (msg: string) => void }) {
+  const { firebaseUser, isAdmin } = useApp();
   const [status, setStatus] = useState<SheetsStatusResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -51,22 +71,42 @@ export function AdminGoogleSheetsCard({ onToast }: { onToast: (msg: string) => v
   const [inspectSummary, setInspectSummary] = useState<string>('');
   const [error, setError] = useState('');
 
+  const buildAuthHeaders = useCallback(
+    async (withJsonContentType = false): Promise<Record<string, string>> => {
+      if (!firebaseUser) {
+        throw new Error('Administrator sign-in is required to access Google Sheets sync.');
+      }
+      const token = await firebaseUser.getIdToken();
+      return {
+        Authorization: `Bearer ${token}`,
+        ...getDeviceSessionHeaders(firebaseUser.uid),
+        ...(withJsonContentType ? { 'Content-Type': 'application/json' } : {}),
+      };
+    },
+    [firebaseUser]
+  );
+
   const loadStatus = useCallback(async () => {
+    if (!firebaseUser || !isAdmin) return;
     setLoading(true);
     setError('');
     try {
-      const res = await apiFetch('/api/admin/sheets/status');
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data?.error || 'Google Sheets sync API unavailable on this server.');
-      }
-      setStatus(data as SheetsStatusResponse);
+      const headers = await buildAuthHeaders();
+      const res = await apiFetch(resolveApiUrl('/api/admin/sheets/status'), {
+        headers,
+        cache: 'no-store',
+      });
+      const data = await parseSheetsJsonResponse(
+        res,
+        'Google Sheets sync API unavailable on this server.'
+      );
+      setStatus(data as unknown as SheetsStatusResponse);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load Google Sheets status.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [firebaseUser, isAdmin, buildAuthHeaders]);
 
   useEffect(() => {
     void loadStatus();
@@ -77,10 +117,13 @@ export function AdminGoogleSheetsCard({ onToast }: { onToast: (msg: string) => v
     setError('');
     setInspectSummary('');
     try {
-      const res = await apiFetch('/api/admin/sheets/inspect');
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.error || 'Workbook inspection failed.');
-      const wb = data.workbook as {
+      const headers = await buildAuthHeaders();
+      const res = await apiFetch(resolveApiUrl('/api/admin/sheets/inspect'), {
+        headers,
+        cache: 'no-store',
+      });
+      const data = await parseSheetsJsonResponse(res, 'Workbook inspection failed.');
+      const wb = (data.workbook || {}) as {
         title?: string;
         missingTabs?: string[];
         tabs?: Array<{ tabName: string; exists: boolean; paymentsColumnIPreserved?: boolean }>;
@@ -106,15 +149,16 @@ export function AdminGoogleSheetsCard({ onToast }: { onToast: (msg: string) => v
     setSyncing(true);
     setError('');
     try {
-      const res = await apiFetch('/api/admin/sheets/sync', {
+      const headers = await buildAuthHeaders(true);
+      const res = await apiFetch(resolveApiUrl('/api/admin/sheets/sync'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ retryAllFailed: true, limit: 15 }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.error || 'Manual sync failed.');
+      const data = await parseSheetsJsonResponse(res, 'Manual sync failed.');
+      const processed = (data.processed || {}) as { completed?: number; retried?: number };
       onToast(
-        `Sheets sync complete: ${data.processed?.completed ?? 0} synced, ${data.processed?.retried ?? 0} scheduled for retry.`
+        `Sheets sync complete: ${processed.completed ?? 0} synced, ${processed.retried ?? 0} scheduled for retry.`
       );
       await loadStatus();
     } catch (err) {
@@ -128,15 +172,21 @@ export function AdminGoogleSheetsCard({ onToast }: { onToast: (msg: string) => v
     setSyncing(true);
     setError('');
     try {
-      const res = await apiFetch('/api/admin/sheets/backfill', {
+      const headers = await buildAuthHeaders(true);
+      const res = await apiFetch(resolveApiUrl('/api/admin/sheets/backfill'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ dryRun, resume, batchSize: 20 }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data?.error || 'Backfill request failed.');
+      const data = await parseSheetsJsonResponse(res, 'Backfill request failed.');
+      const summary = (data.summary || {}) as {
+        toCreate?: number;
+        toUpdate?: number;
+        skipped?: number;
+        failed?: number;
+      };
       onToast(
-        `${dryRun ? 'Dry-run' : 'Backfill'} batch: create ${data.summary?.toCreate ?? 0}, update ${data.summary?.toUpdate ?? 0}, skipped ${data.summary?.skipped ?? 0}, failed ${data.summary?.failed ?? 0}${data.done ? ' (done)' : ' (more pages available)'}.`
+        `${dryRun ? 'Dry-run' : 'Backfill'} batch: create ${summary.toCreate ?? 0}, update ${summary.toUpdate ?? 0}, skipped ${summary.skipped ?? 0}, failed ${summary.failed ?? 0}${data.done ? ' (done)' : ' (more pages available)'}.`
       );
       await loadStatus();
     } catch (err) {
@@ -145,6 +195,8 @@ export function AdminGoogleSheetsCard({ onToast }: { onToast: (msg: string) => v
       setSyncing(false);
     }
   };
+
+  if (!isAdmin || !firebaseUser) return null;
 
   const cfg = status?.config;
   const counts = status?.outbox?.counts;

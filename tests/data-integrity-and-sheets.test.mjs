@@ -616,8 +616,8 @@ test('Google Sheets client updates existing rows without duplicates and protects
     const matchedTab = Object.keys(sheetData).find((t) => decoded.includes(`'${t}'`));
     if (matchedTab) {
       const rows = sheetData[matchedTab];
-      // If requesting key column A2:A5000 return col A values starting row 2
-      if (decoded.includes('!A2:A5000')) {
+      // If requesting key column A2:A return col A values starting row 2
+      if (decoded.includes('!A2:A')) {
         return new Response(
           JSON.stringify({ values: rows.slice(1).map((r) => [r[0]]) }),
           { status: 200 }
@@ -830,7 +830,7 @@ test('Historical backfill cursor-paginates across multiple Firestore pages in dr
     }
     if (u.includes('sheets.googleapis.com')) {
       const dec = decodeURIComponent(u);
-      if (dec.includes('!A2:A5000')) {
+      if (dec.includes('!A2:A')) {
         return new Response(JSON.stringify({ values: [['u1']] }), { status: 200 });
       }
       if (dec.includes("'Customers'")) {

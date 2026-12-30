@@ -93,6 +93,7 @@ export interface CfoAutoDecisionResult {
   entitlement?: CfoEntitlementSummary;
   writesApplied?: number;
   ledgerSubscriptionId?: string;
+  userId?: string;
   message?: string;
 }
 
@@ -912,6 +913,7 @@ export async function processCfoAutoDecision(
       auditActor: CFO_AUTO_APPROVAL_ACTOR_ID,
       writesApplied: extensionPlan.writes.length,
       ledgerSubscriptionId: extensionPlan.ledgerSubscriptionId,
+      userId: targetUserId,
       entitlement: {
         planId: eligibility.matchedPlan.id,
         planName: eligibility.matchedPlan.name,
@@ -1044,6 +1046,7 @@ export async function processCfoAutoDecision(
     mode: 'auto_approved',
     auditActor: CFO_AUTO_APPROVAL_ACTOR_ID,
     writesApplied: decisionPlan.writes.length,
+    userId: loadedSubDoc.userId,
     entitlement: {
       planId: eligibility.matchedPlan.id,
       planName: eligibility.matchedPlan.name,

@@ -303,7 +303,7 @@ test('Membership purchase form uses read-only account info, BrandLogo header, la
   assert.ok(!modal.includes('payment.selectPlan'), 'Must not ask user to re-select plan after coming from Membership page');
 
   // 3. Larger QR display using exact admin config without cropping
-  assert.ok(modal.includes('paymentCfg?.qrImageUrl'), 'Must reuse actual admin-configured QR URL');
+  assert.ok(modal.includes('activeMethod.qrImageUrl'), 'Must reuse actual admin-configured QR URL');
   assert.ok(modal.includes('max-w-[360px] sm:max-w-[420px]'), 'QR container must use larger responsive width');
   assert.ok(modal.includes('object-contain'), 'QR image must preserve aspect ratio without cropping');
 
@@ -397,9 +397,9 @@ test('Automatic membership renewal notification is idempotent, localized, and se
   assert.ok(decisionStart > 0);
   const decisionEnd = workerIdx.indexOf('async function commitWorkerAdminMembershipWrites', decisionStart);
   const decisionBody = workerIdx.slice(decisionStart, decisionEnd);
-  const commitIdx = decisionBody.indexOf('await fsCommit(c.env, plan.writes, caller.idToken)');
+  const commitIdx = decisionBody.indexOf('await commitWorkerAdminMembershipWrites(c.env, caller, plan.writes)');
   const notifyIdx = decisionBody.indexOf('sendMembershipRenewalNotification(');
-  assert.ok(commitIdx > 0 && notifyIdx > commitIdx, 'Renewal notification must execute strictly AFTER fsCommit succeeds');
+  assert.ok(commitIdx > 0 && notifyIdx > commitIdx, 'Renewal notification must execute strictly AFTER membership commit succeeds');
   assert.ok(decisionBody.includes('if (plan.alreadyProcessed)'), 'Must skip already-processed approvals');
   assert.ok(decisionBody.includes('if (approve)'), 'Must send renewal notification only on approval, never rejection or pending');
 });

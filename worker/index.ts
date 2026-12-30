@@ -3722,7 +3722,7 @@ app.post('/api/admin/memberships/:subId/decision', requireAuth, async (c) => {
           txId,
           caller.idToken,
           10
-        ).catch(() => []),
+        ).catch(() => null),
         rawTxStr
           ? fsQueryDocsByField<MembershipSubscription>(
               c.env,
@@ -3731,8 +3731,8 @@ app.post('/api/admin/memberships/:subId/decision', requireAuth, async (c) => {
               rawTxStr,
               caller.idToken,
               10
-            ).catch(() => [])
-          : Promise.resolve([]),
+            ).catch(() => null)
+          : Promise.resolve(null),
         rawTxStr
           ? fsQueryDocsByField<MembershipSubscription>(
               c.env,
@@ -3741,11 +3741,21 @@ app.post('/api/admin/memberships/:subId/decision', requireAuth, async (c) => {
               rawTxStr,
               caller.idToken,
               10
-            ).catch(() => [])
-          : Promise.resolve([]),
+            ).catch(() => null)
+          : Promise.resolve(null),
       ]);
+      if (normMatches === null && exactMatches === null && refMatches === null) {
+        return c.json(
+          {
+            error:
+              'Unable to verify global duplicate transaction status right now. Please retry before approving.',
+            code: 'DUPLICATE_CHECK_UNAVAILABLE',
+          },
+          503
+        );
+      }
       const globalDup = findNormalizedDuplicateSubscriptions(
-        [...normMatches, ...exactMatches, ...refMatches],
+        [...(normMatches || []), ...(exactMatches || []), ...(refMatches || [])],
         txId,
         { excludeSubId: subId }
       );
@@ -3926,17 +3936,28 @@ app.post('/api/admin/memberships/:subId/revoke', requireAuth, async (c) => {
         })
       : null;
 
-    const remainingSubscriptions =
-      targetUserId && targetUserId !== 'guest' && isValidFirestoreId(targetUserId)
-        ? await fsQueryDocsByField<MembershipSubscription>(
-            c.env,
-            'membershipSubscriptions',
-            'userId',
-            targetUserId,
-            caller.idToken,
-            200
-          ).catch(() => undefined)
-        : undefined;
+    let remainingSubscriptions: MembershipSubscription[] | undefined;
+    if (targetUserId && targetUserId !== 'guest' && isValidFirestoreId(targetUserId)) {
+      try {
+        remainingSubscriptions = await fsQueryDocsByField<MembershipSubscription>(
+          c.env,
+          'membershipSubscriptions',
+          'userId',
+          targetUserId,
+          caller.idToken,
+          200
+        );
+      } catch {
+        return c.json(
+          {
+            error:
+              'Unable to load the student’s remaining subscriptions right now. Revocation paused to protect other active plans. Please retry.',
+            code: 'MEMBERSHIP_RECALC_UNAVAILABLE',
+          },
+          503
+        );
+      }
+    }
 
     const plan = buildMembershipRevokeWrites({
       subId,
@@ -4778,6 +4799,7 @@ app.post('/api/cfo/auto-decision', async (c) => {
         if (syncSubId) {
           await enqueueSheetsSubscriptionSync(c.env, {
             subscriptionId: syncSubId,
+            userId: result.userId,
             eventType: payload.source === 'telegram' ? 'Extension' : 'New Subscription',
             newStatus: 'approved',
             actor: 'CFO Auto Approval',

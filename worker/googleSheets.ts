@@ -486,7 +486,7 @@ export async function loadTabIndex(
   const startDataRow = colMap.headerRowIndex + 2; // 1-based sheet row
   const keyColumnValues = await client.getValues(
     tabName,
-    `${keyColLetter}${startDataRow}:${keyColLetter}5000`,
+    `${keyColLetter}${startDataRow}:${keyColLetter}`,
     'FORMATTED_VALUE'
   );
 
