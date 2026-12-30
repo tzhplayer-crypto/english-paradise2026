@@ -17,7 +17,7 @@ import {
   resolveBusinessPaymentDate,
 } from './yangonTime.ts';
 
-export const DEFAULT_GOOGLE_SHEETS_SPREADSHEET_ID = '1MaEpCkGT5qIPXmDZanV6z1y5nplIlWmA';
+export const DEFAULT_GOOGLE_SHEETS_SPREADSHEET_ID = '12IZEyEtGIAGuUL1bVbJRptMuVpfDOfwJoKHZK6QeNrU';
 export const GOOGLE_SHEETS_API_SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
 
 /**

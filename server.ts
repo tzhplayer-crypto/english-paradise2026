@@ -6324,7 +6324,7 @@ export async function createServerApp(): Promise<express.Express> {
           },
           setupSteps: [
             'Durable Google Sheets sync outbox runs on the Cloudflare API Worker (english-paradise-api).',
-            'Share spreadsheet 1MaEpCkGT5qIPXmDZanV6z1y5nplIlWmA with the Google Service Account email as Editor.',
+            `Share spreadsheet ${spreadsheetId} with the Google Service Account email as Editor.`,
             'Configure Worker secret GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON via wrangler secret put.',
           ],
         });

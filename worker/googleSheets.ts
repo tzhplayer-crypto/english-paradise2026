@@ -31,10 +31,13 @@ export interface GoogleSheetsConfigInspection {
   configured: boolean;
   syncEnabled: boolean;
   spreadsheetId: string;
+  spreadsheetIdSource: 'env' | 'default';
   usingDedicatedSecret: boolean;
   validJson: boolean;
   hasClientEmail: boolean;
   hasPrivateKey: boolean;
+  serviceAccountEmail?: string;
+  projectId?: string;
   scope: string;
   missingSecrets: string[];
 }
@@ -104,7 +107,9 @@ function getRawSheetsServiceAccountJson(env: Partial<WorkerEnv>): {
  * Returns strictly zero-secret diagnostic info about Google Sheets Worker configuration.
  */
 export function inspectGoogleSheetsConfig(env: Partial<WorkerEnv>): GoogleSheetsConfigInspection {
-  const spreadsheetId = getGoogleSheetsSpreadsheetId(env);
+  const envSpreadsheetId = (env.GOOGLE_SHEETS_SPREADSHEET_ID || '').trim();
+  const spreadsheetId = envSpreadsheetId || DEFAULT_GOOGLE_SHEETS_SPREADSHEET_ID;
+  const spreadsheetIdSource: 'env' | 'default' = envSpreadsheetId ? 'env' : 'default';
   const syncEnabledRaw = (env.GOOGLE_SHEETS_SYNC_ENABLED || '').trim().toLowerCase();
   const { raw, usingDedicatedSecret } = getRawSheetsServiceAccountJson(env);
   const missingSecrets: string[] = [];
@@ -115,6 +120,7 @@ export function inspectGoogleSheetsConfig(env: Partial<WorkerEnv>): GoogleSheets
       configured: false,
       syncEnabled: false,
       spreadsheetId,
+      spreadsheetIdSource,
       usingDedicatedSecret: false,
       validJson: false,
       hasClientEmail: false,
@@ -126,8 +132,11 @@ export function inspectGoogleSheetsConfig(env: Partial<WorkerEnv>): GoogleSheets
 
   try {
     const parsed = JSON.parse(raw) as Partial<ParsedServiceAccount>;
-    const hasClientEmail =
-      typeof parsed.client_email === 'string' && parsed.client_email.includes('@');
+    const cleanEmail =
+      typeof parsed.client_email === 'string' ? parsed.client_email.trim() : '';
+    const hasClientEmail = cleanEmail.includes('@');
+    const cleanProjectId =
+      typeof parsed.project_id === 'string' ? parsed.project_id.trim() : '';
     const hasPrivateKey =
       typeof parsed.private_key === 'string' && parsed.private_key.includes('PRIVATE KEY');
     const configured = hasClientEmail && hasPrivateKey;
@@ -140,10 +149,13 @@ export function inspectGoogleSheetsConfig(env: Partial<WorkerEnv>): GoogleSheets
       configured,
       syncEnabled,
       spreadsheetId,
+      spreadsheetIdSource,
       usingDedicatedSecret,
       validJson: true,
       hasClientEmail,
       hasPrivateKey,
+      ...(hasClientEmail ? { serviceAccountEmail: cleanEmail } : {}),
+      ...(cleanProjectId ? { projectId: cleanProjectId } : {}),
       scope: GOOGLE_SHEETS_API_SCOPE,
       missingSecrets,
     };
@@ -153,6 +165,7 @@ export function inspectGoogleSheetsConfig(env: Partial<WorkerEnv>): GoogleSheets
       configured: false,
       syncEnabled: false,
       spreadsheetId,
+      spreadsheetIdSource,
       usingDedicatedSecret,
       validJson: false,
       hasClientEmail: false,
@@ -318,9 +331,40 @@ export function createGoogleSheetsClient(
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
+      let formattedDetail = errText.slice(0, 320);
+      try {
+        const parsed = JSON.parse(errText) as {
+          error?: {
+            status?: string;
+            message?: string;
+            details?: Array<{ reason?: string; metadata?: Record<string, string> }>;
+          };
+        };
+        const apiErr = parsed?.error;
+        if (apiErr && typeof apiErr === 'object') {
+          const parts: string[] = [];
+          if (typeof apiErr.status === 'string' && apiErr.status.trim()) {
+            parts.push(apiErr.status.trim());
+          }
+          const reasons = (apiErr.details || [])
+            .map((d) => (typeof d?.reason === 'string' ? d.reason.trim() : ''))
+            .filter(Boolean);
+          if (reasons.length > 0) {
+            parts.push(`reason=${reasons.join(',')}`);
+          }
+          if (typeof apiErr.message === 'string' && apiErr.message.trim()) {
+            parts.push(apiErr.message.trim());
+          }
+          if (parts.length > 0) {
+            formattedDetail = parts.join(' - ').slice(0, 360);
+          }
+        }
+      } catch {
+        // Keep truncated plain-text error response
+      }
       throw new SheetsApiError(
         res.status,
-        `Google Sheets API error (HTTP ${res.status}): ${errText.slice(0, 200)}`,
+        `Google Sheets API error (HTTP ${res.status}): ${formattedDetail}`,
         res.status === 429 || res.status >= 500
       );
     }

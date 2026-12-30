@@ -63,7 +63,7 @@ export function registerGoogleSheetsRoutes(
           ? []
           : [
               'Create a Google Cloud Service Account and enable the Google Sheets API.',
-              'Share spreadsheet 1MaEpCkGT5qIPXmDZanV6z1y5nplIlWmA with the service account email as Editor.',
+              `Share spreadsheet ${config.spreadsheetId} with the service account email as Editor.`,
               'Store the JSON key in Worker secret GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON via wrangler secret put.',
             ],
       });

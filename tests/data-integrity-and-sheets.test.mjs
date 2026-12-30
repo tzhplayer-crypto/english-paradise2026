@@ -889,3 +889,80 @@ test('Worker /api/admin/sheets/* routes reject unauthenticated callers with 401'
     assert.equal(res.status, 401, `${method} ${path} must return 401 without auth`);
   }
 });
+
+test('Google Sheets config defaults match wrangler.jsonc, expose zero-secret client_email, and preserve HTTP 403 error details', async () => {
+  const { readFileSync } = await import('node:fs');
+  const {
+    createGoogleSheetsClient,
+    inspectGoogleSheetsConfig,
+    SheetsApiError,
+  } = await import('../worker/googleSheets.ts');
+  const {
+    DEFAULT_GOOGLE_SHEETS_SPREADSHEET_ID,
+    GOOGLE_SHEETS_API_SCOPE,
+  } = await import('../src/utils/googleSheetsMapping.ts');
+
+  const wranglerRaw = readFileSync('wrangler.jsonc', 'utf8');
+  const stripped = wranglerRaw.replace(/^\s*\/\/.*$/gm, '');
+  const wranglerCfg = JSON.parse(stripped);
+  assert.equal(
+    DEFAULT_GOOGLE_SHEETS_SPREADSHEET_ID,
+    wranglerCfg.vars.GOOGLE_SHEETS_SPREADSHEET_ID
+  );
+  assert.equal(
+    DEFAULT_GOOGLE_SHEETS_SPREADSHEET_ID,
+    '12IZEyEtGIAGuUL1bVbJRptMuVpfDOfwJoKHZK6QeNrU'
+  );
+
+  const fakePrivateKey = '-----BEGIN PRIVATE KEY-----\nNEVER_EXPOSE_THIS\n-----END PRIVATE KEY-----';
+  const cfg = inspectGoogleSheetsConfig({
+    GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON: JSON.stringify({
+      client_email: ' sheets-bot@demo-project.iam.gserviceaccount.com ',
+      project_id: 'demo-project',
+      private_key_id: 'SHOULD_NOT_APPEAR',
+      private_key: fakePrivateKey,
+    }),
+  });
+  assert.equal(cfg.configured, true);
+  assert.equal(cfg.spreadsheetId, '12IZEyEtGIAGuUL1bVbJRptMuVpfDOfwJoKHZK6QeNrU');
+  assert.equal(cfg.spreadsheetIdSource, 'default');
+  assert.equal(cfg.serviceAccountEmail, 'sheets-bot@demo-project.iam.gserviceaccount.com');
+  assert.equal(cfg.projectId, 'demo-project');
+  assert.equal(cfg.scope, GOOGLE_SHEETS_API_SCOPE);
+  assert.equal(JSON.stringify(cfg).includes('NEVER_EXPOSE_THIS'), false);
+  assert.equal(JSON.stringify(cfg).includes('SHOULD_NOT_APPEAR'), false);
+
+  const client = createGoogleSheetsClient(
+    '12IZEyEtGIAGuUL1bVbJRptMuVpfDOfwJoKHZK6QeNrU',
+    'fake-token',
+    async () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            code: 403,
+            status: 'PERMISSION_DENIED',
+            message: 'The caller does not have permission to access this spreadsheet resource.',
+            details: [
+              {
+                '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                reason: 'ACCESS_DENIED_TEST_REASON',
+              },
+            ],
+          },
+        }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      )
+  );
+  await assert.rejects(
+    () => client.getSpreadsheetMeta(),
+    (err) => {
+      assert.ok(err instanceof SheetsApiError);
+      assert.equal(err.status, 403);
+      assert.match(err.message, /PERMISSION_DENIED/);
+      assert.match(err.message, /reason=ACCESS_DENIED_TEST_REASON/);
+      assert.match(err.message, /The caller does not have permission/);
+      return true;
+    }
+  );
+});
+
