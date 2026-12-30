@@ -984,7 +984,7 @@ async function listAllStats(env: WorkerEnv, saToken: string): Promise<StoredAdve
   });
 }
 
-function buildAdvertiserSummary(advertiser: StoredAdvertiser, ads: StoredAdvertisement[]) {
+export function buildAdvertiserSummary(advertiser: StoredAdvertiser, ads: StoredAdvertisement[]) {
   const campaigns = ads.filter((a) => a.advertiserId === advertiser.id);
   const totalAgreedMmk = campaigns.reduce((sum, a) => sum + (a.agreedPriceMmk || 0), 0);
   const totalPaidMmk = campaigns.reduce((sum, a) => sum + (a.amountPaidMmk || 0), 0);
@@ -1886,13 +1886,62 @@ export function registerAdvertisementRoutes(app: Hono<AdsHonoEnv>): void {
     }
   });
 
-  // ── ADMIN: STATE TRANSITION ACTION ─────────────────────────────────────────
+  // ── ADMIN: STATE TRANSITION ACTION & DEDICATED ALIASES ─────────────────────
+  async function executeAdTransition(
+    c: AdsContext,
+    action: AdTransitionAction,
+    rejectionReason = ''
+  ) {
+    const { caller, saToken } = await requireAdminCaller(c);
+    const adId = c.req.param('adId') || '';
+    if (!isValidFirestoreId(adId)) return c.json({ error: 'Invalid advertisement ID.' }, 400);
+
+    const rawExisting = await fsGetDoc<Partial<StoredAdvertisement>>(c.env, ADVERTISEMENTS_COLLECTION, adId, saToken);
+    if (!rawExisting) return c.json({ error: 'Advertisement not found.' }, 404);
+    const existing = normalizeStoredAdvertisement(adId, rawExisting);
+
+    const nowMs = Date.now();
+    const transition = evaluateAdTransition(existing, action, nowMs, {
+      rejectionReason,
+    });
+    if (!transition.ok) {
+      return c.json({ error: transition.error }, transition.status as 400 | 409);
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    const updated: StoredAdvertisement = {
+      ...existing,
+      ...transition.next,
+      ...(action === 'approve'
+        ? { approvedByUid: caller.uid, approvedByEmail: caller.email }
+        : {}),
+      updatedAt: nowIso,
+    };
+
+    const allAds = await listAllAdvertisements(c.env, saToken);
+    const conflicts =
+      action === 'publish' || action === 'schedule' || action === 'approve'
+        ? detectPlacementScheduleOverlaps(updated, allAds)
+        : [];
+
+    await fsCommit(
+      c.env,
+      [
+        {
+          collection: ADVERTISEMENTS_COLLECTION,
+          docId: adId,
+          fields: { ...updated },
+          mustExist: true,
+        },
+      ],
+      saToken
+    );
+
+    return c.json({ ok: true, advertisement: updated, conflicts });
+  }
+
   app.post('/api/admin/ads/:adId/action', async (c) => {
     try {
-      const { caller, saToken } = await requireAdminCaller(c);
-      const adId = c.req.param('adId') || '';
-      if (!isValidFirestoreId(adId)) return c.json({ error: 'Invalid advertisement ID.' }, 400);
-
       const body = (await c.req.json().catch(() => ({}))) as {
         action?: unknown;
         rejectionReason?: unknown;
@@ -1901,51 +1950,55 @@ export function registerAdvertisementRoutes(app: Hono<AdsHonoEnv>): void {
       if (!(AD_TRANSITION_ACTIONS as readonly string[]).includes(action)) {
         return c.json({ error: 'Invalid campaign action.' }, 400);
       }
-
-      const rawExisting = await fsGetDoc<Partial<StoredAdvertisement>>(c.env, ADVERTISEMENTS_COLLECTION, adId, saToken);
-      if (!rawExisting) return c.json({ error: 'Advertisement not found.' }, 404);
-      const existing = normalizeStoredAdvertisement(adId, rawExisting);
-
-      const nowMs = Date.now();
-      const transition = evaluateAdTransition(existing, action as AdTransitionAction, nowMs, {
-        rejectionReason: typeof body.rejectionReason === 'string' ? body.rejectionReason : '',
-      });
-      if (!transition.ok) {
-        return c.json({ error: transition.error }, transition.status as 400 | 409);
-      }
-
-      const nowIso = new Date(nowMs).toISOString();
-      const updated: StoredAdvertisement = {
-        ...existing,
-        ...transition.next,
-        ...(action === 'approve'
-          ? { approvedByUid: caller.uid, approvedByEmail: caller.email }
-          : {}),
-        updatedAt: nowIso,
-      };
-
-      const allAds = await listAllAdvertisements(c.env, saToken);
-      const conflicts =
-        action === 'publish' || action === 'schedule' || action === 'approve'
-          ? detectPlacementScheduleOverlaps(updated, allAds)
-          : [];
-
-      await fsCommit(
-        c.env,
-        [
-          {
-            collection: ADVERTISEMENTS_COLLECTION,
-            docId: adId,
-            fields: { ...updated },
-            mustExist: true,
-          },
-        ],
-        saToken
+      return await executeAdTransition(
+        c,
+        action as AdTransitionAction,
+        typeof body.rejectionReason === 'string' ? body.rejectionReason : ''
       );
-
-      return c.json({ ok: true, advertisement: updated, conflicts });
     } catch (err) {
       return safeError(c, err, 'Unable to update campaign status.');
+    }
+  });
+
+  app.post('/api/admin/ads/:adId/approve', async (c) => {
+    try {
+      return await executeAdTransition(c, 'approve');
+    } catch (err) {
+      return safeError(c, err, 'Unable to approve advertisement.');
+    }
+  });
+
+  app.post('/api/admin/ads/:adId/publish', async (c) => {
+    try {
+      return await executeAdTransition(c, 'publish');
+    } catch (err) {
+      return safeError(c, err, 'Unable to publish advertisement.');
+    }
+  });
+
+  app.post('/api/admin/ads/:adId/pause', async (c) => {
+    try {
+      return await executeAdTransition(c, 'pause');
+    } catch (err) {
+      return safeError(c, err, 'Unable to pause advertisement.');
+    }
+  });
+
+  app.post('/api/admin/ads/:adId/reject', async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as {
+        rejectionReason?: unknown;
+        reason?: unknown;
+      };
+      const reason =
+        typeof body.rejectionReason === 'string'
+          ? body.rejectionReason
+          : typeof body.reason === 'string'
+            ? body.reason
+            : '';
+      return await executeAdTransition(c, 'reject', reason);
+    } catch (err) {
+      return safeError(c, err, 'Unable to reject advertisement.');
     }
   });
 
@@ -2246,6 +2299,35 @@ export function registerAdvertisementRoutes(app: Hono<AdsHonoEnv>): void {
       return c.json({ ok: true, advertiser: buildAdvertiserSummary(updated, ads) });
     } catch (err) {
       return safeError(c, err, 'Unable to update advertiser.');
+    }
+  });
+
+  app.delete('/api/admin/advertisers/:advertiserId', async (c) => {
+    try {
+      const { saToken } = await requireAdminCaller(c);
+      const advertiserId = c.req.param('advertiserId') || '';
+      if (!isValidFirestoreId(advertiserId)) return c.json({ error: 'Invalid advertiser ID.' }, 400);
+
+      const [rawExisting, ads] = await Promise.all([
+        fsGetDoc<Partial<StoredAdvertiser>>(c.env, ADVERTISERS_COLLECTION, advertiserId, saToken),
+        listAllAdvertisements(c.env, saToken),
+      ]);
+      if (!rawExisting) return c.json({ error: 'Advertiser not found.' }, 404);
+
+      const linkedCampaigns = ads.filter((a) => a.advertiserId === advertiserId);
+      if (linkedCampaigns.length > 0) {
+        return c.json(
+          {
+            error: `Cannot delete advertiser with ${linkedCampaigns.length} linked campaign${linkedCampaigns.length === 1 ? '' : 's'}. Reassign or delete those campaigns first to preserve payment and audit history.`,
+          },
+          409
+        );
+      }
+
+      await fsDeleteDoc(c.env, ADVERTISERS_COLLECTION, advertiserId, saToken);
+      return c.json({ ok: true, deletedId: advertiserId });
+    } catch (err) {
+      return safeError(c, err, 'Unable to delete advertiser.');
     }
   });
 }

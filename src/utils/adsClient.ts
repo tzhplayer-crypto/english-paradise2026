@@ -1,4 +1,9 @@
-import { apiFetch, resolveApiUrl } from './apiClient';
+import {
+  apiFetch,
+  checkResponseForDeviceRevocation,
+  getDeviceSessionHeaders,
+  resolveApiUrl,
+} from './apiClient';
 import type {
   AdAnalyticsReport,
   AdOverlapConflict,
@@ -281,14 +286,54 @@ export interface SaveAdvertiserPayload {
   internalNotes?: string;
 }
 
-async function parseJsonOrThrow<T>(res: Response, fallbackError: string): Promise<T> {
+async function getAuthHeaders(includeJsonContentType = true): Promise<Record<string, string>> {
+  const { auth } = await import('../firebase');
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Please sign in as an administrator to manage advertisements.');
+  }
+  const token = await user.getIdToken();
+  return {
+    Authorization: `Bearer ${token}`,
+    ...(includeJsonContentType ? { 'Content-Type': 'application/json' } : {}),
+    ...getDeviceSessionHeaders(user.uid),
+  };
+}
+
+async function safeApiFetch(path: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await apiFetch(resolveApiUrl(path), init);
+  } catch {
+    throw new Error(
+      'Unable to reach the Advertisement API. Please check your connection and try again.'
+    );
+  }
+}
+
+export async function parseJsonOrThrow<T>(res: Response, fallbackError: string): Promise<T> {
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
   const isJson = contentType.includes('application/json');
   const data = isJson
-    ? ((await res.json().catch(() => ({}))) as T & { error?: string })
-    : ({} as T & { error?: string });
+    ? ((await res.json().catch(() => ({}))) as T & { error?: string; code?: string })
+    : ({} as T & { error?: string; code?: string });
   if (!res.ok) {
-    throw new Error(data.error || fallbackError);
+    checkResponseForDeviceRevocation(res.status, data);
+    if (data?.error && typeof data.error === 'string') {
+      throw new Error(data.error);
+    }
+    if (res.status === 401) {
+      throw new Error('Your session has expired or requires authentication. Please sign in again.');
+    }
+    if (res.status === 403) {
+      throw new Error('Administrator access is required to manage advertisements.');
+    }
+    if (res.status === 404) {
+      throw new Error('Advertisement API endpoint was not found.');
+    }
+    if (res.status >= 500) {
+      throw new Error(fallbackError || 'Advertisement server encountered an error. Please try again.');
+    }
+    throw new Error(fallbackError);
   }
   if (!isJson) {
     throw new Error(
@@ -302,7 +347,8 @@ export async function fetchAdminAdsOverview(): Promise<{
   overview: AdOverviewMetrics;
   imageKitConfigured: boolean;
 }> {
-  const res = await apiFetch('/api/admin/ads/overview');
+  const headers = await getAuthHeaders(false);
+  const res = await safeApiFetch('/api/admin/ads/overview', { headers });
   const data = await parseJsonOrThrow<{
     overview?: AdOverviewMetrics;
     imageKitConfigured?: boolean;
@@ -330,7 +376,10 @@ export async function fetchAdminAds(query: AdminAdsQuery = {}): Promise<{
   if (query.q?.trim()) qs.set('q', query.q.trim());
   if (query.page) qs.set('page', String(query.page));
   if (query.pageSize) qs.set('pageSize', String(query.pageSize));
-  const res = await apiFetch(`/api/admin/ads${qs.toString() ? `?${qs.toString()}` : ''}`);
+  const headers = await getAuthHeaders(false);
+  const res = await safeApiFetch(`/api/admin/ads${qs.toString() ? `?${qs.toString()}` : ''}`, {
+    headers,
+  });
   const data = await parseJsonOrThrow<{
     items?: Advertisement[];
     total?: number;
@@ -358,20 +407,50 @@ export async function fetchAdminAdDetail(adId: string): Promise<{
     daily: { dateKey: string; impressions: number; clicks: number; placement: AdPlacement }[];
   };
 }> {
-  const res = await apiFetch(`/api/admin/ads/${encodeURIComponent(adId)}`);
-  return parseJsonOrThrow(res, 'Unable to load campaign details.');
+  const headers = await getAuthHeaders(false);
+  const res = await safeApiFetch(`/api/admin/ads/${encodeURIComponent(adId)}`, { headers });
+  const data = await parseJsonOrThrow<{
+    advertisement?: Advertisement;
+    advertiser?: Advertiser | null;
+    stats?: {
+      impressions: number;
+      clicks: number;
+      ctr: number;
+      byPlacement: { placement: AdPlacement; impressions: number; clicks: number; ctr: number }[];
+      daily: { dateKey: string; impressions: number; clicks: number; placement: AdPlacement }[];
+    };
+  }>(res, 'Unable to load campaign details.');
+  if (!data.advertisement || !data.stats) {
+    throw new Error('Advertisement API returned an unexpected response.');
+  }
+  return {
+    advertisement: data.advertisement,
+    advertiser: data.advertiser ?? null,
+    stats: data.stats,
+  };
 }
 
 export async function createAdminAd(payload: SaveAdvertisementPayload): Promise<{
   advertisement: Advertisement;
   conflicts: AdOverlapConflict[];
 }> {
-  const res = await apiFetch('/api/admin/ads', {
+  const headers = await getAuthHeaders(true);
+  const res = await safeApiFetch('/api/admin/ads', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(payload),
   });
-  return parseJsonOrThrow(res, 'Unable to create advertisement.');
+  const data = await parseJsonOrThrow<{
+    advertisement?: Advertisement;
+    conflicts?: AdOverlapConflict[];
+  }>(res, 'Unable to create advertisement.');
+  if (!data.advertisement) {
+    throw new Error('Advertisement API returned an unexpected response.');
+  }
+  return {
+    advertisement: data.advertisement,
+    conflicts: Array.isArray(data.conflicts) ? data.conflicts : [],
+  };
 }
 
 export async function updateAdminAd(
@@ -382,12 +461,25 @@ export async function updateAdminAd(
   approvalReset: boolean;
   conflicts: AdOverlapConflict[];
 }> {
-  const res = await apiFetch(`/api/admin/ads/${encodeURIComponent(adId)}`, {
+  const headers = await getAuthHeaders(true);
+  const res = await safeApiFetch(`/api/admin/ads/${encodeURIComponent(adId)}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(payload),
   });
-  return parseJsonOrThrow(res, 'Unable to update advertisement.');
+  const data = await parseJsonOrThrow<{
+    advertisement?: Advertisement;
+    approvalReset?: boolean;
+    conflicts?: AdOverlapConflict[];
+  }>(res, 'Unable to update advertisement.');
+  if (!data.advertisement) {
+    throw new Error('Advertisement API returned an unexpected response.');
+  }
+  return {
+    advertisement: data.advertisement,
+    approvalReset: Boolean(data.approvalReset),
+    conflicts: Array.isArray(data.conflicts) ? data.conflicts : [],
+  };
 }
 
 export async function transitionAdminAd(
@@ -398,12 +490,115 @@ export async function transitionAdminAd(
   advertisement: Advertisement;
   conflicts: AdOverlapConflict[];
 }> {
-  const res = await apiFetch(`/api/admin/ads/${encodeURIComponent(adId)}/action`, {
+  const headers = await getAuthHeaders(true);
+  const res = await safeApiFetch(`/api/admin/ads/${encodeURIComponent(adId)}/action`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({ action, rejectionReason }),
   });
-  return parseJsonOrThrow(res, 'Unable to update campaign status.');
+  const data = await parseJsonOrThrow<{
+    advertisement?: Advertisement;
+    conflicts?: AdOverlapConflict[];
+  }>(res, 'Unable to update campaign status.');
+  if (!data.advertisement) {
+    throw new Error('Advertisement API returned an unexpected response.');
+  }
+  return {
+    advertisement: data.advertisement,
+    conflicts: Array.isArray(data.conflicts) ? data.conflicts : [],
+  };
+}
+
+export async function approveAdminAd(adId: string): Promise<{
+  advertisement: Advertisement;
+  conflicts: AdOverlapConflict[];
+}> {
+  const headers = await getAuthHeaders(true);
+  const res = await safeApiFetch(`/api/admin/ads/${encodeURIComponent(adId)}/approve`, {
+    method: 'POST',
+    headers,
+  });
+  const data = await parseJsonOrThrow<{
+    advertisement?: Advertisement;
+    conflicts?: AdOverlapConflict[];
+  }>(res, 'Unable to approve advertisement.');
+  if (!data.advertisement) {
+    throw new Error('Advertisement API returned an unexpected response.');
+  }
+  return {
+    advertisement: data.advertisement,
+    conflicts: Array.isArray(data.conflicts) ? data.conflicts : [],
+  };
+}
+
+export async function publishAdminAd(adId: string): Promise<{
+  advertisement: Advertisement;
+  conflicts: AdOverlapConflict[];
+}> {
+  const headers = await getAuthHeaders(true);
+  const res = await safeApiFetch(`/api/admin/ads/${encodeURIComponent(adId)}/publish`, {
+    method: 'POST',
+    headers,
+  });
+  const data = await parseJsonOrThrow<{
+    advertisement?: Advertisement;
+    conflicts?: AdOverlapConflict[];
+  }>(res, 'Unable to publish advertisement.');
+  if (!data.advertisement) {
+    throw new Error('Advertisement API returned an unexpected response.');
+  }
+  return {
+    advertisement: data.advertisement,
+    conflicts: Array.isArray(data.conflicts) ? data.conflicts : [],
+  };
+}
+
+export async function pauseAdminAd(adId: string): Promise<{
+  advertisement: Advertisement;
+  conflicts: AdOverlapConflict[];
+}> {
+  const headers = await getAuthHeaders(true);
+  const res = await safeApiFetch(`/api/admin/ads/${encodeURIComponent(adId)}/pause`, {
+    method: 'POST',
+    headers,
+  });
+  const data = await parseJsonOrThrow<{
+    advertisement?: Advertisement;
+    conflicts?: AdOverlapConflict[];
+  }>(res, 'Unable to pause advertisement.');
+  if (!data.advertisement) {
+    throw new Error('Advertisement API returned an unexpected response.');
+  }
+  return {
+    advertisement: data.advertisement,
+    conflicts: Array.isArray(data.conflicts) ? data.conflicts : [],
+  };
+}
+
+export async function rejectAdminAd(
+  adId: string,
+  rejectionReason = ''
+): Promise<{
+  advertisement: Advertisement;
+  conflicts: AdOverlapConflict[];
+}> {
+  const headers = await getAuthHeaders(true);
+  const res = await safeApiFetch(`/api/admin/ads/${encodeURIComponent(adId)}/reject`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ rejectionReason }),
+  });
+  const data = await parseJsonOrThrow<{
+    advertisement?: Advertisement;
+    conflicts?: AdOverlapConflict[];
+  }>(res, 'Unable to reject advertisement.');
+  if (!data.advertisement) {
+    throw new Error('Advertisement API returned an unexpected response.');
+  }
+  return {
+    advertisement: data.advertisement,
+    conflicts: Array.isArray(data.conflicts) ? data.conflicts : [],
+  };
 }
 
 export async function updateAdminAdPayment(
@@ -421,17 +616,30 @@ export async function updateAdminAdPayment(
   advertisement: Advertisement;
   autoPaused: boolean;
 }> {
-  const res = await apiFetch(`/api/admin/ads/${encodeURIComponent(adId)}/payment`, {
+  const headers = await getAuthHeaders(true);
+  const res = await safeApiFetch(`/api/admin/ads/${encodeURIComponent(adId)}/payment`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(payload),
   });
-  return parseJsonOrThrow(res, 'Unable to update payment verification.');
+  const data = await parseJsonOrThrow<{
+    advertisement?: Advertisement;
+    autoPaused?: boolean;
+  }>(res, 'Unable to update payment verification.');
+  if (!data.advertisement) {
+    throw new Error('Advertisement API returned an unexpected response.');
+  }
+  return {
+    advertisement: data.advertisement,
+    autoPaused: Boolean(data.autoPaused),
+  };
 }
 
 export async function deleteAdminAd(adId: string): Promise<void> {
-  const res = await apiFetch(`/api/admin/ads/${encodeURIComponent(adId)}`, {
+  const headers = await getAuthHeaders(false);
+  const res = await safeApiFetch(`/api/admin/ads/${encodeURIComponent(adId)}`, {
     method: 'DELETE',
+    headers,
   });
   await parseJsonOrThrow(res, 'Unable to delete advertisement.');
 }
@@ -450,15 +658,19 @@ export async function uploadAdBannerImageKit(
   const form = new FormData();
   form.append('file', file);
   form.append('variant', variant);
-  const res = await apiFetch('/api/admin/ads/upload-banner', {
+  // Omit Content-Type so the browser attaches the multipart/form-data boundary automatically
+  const headers = await getAuthHeaders(false);
+  const res = await safeApiFetch('/api/admin/ads/upload-banner', {
     method: 'POST',
+    headers,
     body: form,
   });
-  return parseJsonOrThrow(res, 'Unable to upload banner image to ImageKit.');
+  return parseJsonOrThrow<UploadedAdBanner>(res, 'Unable to upload banner image to ImageKit.');
 }
 
 export async function fetchAdminAdvertisers(): Promise<Advertiser[]> {
-  const res = await apiFetch('/api/admin/advertisers');
+  const headers = await getAuthHeaders(false);
+  const res = await safeApiFetch('/api/admin/advertisers', { headers });
   const data = await parseJsonOrThrow<{ items?: Advertiser[] }>(res, 'Unable to load advertisers.');
   return Array.isArray(data.items) ? data.items : [];
 }
@@ -467,17 +679,37 @@ export async function fetchAdminAdvertiserDetail(advertiserId: string): Promise<
   advertiser: Advertiser;
   campaigns: Advertisement[];
 }> {
-  const res = await apiFetch(`/api/admin/advertisers/${encodeURIComponent(advertiserId)}`);
-  return parseJsonOrThrow(res, 'Unable to load advertiser profile.');
+  const headers = await getAuthHeaders(false);
+  const res = await safeApiFetch(`/api/admin/advertisers/${encodeURIComponent(advertiserId)}`, {
+    headers,
+  });
+  const data = await parseJsonOrThrow<{
+    advertiser?: Advertiser;
+    campaigns?: Advertisement[];
+  }>(res, 'Unable to load advertiser profile.');
+  if (!data.advertiser) {
+    throw new Error('Advertisement API returned an unexpected response.');
+  }
+  return {
+    advertiser: data.advertiser,
+    campaigns: Array.isArray(data.campaigns) ? data.campaigns : [],
+  };
 }
 
 export async function createAdminAdvertiser(payload: SaveAdvertiserPayload): Promise<Advertiser> {
-  const res = await apiFetch('/api/admin/advertisers', {
+  const headers = await getAuthHeaders(true);
+  const res = await safeApiFetch('/api/admin/advertisers', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(payload),
   });
-  const data = await parseJsonOrThrow<{ advertiser: Advertiser }>(res, 'Unable to create advertiser.');
+  const data = await parseJsonOrThrow<{ advertiser?: Advertiser }>(
+    res,
+    'Unable to create advertiser.'
+  );
+  if (!data.advertiser) {
+    throw new Error('Advertisement API returned an unexpected response.');
+  }
   return data.advertiser;
 }
 
@@ -485,13 +717,29 @@ export async function updateAdminAdvertiser(
   advertiserId: string,
   payload: Partial<SaveAdvertiserPayload>
 ): Promise<Advertiser> {
-  const res = await apiFetch(`/api/admin/advertisers/${encodeURIComponent(advertiserId)}`, {
+  const headers = await getAuthHeaders(true);
+  const res = await safeApiFetch(`/api/admin/advertisers/${encodeURIComponent(advertiserId)}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(payload),
   });
-  const data = await parseJsonOrThrow<{ advertiser: Advertiser }>(res, 'Unable to update advertiser.');
+  const data = await parseJsonOrThrow<{ advertiser?: Advertiser }>(
+    res,
+    'Unable to update advertiser.'
+  );
+  if (!data.advertiser) {
+    throw new Error('Advertisement API returned an unexpected response.');
+  }
   return data.advertiser;
+}
+
+export async function deleteAdminAdvertiser(advertiserId: string): Promise<void> {
+  const headers = await getAuthHeaders(false);
+  const res = await safeApiFetch(`/api/admin/advertisers/${encodeURIComponent(advertiserId)}`, {
+    method: 'DELETE',
+    headers,
+  });
+  await parseJsonOrThrow(res, 'Unable to delete advertiser.');
 }
 
 export async function fetchAdminAdsAnalytics(params: {
@@ -505,10 +753,17 @@ export async function fetchAdminAdsAnalytics(params: {
   if (params.to) qs.set('to', params.to);
   if (params.adId) qs.set('adId', params.adId);
   if (params.placement && params.placement !== 'all') qs.set('placement', params.placement);
-  const res = await apiFetch(`/api/admin/ads/analytics${qs.toString() ? `?${qs.toString()}` : ''}`);
-  const data = await parseJsonOrThrow<{ analytics: AdAnalyticsReport }>(
+  const headers = await getAuthHeaders(false);
+  const res = await safeApiFetch(
+    `/api/admin/ads/analytics${qs.toString() ? `?${qs.toString()}` : ''}`,
+    { headers }
+  );
+  const data = await parseJsonOrThrow<{ analytics?: AdAnalyticsReport }>(
     res,
     'Unable to load advertisement analytics.'
   );
+  if (!data.analytics) {
+    throw new Error('Advertisement API returned an unexpected response.');
+  }
   return data.analytics;
 }

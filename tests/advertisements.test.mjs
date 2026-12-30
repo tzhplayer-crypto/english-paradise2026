@@ -19,7 +19,11 @@ import {
   validateAdDestinationUrl,
   validateAdImageBytes,
 } from '../worker/advertisements.ts';
-import { isAdProhibitedRoute, isSafeAdDestinationUrl } from '../src/utils/adsClient.ts';
+import {
+  isAdProhibitedRoute,
+  isSafeAdDestinationUrl,
+  parseJsonOrThrow,
+} from '../src/utils/adsClient.ts';
 
 function buildMinimalPng(width, height) {
   const buf = new Uint8Array(24);
@@ -280,4 +284,130 @@ test('10. Destination URL validation, text sanitization, CTR, priority sort, ove
     [low, highA]
   );
   assert.equal(conflicts.length, 2);
+});
+
+test('11. adsClient routes every call through resolveApiUrl and attaches auth + device-session headers on all admin endpoints', () => {
+  const clientSrc = fs.readFileSync(path.resolve('src/utils/adsClient.ts'), 'utf8');
+
+  // Zero bare apiFetch('/api/...') or apiFetch(`/api/...`) calls allowed
+  assert.equal(/apiFetch\(\s*['"`]\/api\//.test(clientSrc), false, 'Found bare relative apiFetch(/api/...) call');
+
+  // safeApiFetch wraps apiFetch(resolveApiUrl(path), init)
+  assert.match(clientSrc, /return await apiFetch\(resolveApiUrl\(path\), init\);/);
+
+  // Public helpers explicitly call resolveApiUrl
+  assert.match(clientSrc, /resolveApiUrl\(`\/api\/ads\/public\$\{qs\}`\)/);
+  assert.match(clientSrc, /resolveApiUrl\('\/api\/ads\/events'\)/);
+
+  // Dynamic Firebase Auth import keeps Node tests clean while attaching Bearer + device-session headers
+  assert.match(clientSrc, /await import\('\.\.\/firebase'\)/);
+  assert.match(clientSrc, /Authorization: `Bearer \$\{token\}`/);
+  assert.match(clientSrc, /\.\.\.getDeviceSessionHeaders\(user\.uid\)/);
+  assert.match(clientSrc, /checkResponseForDeviceRevocation\(res\.status, data\)/);
+
+  // Every safeApiFetch('/api/admin/...') call must sit directly after getAuthHeaders
+  const adminCalls = clientSrc.match(/safeApiFetch\(\s*['"`]\/api\/admin\//g) || [];
+  assert.ok(adminCalls.length >= 18, `Expected at least 18 admin API calls, got ${adminCalls.length}`);
+  const authHeaderCalls = clientSrc.match(/const headers = await getAuthHeaders\(/g) || [];
+  assert.equal(authHeaderCalls.length, adminCalls.length, 'Every admin safeApiFetch call must pass getAuthHeaders()');
+
+  // Multipart FormData banner upload must NOT force Content-Type: application/json
+  assert.match(
+    clientSrc,
+    /const headers = await getAuthHeaders\(false\);\s*const res = await safeApiFetch\('\/api\/admin\/ads\/upload-banner'/
+  );
+});
+
+test('12. Cloudflare Worker and Express Preview register matching Advertisement API contracts before JSON 404 fallback', () => {
+  const workerSrc = fs.readFileSync(path.resolve('worker/advertisements.ts'), 'utf8');
+  const expressSrc = fs.readFileSync(path.resolve('server/advertisementRoutes.ts'), 'utf8');
+  const serverSrc = fs.readFileSync(path.resolve('server.ts'), 'utf8');
+
+  const requiredRoutes = [
+    ['get', '/api/ads/public'],
+    ['post', '/api/ads/events'],
+    ['post', '/api/admin/ads/upload-banner'],
+    ['get', '/api/admin/ads/overview'],
+    ['get', '/api/admin/ads/analytics'],
+    ['get', '/api/admin/ads'],
+    ['post', '/api/admin/ads'],
+    ['get', '/api/admin/ads/:adId'],
+    ['patch', '/api/admin/ads/:adId'],
+    ['delete', '/api/admin/ads/:adId'],
+    ['post', '/api/admin/ads/:adId/action'],
+    ['post', '/api/admin/ads/:adId/approve'],
+    ['post', '/api/admin/ads/:adId/publish'],
+    ['post', '/api/admin/ads/:adId/pause'],
+    ['post', '/api/admin/ads/:adId/reject'],
+    ['post', '/api/admin/ads/:adId/payment'],
+    ['get', '/api/admin/advertisers'],
+    ['get', '/api/admin/advertisers/:advertiserId'],
+    ['post', '/api/admin/advertisers'],
+    ['patch', '/api/admin/advertisers/:advertiserId'],
+    ['delete', '/api/admin/advertisers/:advertiserId'],
+  ];
+
+  for (const [method, routePath] of requiredRoutes) {
+    const escaped = routePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`app\\.${method}\\(\\s*'${escaped}'`);
+    assert.match(workerSrc, re, `Worker missing ${method.toUpperCase()} ${routePath}`);
+    assert.match(expressSrc, re, `Express Preview missing ${method.toUpperCase()} ${routePath}`);
+  }
+
+  const registerIdx = serverSrc.indexOf('registerExpressAdvertisementRoutes(app);');
+  const notFoundIdx = serverSrc.indexOf("app.all('/api/*'");
+  assert.ok(registerIdx > 0, 'server.ts must call registerExpressAdvertisementRoutes(app)');
+  assert.ok(notFoundIdx > registerIdx, 'Advertisement routes must be registered BEFORE unmatched /api/* JSON 404 handler');
+
+  // Verify ImageKit folder registered in Express server/imagekit.ts and no R2 usage in either backend
+  const expressIk = fs.readFileSync(path.resolve('server/imagekit.ts'), 'utf8');
+  assert.match(expressIk, /'\/eclub4u\/advertisements'/);
+  assert.equal(/\bputPrivateR2Object\b|\bgetR2SignedDownloadUrl\b|\bdeletePrivateR2Object\b/.test(expressSrc), false);
+});
+
+test('13. Express Preview enforces fail-closed Firebase auth, admin check, device-session claim binding, and honest 503 when credentials are absent', () => {
+  const expressSrc = fs.readFileSync(path.resolve('server/advertisementRoutes.ts'), 'utf8');
+  assert.match(expressSrc, /const caller = await verifyBearerRequest\(req\);/);
+  assert.match(expressSrc, /if \(caller\.deviceSessionId\)/);
+  assert.match(expressSrc, /DEVICE_SESSION_MISMATCH/);
+  assert.match(expressSrc, /const membership = await resolveCallerMembership\(caller\);/);
+  assert.match(expressSrc, /if \(!membership\.isAdmin\)/);
+  assert.match(expressSrc, /PREVIEW_CAPABILITY_UNAVAILABLE/);
+  assert.match(expressSrc, /res\.status\(503\)\.json\(/);
+  // Must block advertiser deletion when linked campaigns exist
+  assert.match(expressSrc, /linkedCampaigns\.length > 0/);
+  assert.match(expressSrc, /res\.status\(409\)/);
+});
+
+test('14. parseJsonOrThrow rejects non-JSON HTML and classifies 401/403/404/500/503 responses cleanly', async () => {
+  const okRes = new Response(JSON.stringify({ ok: true, items: [] }), {
+    status: 200,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+  const okData = await parseJsonOrThrow(okRes, 'fallback');
+  assert.equal(okData.ok, true);
+
+  const htmlRes = new Response('<!doctype html><html><body>SPA</body></html>', {
+    status: 200,
+    headers: { 'content-type': 'text/html; charset=utf-8' },
+  });
+  await assert.rejects(() => parseJsonOrThrow(htmlRes, 'fallback'), /not available on this server environment/i);
+
+  const r401 = new Response('{}', { status: 401, headers: { 'content-type': 'application/json' } });
+  await assert.rejects(() => parseJsonOrThrow(r401, 'fallback'), /session has expired|authentication/i);
+
+  const r403 = new Response('{}', { status: 403, headers: { 'content-type': 'application/json' } });
+  await assert.rejects(() => parseJsonOrThrow(r403, 'fallback'), /Administrator access is required/i);
+
+  const r404 = new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
+  await assert.rejects(() => parseJsonOrThrow(r404, 'fallback'), /not found/i);
+
+  const r500 = new Response('{}', { status: 500, headers: { 'content-type': 'application/json' } });
+  await assert.rejects(() => parseJsonOrThrow(r500, 'Server boom'), /Server boom/);
+
+  const r503 = new Response(
+    JSON.stringify({ error: 'FIREBASE_SERVICE_ACCOUNT_JSON is not configured on the Preview server.', code: 'PREVIEW_CAPABILITY_UNAVAILABLE' }),
+    { status: 503, headers: { 'content-type': 'application/json' } }
+  );
+  await assert.rejects(() => parseJsonOrThrow(r503, 'fallback'), /FIREBASE_SERVICE_ACCOUNT_JSON is not configured/);
 });

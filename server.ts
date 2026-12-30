@@ -11,6 +11,7 @@ import {
   verifyBearerRequest,
   type VerifiedFirebaseCaller,
 } from './server/auth.ts';
+import { registerExpressAdvertisementRoutes } from './server/advertisementRoutes.ts';
 import {
   FirestoreError,
   fromFirestoreDoc,
@@ -5784,6 +5785,8 @@ export async function createServerApp(): Promise<express.Express> {
       });
     }
   });
+
+  registerExpressAdvertisementRoutes(app);
 
   app.all('/api/*', (req: Request, res: Response) => {
     res.status(404).json({

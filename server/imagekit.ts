@@ -6,6 +6,7 @@ export type ImageKitTargetFolder =
   | '/eclub4u/lesson-audio'
   | '/eclub4u/payment-proofs'
   | '/eclub4u/writing-attachments'
+  | '/eclub4u/advertisements'
   | '/eclub4u/documents'
   | '/eclub4u/public';
 
@@ -62,6 +63,7 @@ export function getImageKitStatus(): {
     paymentQr: '/eclub4u/payment-qr';
     lessonAudio: '/eclub4u/lesson-audio';
     paymentProofs: '/eclub4u/payment-proofs';
+    advertisements: '/eclub4u/advertisements';
   };
 } {
   const { urlEndpoint, publicKey, privateKey } = readRawImageKitEnv();
@@ -75,6 +77,7 @@ export function getImageKitStatus(): {
       paymentQr: '/eclub4u/payment-qr',
       lessonAudio: '/eclub4u/lesson-audio',
       paymentProofs: '/eclub4u/payment-proofs',
+      advertisements: '/eclub4u/advertisements',
     },
   };
 }
