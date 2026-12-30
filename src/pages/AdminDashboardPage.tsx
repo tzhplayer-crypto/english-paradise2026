@@ -39,6 +39,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { LessonVideoPlayer } from '../components/LessonVideoPlayer';
 import { BrandLogo } from '../components/BrandLogo';
 import { AdminPushNotificationsPanel } from '../components/admin/AdminPushNotificationsPanel';
+import { AdminAdvertisementsPanel } from '../components/admin/AdminAdvertisementsPanel';
 import { AdminStudentDevicesModal } from '../components/admin/AdminStudentDevicesModal';
 import { PaymentAiRetryQueueCard } from '../components/admin/PaymentAiRetryQueueCard';
 import { SectionManagerPanel } from '../components/admin/SectionManagerPanel';
@@ -85,6 +86,7 @@ type AdminTab =
   | 'editor'
   | 'requests'
   | 'announcements'
+  | 'advertisements'
   | 'push'
   | 'lessons'
   | 'writing'
@@ -713,6 +715,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
       adminOnly: true,
     },
     { id: 'announcements', label: t('admin.tab.announcements'), icon: <Megaphone className="w-4 h-4" />, adminOnly: true },
+    { id: 'advertisements', label: t('admin.tab.advertisements'), icon: <Megaphone className="w-4 h-4" />, adminOnly: true },
     { id: 'push', label: t('admin.tab.push'), icon: <Bell className="w-4 h-4" />, adminOnly: true },
     { id: 'lessons', label: t('admin.tab.lessons'), icon: <Database className="w-4 h-4" />, adminOnly: true },
     { id: 'writing', label: `${t('admin.tab.writing')} (${pendingReviews})`, icon: <PenTool className="w-4 h-4" /> },
@@ -2969,6 +2972,11 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
             showToast(`Notification delivered to ${count} recipient record(s).`);
           }}
         />
+      )}
+
+      {/* TAB: ADVERTISEMENT MANAGEMENT */}
+      {tab === 'advertisements' && isAdmin && (
+        <AdminAdvertisementsPanel onToast={showToast} />
       )}
 
       {/* TAB: WEB PUSH NOTIFICATIONS */}

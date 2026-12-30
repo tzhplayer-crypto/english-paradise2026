@@ -16,6 +16,7 @@ import { LearningProgressPanel } from '../components/portal/LearningProgressPane
 import { SavedLessonsPanel } from '../components/portal/SavedLessonsPanel';
 import { NotificationsPanel } from '../components/portal/NotificationsPanel';
 import { StudentProfilePanel } from '../components/portal/StudentProfilePanel';
+import { SponsoredAdSlot } from '../components/ads/SponsoredAdSlot';
 
 type PortalTab = 'progress' | 'saved' | 'notifications' | 'profile';
 
@@ -292,6 +293,9 @@ export function StudentPortalPage({ initialTab }: { initialTab?: PortalTab }) {
           )}
         </section>
       )}
+
+      {/* Sponsored Learning Dashboard Banner (collapses cleanly when no eligible ad exists) */}
+      <SponsoredAdSlot placement="learning_dashboard_banner" maxAds={1} />
 
       {/* Active Student Portal Section */}
       {tab === 'progress' && <LearningProgressPanel />}

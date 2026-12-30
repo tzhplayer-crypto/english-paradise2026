@@ -5785,6 +5785,12 @@ export async function createServerApp(): Promise<express.Express> {
     }
   });
 
+  app.all('/api/*', (req: Request, res: Response) => {
+    res.status(404).json({
+      error: `API route not found on preview server: ${req.method} ${req.path}`,
+    });
+  });
+
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const status = err instanceof HttpError ? err.status : 400;
     const message = err instanceof Error ? err.message : 'Request failed';

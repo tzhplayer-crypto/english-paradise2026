@@ -21,6 +21,7 @@ export interface ImageKitStatus {
     paymentQr: '/eclub4u/payment-qr';
     lessonAudio: '/eclub4u/lesson-audio';
     paymentProofs: '/eclub4u/payment-proofs';
+    advertisements: '/eclub4u/advertisements';
   };
 }
 
@@ -75,6 +76,7 @@ export function getImageKitStatus(env: WorkerEnv): ImageKitStatus {
       paymentQr: '/eclub4u/payment-qr',
       lessonAudio: '/eclub4u/lesson-audio',
       paymentProofs: '/eclub4u/payment-proofs',
+      advertisements: '/eclub4u/advertisements',
     },
   };
 }

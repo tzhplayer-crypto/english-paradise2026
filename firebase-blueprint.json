@@ -561,6 +561,77 @@
         "revokedAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["deviceSessionId", "userId", "deviceName", "deviceType", "browserName", "status", "createdAt", "lastActiveAt"]
+    },
+    "Advertiser": {
+      "title": "Advertiser",
+      "description": "External business or sponsor profile managed solely by administrators (no advertiser login)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "companyName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "contactPerson": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 60 },
+        "email": { "type": "string", "maxLength": 200 },
+        "facebookUrl": { "type": "string", "maxLength": 300 },
+        "telegram": { "type": "string", "maxLength": 160 },
+        "viber": { "type": "string", "maxLength": 160 },
+        "internalNotes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "companyName", "createdAt", "updatedAt"]
+    },
+    "Advertisement": {
+      "title": "Advertisement",
+      "description": "Admin-managed sponsored advertisement campaign with manual payment verification and ImageKit banners",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "advertiserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "advertiserName": { "type": "string", "maxLength": 160 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 500 },
+        "adType": { "type": "string", "enum": ["banner", "promotional_card", "sponsored_notice", "event"] },
+        "desktopBannerUrl": { "type": "string", "maxLength": 1000 },
+        "mobileBannerUrl": { "type": "string", "maxLength": 1000 },
+        "destinationUrl": { "type": "string", "maxLength": 1000 },
+        "placements": { "type": "array", "items": { "type": "string" } },
+        "startAt": { "type": "string", "maxLength": 64 },
+        "endAt": { "type": "string", "maxLength": 64 },
+        "startAtMs": { "type": "number" },
+        "endAtMs": { "type": "number" },
+        "priority": { "type": "number" },
+        "displayOrder": { "type": "number" },
+        "status": { "type": "string", "enum": ["draft", "pending_review", "approved", "scheduled", "active", "paused", "expired", "rejected", "archived"] },
+        "approved": { "type": "boolean" },
+        "agreedPriceMmk": { "type": "number" },
+        "amountPaidMmk": { "type": "number" },
+        "paymentMethod": { "type": "string", "maxLength": 64 },
+        "paymentDate": { "type": "string", "maxLength": 40 },
+        "paymentReference": { "type": "string", "maxLength": 160 },
+        "paymentStatus": { "type": "string", "enum": ["unpaid", "partially_paid", "paid", "refunded"] },
+        "paymentVerified": { "type": "boolean" },
+        "impressionsCount": { "type": "number" },
+        "clicksCount": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "advertiserId", "title", "desktopBannerUrl", "placements", "startAt", "endAt", "status", "paymentStatus", "createdAt", "updatedAt"]
+    },
+    "AdvertisementStat": {
+      "title": "AdvertisementStat",
+      "description": "Compact daily rollup of advertisement impressions and clicks per placement (Asia/Yangon date key)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "adId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "dateKey": { "type": "string", "minLength": 8, "maxLength": 8 },
+        "placement": { "type": "string", "enum": ["homepage_hero", "homepage_promo_card", "learning_dashboard_banner", "sidebar_ad"] },
+        "impressions": { "type": "number" },
+        "clicks": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "adId", "dateKey", "placement", "impressions", "clicks", "updatedAt"]
     }
   },
   "firestore": {
@@ -667,6 +738,18 @@
     "/deviceSessions/{sessionId}": {
       "schema": { "$ref": "#/entities/DeviceSession" },
       "description": "Owner/admin read-only, server-managed device sessions enforcing maximum 2 active devices per account"
+    },
+    "/advertisers/{advertiserId}": {
+      "schema": { "$ref": "#/entities/Advertiser" },
+      "description": "Admin read-only, server-managed business/sponsor profiles for advertising campaigns"
+    },
+    "/advertisements/{adId}": {
+      "schema": { "$ref": "#/entities/Advertisement" },
+      "description": "Admin read-only, server-managed advertisement campaigns; public delivery served via /api/ads/public"
+    },
+    "/advertisementStats/{statId}": {
+      "schema": { "$ref": "#/entities/AdvertisementStat" },
+      "description": "Admin read-only, server-managed daily placement rollup counters for ad impressions and clicks"
     }
   }
 }

@@ -13,6 +13,10 @@ import {
 } from './deviceSessionRoutes.ts';
 import { registerOtpRoutes } from './otpRoutes.ts';
 import {
+  handleScheduledAdvertisementExpirations,
+  registerAdvertisementRoutes,
+} from './advertisements.ts';
+import {
   buildUnexpectedOcrFailureResult,
   handleScheduledPaymentAiRetries,
   hasDurablePaymentProof,
@@ -4922,6 +4926,7 @@ registerOtpRoutes(app);
 registerDeviceSessionRoutes(app);
 registerPushRoutes(app);
 registerWritingTelegramRoutes(app);
+registerAdvertisementRoutes(app);
 
 app.onError((err, c) => errorResponse(c, err, 'Request failed.'));
 app.notFound((c) => c.json({ error: 'API route not found.' }, 404));
@@ -4937,6 +4942,7 @@ export default {
       Promise.allSettled([
         handleScheduledPush(env),
         handleScheduledPaymentAiRetries(env),
+        handleScheduledAdvertisementExpirations(env),
       ])
     );
   },

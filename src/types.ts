@@ -848,3 +848,197 @@ export interface BurmeseContentStore {
   updatedAt?: string;
   updatedBy?: string;
 }
+
+// ── Advertisement Management System ──────────────────────────────────────────
+
+export type AdPlacement =
+  | 'homepage_hero'
+  | 'homepage_promo_card'
+  | 'learning_dashboard_banner'
+  | 'sidebar_ad';
+
+export type AdType = 'banner' | 'promotional_card' | 'sponsored_notice' | 'event';
+
+export type AdStatus =
+  | 'draft'
+  | 'pending_review'
+  | 'approved'
+  | 'scheduled'
+  | 'active'
+  | 'paused'
+  | 'expired'
+  | 'rejected'
+  | 'archived';
+
+export type AdPaymentStatus = 'unpaid' | 'partially_paid' | 'paid' | 'refunded';
+
+export type AdPaymentMethod =
+  | 'kpay'
+  | 'wavepay'
+  | 'cbpay'
+  | 'ayapay'
+  | 'bank_transfer'
+  | 'cash'
+  | 'other';
+
+export type AdTransitionAction =
+  | 'submit_review'
+  | 'approve'
+  | 'reject'
+  | 'schedule'
+  | 'publish'
+  | 'pause'
+  | 'archive'
+  | 'restore'
+  | 'expire';
+
+export interface Advertiser {
+  id: string;
+  companyName: string;
+  contactPerson: string;
+  phone: string;
+  email: string;
+  facebookUrl: string;
+  telegram: string;
+  viber: string;
+  internalNotes: string;
+  createdAt: string;
+  updatedAt: string;
+  createdByUid?: string;
+  createdByEmail?: string;
+  campaignCount?: number;
+  activeCount?: number;
+  totalAgreedMmk?: number;
+  totalPaidMmk?: number;
+  outstandingMmk?: number;
+}
+
+export interface Advertisement {
+  id: string;
+  advertiserId: string;
+  advertiserName: string;
+  title: string;
+  description: string;
+  adType: AdType;
+  desktopBannerUrl: string;
+  desktopBannerFileId: string;
+  desktopBannerFilePath: string;
+  desktopBannerWidth: number;
+  desktopBannerHeight: number;
+  mobileBannerUrl: string;
+  mobileBannerFileId: string;
+  mobileBannerFilePath: string;
+  mobileBannerWidth: number;
+  mobileBannerHeight: number;
+  destinationUrl: string;
+  placements: AdPlacement[];
+  startAt: string;
+  endAt: string;
+  startAtMs: number;
+  endAtMs: number;
+  priority: number;
+  displayOrder: number;
+  status: AdStatus;
+  approved: boolean;
+  approvedAt: string;
+  approvedByUid: string;
+  approvedByEmail: string;
+  rejectionReason: string;
+  previousStatus: AdStatus | '';
+  agreedPriceMmk: number;
+  amountPaidMmk: number;
+  paymentMethod: AdPaymentMethod | '';
+  paymentDate: string;
+  paymentReference: string;
+  paymentStatus: AdPaymentStatus;
+  paymentVerified: boolean;
+  paymentVerifiedAt: string;
+  paymentVerifiedByUid: string;
+  paymentVerifiedByEmail: string;
+  internalNotes: string;
+  impressionsCount: number;
+  clicksCount: number;
+  createdAt: string;
+  updatedAt: string;
+  createdByUid: string;
+  createdByEmail: string;
+}
+
+export interface PublicAdvertisement {
+  id: string;
+  title: string;
+  description: string;
+  adType: AdType;
+  sponsorName: string;
+  desktopBannerUrl: string;
+  mobileBannerUrl: string;
+  desktopBannerWidth: number;
+  desktopBannerHeight: number;
+  mobileBannerWidth: number;
+  mobileBannerHeight: number;
+  destinationUrl: string;
+  placements: AdPlacement[];
+  priority: number;
+  displayOrder: number;
+  startAt: string;
+  endAt: string;
+}
+
+export interface AdOverviewMetrics {
+  totalCampaigns: number;
+  activeAds: number;
+  pendingReview: number;
+  scheduledAds: number;
+  expiredCampaigns: number;
+  totalAdvertisers: number;
+  totalAgreedMmk: number;
+  totalRevenueMmk: number;
+  outstandingMmk: number;
+  totalImpressions: number;
+  totalClicks: number;
+  ctr: number;
+}
+
+export interface AdPlacementStatRow {
+  placement: AdPlacement;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+}
+
+export interface AdCampaignStatRow {
+  adId: string;
+  title: string;
+  advertiserName: string;
+  status: AdStatus;
+  startAt: string;
+  endAt: string;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+}
+
+export interface AdDailyStatRow {
+  dateKey: string;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+}
+
+export interface AdAnalyticsReport {
+  totalImpressions: number;
+  totalClicks: number;
+  ctr: number;
+  byPlacement: AdPlacementStatRow[];
+  byCampaign: AdCampaignStatRow[];
+  daily: AdDailyStatRow[];
+}
+
+export interface AdOverlapConflict {
+  adId: string;
+  title: string;
+  placements: AdPlacement[];
+  startAt: string;
+  endAt: string;
+}
+

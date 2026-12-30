@@ -97,8 +97,8 @@ export function AdminPushNotificationsPanel({
         fetchAdminPushStatus(),
         fetchAdminPushCampaigns(),
       ]);
-      setStatus(statusRes);
-      setCampaigns(listRes);
+      setStatus(statusRes || null);
+      setCampaigns(Array.isArray(listRes) ? listRes : []);
     } catch (err) {
       onToast(
         err instanceof Error ? err.message : 'Unable to load Web Push management data.',
@@ -337,7 +337,7 @@ export function AdminPushNotificationsPanel({
                 <span>
                   {loading
                     ? t('admin.push.checking')
-                    : status && status.missingSecrets.length === 0 && (status.invalidConfig?.length || 0) > 0
+                    : status && (status.missingSecrets?.length || 0) === 0 && (status.invalidConfig?.length || 0) > 0
                       ? t('admin.push.configInvalid')
                       : t('admin.push.secretsRequired')}
                 </span>
@@ -395,7 +395,7 @@ export function AdminPushNotificationsPanel({
           <div className="font-semibold text-sm flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
-              {status.missingSecrets.length > 0
+              {(status.missingSecrets?.length || 0) > 0
                 ? `Missing Cloudflare Worker Secrets: ${status.missingSecrets.join(', ')}`
                 : 'Invalid Web Push Server Configuration'}
             </span>
@@ -410,11 +410,13 @@ export function AdminPushNotificationsPanel({
           {!status.invalidConfig?.length && status.reason && (
             <div className="font-medium">{status.reason}</div>
           )}
-          <ol className="list-decimal list-inside space-y-1 leading-relaxed">
-            {status.setupInstructions.map((step) => (
-              <li key={step}>{step}</li>
-            ))}
-          </ol>
+          {(status.setupInstructions?.length || 0) > 0 && (
+            <ol className="list-decimal list-inside space-y-1 leading-relaxed">
+              {status.setupInstructions.map((step) => (
+                <li key={step}>{step}</li>
+              ))}
+            </ol>
+          )}
         </div>
       )}
 

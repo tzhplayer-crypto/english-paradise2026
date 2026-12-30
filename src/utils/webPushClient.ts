@@ -236,10 +236,19 @@ async function getAuthHeaders(): Promise<Record<string, string>> {
 }
 
 async function parseJsonOrThrow<T>(res: Response, fallbackMsg: string): Promise<T> {
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string; code?: string };
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const isJson = contentType.includes('application/json');
+  const data = isJson
+    ? ((await res.json().catch(() => ({}))) as T & { error?: string; code?: string })
+    : ({} as T & { error?: string; code?: string });
   if (!res.ok) {
     checkResponseForDeviceRevocation(res.status, data);
     throw new Error(data?.error || fallbackMsg);
+  }
+  if (!isJson) {
+    throw new Error(
+      'Web Push API is not available on this server environment. Deploy the Cloudflare API Worker to manage push notifications.'
+    );
   }
   return data;
 }
@@ -477,17 +486,34 @@ export async function saveUserPushPreferences(payload: {
 export async function fetchAdminPushStatus(): Promise<AdminPushStatus> {
   const headers = await getAuthHeaders();
   const res = await apiFetch(resolveApiUrl('/api/admin/push/status'), { headers });
-  return parseJsonOrThrow<AdminPushStatus>(res, 'Unable to load Web Push status.');
+  const data = await parseJsonOrThrow<Partial<AdminPushStatus>>(
+    res,
+    'Unable to load Web Push status.'
+  );
+  return {
+    configured: Boolean(data.configured),
+    missingSecrets: Array.isArray(data.missingSecrets) ? data.missingSecrets : [],
+    invalidConfig: Array.isArray(data.invalidConfig) ? data.invalidConfig : [],
+    reason: typeof data.reason === 'string' ? data.reason : undefined,
+    vapidPublicKeyConfigured: Boolean(data.vapidPublicKeyConfigured),
+    vapidPrivateKeyConfigured: Boolean(data.vapidPrivateKeyConfigured),
+    vapidSubjectConfigured: Boolean(data.vapidSubjectConfigured),
+    cronServiceAccountConfigured: Boolean(data.cronServiceAccountConfigured),
+    activeSubscriptions: Number(data.activeSubscriptions || 0),
+    totalSubscriptions: Number(data.totalSubscriptions || 0),
+    uniqueSubscribers: Number(data.uniqueSubscribers || 0),
+    setupInstructions: Array.isArray(data.setupInstructions) ? data.setupInstructions : [],
+  };
 }
 
 export async function fetchAdminPushCampaigns(): Promise<PushCampaign[]> {
   const headers = await getAuthHeaders();
   const res = await apiFetch(resolveApiUrl('/api/admin/push/campaigns'), { headers });
-  const data = await parseJsonOrThrow<{ campaigns: PushCampaign[] }>(
+  const data = await parseJsonOrThrow<{ campaigns?: PushCampaign[] }>(
     res,
     'Unable to load push campaigns.'
   );
-  return data.campaigns || [];
+  return Array.isArray(data.campaigns) ? data.campaigns : [];
 }
 
 export interface SavePushCampaignInput {
