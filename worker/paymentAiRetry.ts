@@ -36,7 +36,16 @@ import {
 } from './paymentOcr.ts';
 import { buildMembershipDecisionWrites } from '../server/membershipDecision.ts';
 import { DEFAULT_MEMBERSHIP_PLANS } from '../src/data/defaultSeed.ts';
-import type { MembershipPlan, MembershipSubscription, UserProfile } from '../src/types.ts';
+import type {
+  MembershipPlan,
+  MembershipSubscription,
+  SiteSettings,
+  UserProfile,
+} from '../src/types.ts';
+import {
+  normalizePaymentMethodId,
+  resolvePaymentMethodsMap,
+} from '../src/utils/paymentMethods.ts';
 
 export type PaymentAiRetryStatus =
   | 'waiting_retry'
@@ -1053,11 +1062,21 @@ export async function processPaymentAiRetryJob(
 
     let ocrResult: PaymentOcrResult;
     try {
+      const selectedMethodId = normalizePaymentMethodId(subDoc.paymentMethod);
+      const retrySiteSettings = selectedMethodId
+        ? await fsGetDoc<SiteSettings>(env, 'siteSettings', 'global', token).catch(() => null)
+        : null;
+      const providerCfg = selectedMethodId
+        ? resolvePaymentMethodsMap(retrySiteSettings?.paymentConfig)[selectedMethodId]
+        : null;
       ocrResult = await verifyPaymentScreenshotWithGemini(env, {
         imageBytes: downloaded.bytes,
         mimeType,
         expectedAmount: Number(subDoc.amount || 0),
         expectedCurrency: subDoc.currency || 'MMK',
+        selectedPaymentMethod: selectedMethodId,
+        expectedReceiverName: providerCfg?.accountName || undefined,
+        expectedReceiverPhone: providerCfg?.accountNumber || undefined,
       });
     } catch (unexpectedErr) {
       ocrResult = buildUnexpectedOcrFailureResult(unexpectedErr, secrets);

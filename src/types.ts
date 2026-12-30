@@ -1,3 +1,11 @@
+import type {
+  PaymentMethodConfig,
+  PaymentMethodId,
+  PaymentMethodsMap,
+} from './utils/paymentMethods.ts';
+
+export type { PaymentMethodConfig, PaymentMethodId, PaymentMethodsMap };
+
 export type UserRole = 'student' | 'teacher' | 'admin';
 export type MembershipTier = 'free' | 'lifetime' | 'plus' | 'pro';
 export type MembershipStatus = 'inactive' | 'pending' | 'approved' | 'rejected';
@@ -379,6 +387,7 @@ export interface PaymentConfig {
   accountHolderName: string;
   qrImageUrl?: string;
   instructions: string;
+  methods?: PaymentMethodsMap;
 }
 
 export interface MembershipPlan {

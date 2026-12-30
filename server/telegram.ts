@@ -100,6 +100,13 @@ export function buildPaymentTelegramCaption(
   const paymentDate =
     cleanCaptionField(params.paymentDate, 40) || formatSubmissionDate(params.submittedAt);
 
+  const paymentMethodRaw = cleanCaptionField(params.paymentMethod, 120);
+  const paymentMethodDisplay = paymentMethodRaw
+    ? ({ kbzpay: 'KBZPay', wavepay: 'WavePay', ayapay: 'AYA Pay' }[
+        paymentMethodRaw.toLowerCase()
+      ] || paymentMethodRaw)
+    : '';
+
   const lines: string[] = [
     'New Payment Slip! ✅',
     '',
@@ -111,6 +118,7 @@ export function buildPaymentTelegramCaption(
     '',
     'Plan:',
     planName,
+    ...(paymentMethodDisplay ? ['', 'Payment Method:', paymentMethodDisplay] : []),
     '',
     'Date:',
     paymentDate,

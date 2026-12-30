@@ -218,10 +218,66 @@ function toFirestoreDoc(collection, docId, obj) {
   };
 }
 
+function toEnabledPaymentSiteSettingsDoc() {
+  return {
+    name: `projects/${TEST_PROJECT_ID}/databases/${TEST_DB_ID}/documents/siteSettings/global`,
+    fields: {
+      id: { stringValue: 'global' },
+      paymentConfig: {
+        mapValue: {
+          fields: {
+            methods: {
+              mapValue: {
+                fields: {
+                  kbzpay: {
+                    mapValue: {
+                      fields: {
+                        enabled: { booleanValue: true },
+                        accountName: { stringValue: 'English Paradise' },
+                        accountNumber: { stringValue: '09123456789' },
+                        qrImageUrl: { stringValue: '' },
+                        instructions: { stringValue: '' },
+                      },
+                    },
+                  },
+                  wavepay: {
+                    mapValue: {
+                      fields: {
+                        enabled: { booleanValue: false },
+                        accountName: { stringValue: '' },
+                        accountNumber: { stringValue: '' },
+                        qrImageUrl: { stringValue: '' },
+                        instructions: { stringValue: '' },
+                      },
+                    },
+                  },
+                  ayapay: {
+                    mapValue: {
+                      fields: {
+                        enabled: { booleanValue: false },
+                        accountName: { stringValue: '' },
+                        accountNumber: { stringValue: '' },
+                        qrImageUrl: { stringValue: '' },
+                        instructions: { stringValue: '' },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    updateTime: '2026-12-26T00:00:00.000Z',
+  };
+}
+
 function makeFormData({
   fullName = 'Spoofed Client Name',
   email = 'spoofed@evil.example',
   planId = 'plan_lifetime',
+  paymentMethod = 'kbzpay',
   transactionId = '',
   idempotencyKey = 'idem_test_key_123456',
   includePaymentDate = false,
@@ -231,6 +287,7 @@ function makeFormData({
   if (fullName !== null) fd.append('fullName', fullName);
   if (email !== null) fd.append('email', email);
   if (planId !== null) fd.append('planId', planId);
+  if (paymentMethod !== null) fd.append('paymentMethod', paymentMethod);
   if (transactionId) fd.append('transactionId', transactionId);
   if (idempotencyKey) fd.append('idempotencyKey', idempotencyKey);
   if (includePaymentDate) fd.append('paymentDate', paymentDate);
@@ -363,6 +420,9 @@ test('Worker POST /api/payments/submit: succeeds without paymentDate, ignores sp
         })
       );
     }
+    if (url.includes('/documents/siteSettings/global')) {
+      return Response.json(toEnabledPaymentSiteSettingsDoc());
+    }
     if (url.includes('/documents:runQuery')) {
       return Response.json([]);
     }
@@ -473,6 +533,9 @@ test('Worker POST /api/payments/submit: rejects duplicate submitted transactionI
         })
       );
     }
+    if (url.includes('/documents/siteSettings/global')) {
+      return Response.json(toEnabledPaymentSiteSettingsDoc());
+    }
     if (url.includes('/documents:runQuery')) {
       return Response.json([
         {
@@ -542,6 +605,7 @@ test('Worker POST /api/payments/submit: duplicate OCR transactionId stays pendin
               parts: [
                 {
                   text: JSON.stringify({
+                    detectedProvider: 'kbzpay',
                     receiverName: 'English Paradise',
                     receiverPhone: '09123456789',
                     amount: 10000,
@@ -580,6 +644,9 @@ test('Worker POST /api/payments/submit: duplicate OCR transactionId stays pendin
           isPublished: true,
         })
       );
+    }
+    if (url.includes('/documents/siteSettings/global')) {
+      return Response.json(toEnabledPaymentSiteSettingsDoc());
     }
     if (url.includes('/documents/membershipSubscriptions/') && (!init.method || init.method === 'GET')) {
       if (latestSubDoc) return Response.json(latestSubDoc);

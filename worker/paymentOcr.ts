@@ -1,4 +1,5 @@
 import type { WorkerEnv } from './types.ts';
+import type { PaymentMethodId } from '../src/utils/paymentMethods.ts';
 import {
   resolveGeminiOcrModel,
   verifyPaymentScreenshotCore,
@@ -20,6 +21,7 @@ export {
   type PaymentDateValidation,
   type PaymentDateValidationStatus,
   type PaymentOcrConfidence,
+  type PaymentOcrDetectedProvider,
   type PaymentOcrResult,
   type PhoneMatchMode,
 } from './paymentOcrCore.ts';
@@ -49,14 +51,20 @@ export async function verifyPaymentScreenshotWithGemini(
     mimeType: string;
     expectedAmount: number;
     expectedCurrency?: string;
+    selectedPaymentMethod?: PaymentMethodId | null;
+    expectedReceiverName?: string;
+    expectedReceiverPhone?: string;
     now?: Date;
   }
 ): Promise<PaymentOcrResult> {
   return verifyPaymentScreenshotCore(
     {
       apiKey: (env.GEMINI_API_KEY || '').trim(),
-      expectedReceiverName: env.CFO_EXPECTED_RECEIVER_NAME || '',
-      expectedReceiverPhone: env.CFO_EXPECTED_RECEIVER_PHONE || '',
+      expectedReceiverName:
+        (input.expectedReceiverName || '').trim() || env.CFO_EXPECTED_RECEIVER_NAME || '',
+      expectedReceiverPhone:
+        (input.expectedReceiverPhone || '').trim() || env.CFO_EXPECTED_RECEIVER_PHONE || '',
+      selectedPaymentMethod: input.selectedPaymentMethod ?? null,
       model: getGeminiOcrModel(env),
     },
     input

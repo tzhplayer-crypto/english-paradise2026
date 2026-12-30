@@ -368,7 +368,10 @@
         "contactPhone": { "type": "string", "maxLength": 60 },
         "contactAddress": { "type": "string", "maxLength": 240 },
         "navItems": { "type": "array" },
-        "paymentConfig": { "type": "object" },
+        "paymentConfig": {
+          "type": "object",
+          "description": "Contains optional legacy single-method fields plus methods map keyed by kbzpay, wavepay, and ayapay (each with enabled, qrImageUrl, optional qrImageFileId, accountName, accountNumber, instructions)."
+        },
         "themeConfig": { "type": "object" },
         "isPublic": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }

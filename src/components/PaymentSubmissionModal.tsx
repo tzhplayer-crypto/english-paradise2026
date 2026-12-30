@@ -24,6 +24,14 @@ import {
 import { BRAND_NAME } from '../constants/branding';
 import { BrandLogo } from './BrandLogo';
 import { sanitizeDisplayUrl, validatePaymentScreenshotFile } from '../utils/mediaUpload';
+import { apiFetch, resolveApiUrl } from '../utils/apiClient';
+import {
+  PAYMENT_METHOD_META,
+  getEnabledPaymentMethods,
+  getPaymentMethodLabel,
+  type PaymentMethodId,
+  type PublicPaymentMethodItem,
+} from '../utils/paymentMethods';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -88,6 +96,7 @@ export function PaymentSubmissionModal() {
     email: string;
     fullName: string;
     planName: string;
+    paymentMethodLabel?: string;
     priceDisplay: string;
     subtitleDisplay: string;
     screenshotFilename: string;
@@ -97,6 +106,8 @@ export function PaymentSubmissionModal() {
     missingEnvVars?: string[];
     setupSteps?: string[];
   } | null>(null);
+  const [selectedMethodId, setSelectedMethodId] = useState<PaymentMethodId | ''>('');
+  const [remoteMethods, setRemoteMethods] = useState<PublicPaymentMethodItem[] | null>(null);
   const [copiedAccount, setCopiedAccount] = useState(false);
   const [qrImgBroken, setQrImgBroken] = useState(false);
 
@@ -129,6 +140,7 @@ export function PaymentSubmissionModal() {
 
     if (!paymentModalOpen) {
       wasModalOpenRef.current = false;
+      setRemoteMethods(null);
       return;
     }
 
@@ -140,6 +152,7 @@ export function PaymentSubmissionModal() {
       setUploadError('');
       setSubmitStage('idle');
       setQrImgBroken(false);
+      setCopiedAccount(false);
     }
   }, [
     paymentModalOpen,
@@ -147,6 +160,53 @@ export function PaymentSubmissionModal() {
     firebaseUser?.uid,
     lifetimePlan.id,
   ]);
+
+  useEffect(() => {
+    setRemoteMethods(null);
+  }, [siteSettings.paymentConfig?.methods]);
+
+  useEffect(() => {
+    if (!paymentModalOpen) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiFetch(resolveApiUrl('/api/payments/methods'), {
+          method: 'GET',
+        });
+        if (!res.ok) return;
+        const data = (await res.json().catch(() => null)) as {
+          methods?: PublicPaymentMethodItem[];
+        } | null;
+        if (!cancelled && Array.isArray(data?.methods)) {
+          setRemoteMethods(data.methods);
+        }
+      } catch {
+        // Fallback smoothly to reactive siteSettings.paymentConfig
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [paymentModalOpen]);
+
+  const enabledMethodsList: PublicPaymentMethodItem[] =
+    remoteMethods !== null
+      ? remoteMethods
+      : getEnabledPaymentMethods(siteSettings.paymentConfig);
+
+  useEffect(() => {
+    if (!paymentModalOpen) return;
+    if (enabledMethodsList.length === 0) {
+      if (selectedMethodId !== '') setSelectedMethodId('');
+      return;
+    }
+    const stillValid = enabledMethodsList.some((m) => m.id === selectedMethodId);
+    if (!stillValid) {
+      setSelectedMethodId(enabledMethodsList[0].id);
+      setQrImgBroken(false);
+      setCopiedAccount(false);
+    }
+  }, [paymentModalOpen, enabledMethodsList, selectedMethodId]);
 
   useEffect(() => {
     if (submitError) {
@@ -199,15 +259,14 @@ export function PaymentSubmissionModal() {
     ''
   ).trim();
 
-  const paymentCfg = siteSettings.paymentConfig;
-  const methodName = (paymentCfg?.methodName || '').trim();
-  const accountNumber = (paymentCfg?.accountNumber || '').trim();
-  const accountHolderName = (paymentCfg?.accountHolderName || '').trim();
-  const qrUrl = sanitizeDisplayUrl(paymentCfg?.qrImageUrl);
-  const instructions = (paymentCfg?.instructions || '').trim();
-  const hasConfiguredPayment = Boolean(
-    methodName || accountNumber || accountHolderName || qrUrl || instructions
-  );
+  const activeMethod =
+    enabledMethodsList.find((m) => m.id === selectedMethodId) || null;
+  const hasEnabledMethods = enabledMethodsList.length > 0;
+  const methodName = activeMethod ? activeMethod.label : '';
+  const accountNumber = activeMethod ? (activeMethod.accountNumber || '').trim() : '';
+  const accountHolderName = activeMethod ? (activeMethod.accountName || '').trim() : '';
+  const qrUrl = activeMethod ? sanitizeDisplayUrl(activeMethod.qrImageUrl) : '';
+  const instructions = activeMethod ? (activeMethod.instructions || '').trim() : '';
 
   const pendingRequest = myPurchaseRequests.find((r) => r.status === 'pending_verification');
   const latestRejected = myPurchaseRequests.find((r) => r.status === 'rejected');
@@ -394,6 +453,12 @@ export function PaymentSubmissionModal() {
       setSubmitError(missingAccountMessage);
       return;
     }
+    if (!activeMethod) {
+      setSubmitError(
+        hasEnabledMethods ? t('payment.errSelectMethod') : t('payment.noMethodsEnabledDesc')
+      );
+      return;
+    }
     if (!screenshotFile) {
       setSubmitError(t('payment.errScreenshot'));
       return;
@@ -413,7 +478,7 @@ export function PaymentSubmissionModal() {
         fullName: accountName,
         email: accountEmail,
         screenshotFile: selectedFile,
-        paymentMethod: methodName || undefined,
+        paymentMethod: activeMethod.id,
         preferredLanguage: language,
         idempotencyKey: idempotencyKeyRef.current,
         onProgress: (stage) => setSubmitStage(stage),
@@ -431,6 +496,7 @@ export function PaymentSubmissionModal() {
         email: accountEmail,
         fullName: accountName,
         planName: localizedPlanName,
+        paymentMethodLabel: getPaymentMethodLabel(activeMethod.id),
         priceDisplay,
         subtitleDisplay: subtitleAndDuration,
         screenshotFilename: selectedFile.name,
@@ -803,6 +869,16 @@ export function PaymentSubmissionModal() {
                     {submittedRecord.subtitleDisplay ? ` · ${submittedRecord.subtitleDisplay}` : ''})
                   </span>
                 </div>
+                {submittedRecord.paymentMethodLabel && (
+                  <div className="flex flex-wrap justify-between gap-2">
+                    <span className={`text-[var(--theme-text-secondary)] ${myTextClass}`}>
+                      {t('payment.paymentMethod')}
+                    </span>
+                    <span className="font-semibold text-[var(--theme-text-primary)]">
+                      {submittedRecord.paymentMethodLabel}
+                    </span>
+                  </div>
+                )}
                 <div className="flex flex-wrap justify-between gap-2">
                   <span className={`text-[var(--theme-text-secondary)] ${myTextClass}`}>
                     {t('payment.receiptEmail')}
@@ -890,41 +966,114 @@ export function PaymentSubmissionModal() {
                   {t('payment.officialInstructions')}
                 </h3>
 
-                {!hasConfiguredPayment ? (
-                  <div className="p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/45 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-950 dark:text-amber-100 leading-relaxed space-y-1.5">
+                {!hasEnabledMethods ? (
+                  <div
+                    data-testid="payment-no-methods-notice"
+                    className="p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/45 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-950 dark:text-amber-100 leading-relaxed space-y-1.5"
+                  >
                     <div className={`font-semibold flex items-center gap-1.5 ${myTextClass}`}>
                       <AlertCircle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
-                      <span>{t('payment.notConfiguredTitle')}</span>
+                      <span>{t('payment.noMethodsEnabledTitle')}</span>
                     </div>
-                    <p className={myTextClass}>{t('payment.notConfiguredDesc')}</p>
+                    <p className={myTextClass}>{t('payment.noMethodsEnabledDesc')}</p>
                   </div>
                 ) : (
-                  <div className="space-y-3.5">
-                    {qrUrl && !qrImgBroken ? (
-                      <div className="space-y-2 text-center" data-testid="payment-qr-section">
+                  <div className="space-y-4">
+                    {/* Enabled-Only Payment Method Selector */}
+                    <div className="space-y-2">
+                      <div className="space-y-0.5">
                         <div className={`text-[11px] font-semibold text-[var(--theme-text-secondary)] uppercase tracking-wider ${myTextClass}`}>
-                          {t('payment.qrCodeLabel')}
+                          {t('payment.selectMethodLabel')}
                         </div>
-                        <div className="w-full max-w-[360px] sm:max-w-[420px] mx-auto bg-white border border-[var(--theme-border)] rounded-xl p-2 shadow-xs flex justify-center overflow-hidden">
-                          <img
-                            src={qrUrl}
-                            alt="Official payment QR code"
-                            referrerPolicy="no-referrer"
-                            onError={() => setQrImgBroken(true)}
-                            className="w-full h-auto max-h-[420px] sm:max-h-[460px] object-contain rounded-lg"
-                          />
-                        </div>
+                        <p className={`text-[11px] text-[var(--theme-text-secondary)] ${myTextClass}`}>
+                          {t('payment.selectMethodHint')}
+                        </p>
                       </div>
-                    ) : (
-                      <div className={`p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-900 dark:text-amber-100 ${myTextClass}`}>
-                        {t('payment.qrMissingNotice')}
+                      <div
+                        data-testid="payment-method-selector"
+                        role="group"
+                        aria-label={t('payment.selectMethodLabel')}
+                        className={`grid gap-2 ${
+                          enabledMethodsList.length === 1
+                            ? 'grid-cols-1'
+                            : enabledMethodsList.length === 2
+                              ? 'grid-cols-2'
+                              : 'grid-cols-1 sm:grid-cols-3'
+                        }`}
+                      >
+                        {enabledMethodsList.map((method) => {
+                          const meta = PAYMENT_METHOD_META[method.id];
+                          const isSelected = activeMethod?.id === method.id;
+                          return (
+                            <button
+                              key={method.id}
+                              type="button"
+                              data-testid={`payment-method-option-${method.id}`}
+                              aria-pressed={isSelected}
+                              onClick={() => {
+                                if (selectedMethodId !== method.id) {
+                                  setSelectedMethodId(method.id);
+                                  setQrImgBroken(false);
+                                  setCopiedAccount(false);
+                                  setSubmitError('');
+                                }
+                              }}
+                              className={`min-h-[48px] px-3 py-2.5 rounded-xl border text-left transition-all flex items-center justify-between gap-2 ${
+                                isSelected
+                                  ? `${meta.selectedBorderClass} ${meta.selectedBgClass} text-[var(--theme-text-primary)]`
+                                  : 'border-[var(--theme-border)] bg-[var(--theme-card-bg)] text-[var(--theme-text-primary)] hover:bg-[var(--theme-hover-bg)]'
+                              }`}
+                            >
+                              <span className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wide shrink-0 ${meta.badgeBgClass} ${meta.badgeTextClass}`}
+                                >
+                                  {meta.shortLabel}
+                                </span>
+                                <span className="text-xs sm:text-sm font-semibold truncate">
+                                  {method.label}
+                                </span>
+                              </span>
+                              {isSelected && (
+                                <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                              )}
+                            </button>
+                          );
+                        })}
                       </div>
-                    )}
+                    </div>
 
-                    {(methodName || accountHolderName || accountNumber) && (
-                      <div className="space-y-2.5 pt-2 border-t border-[var(--theme-border)] text-xs sm:text-sm">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                          {methodName && (
+                    {/* Selected Provider Details Only */}
+                    {activeMethod && (
+                      <div
+                        key={activeMethod.id}
+                        data-testid={`payment-method-details-${activeMethod.id}`}
+                        className="space-y-3.5 pt-2 border-t border-[var(--theme-border)]"
+                      >
+                        {qrUrl && !qrImgBroken ? (
+                          <div className="space-y-2 text-center" data-testid="payment-qr-section">
+                            <div className={`text-[11px] font-semibold text-[var(--theme-text-secondary)] uppercase tracking-wider ${myTextClass}`}>
+                              {activeMethod.label} · {t('payment.qrCodeLabel')}
+                            </div>
+                            <div className="w-full max-w-[360px] sm:max-w-[420px] mx-auto bg-white border border-[var(--theme-border)] rounded-xl p-2 shadow-xs flex justify-center overflow-hidden">
+                              <img
+                                key={qrUrl}
+                                src={qrUrl}
+                                alt={`${activeMethod.label} QR code`}
+                                referrerPolicy="no-referrer"
+                                onError={() => setQrImgBroken(true)}
+                                className="w-full h-auto max-h-[420px] sm:max-h-[460px] object-contain rounded-lg"
+                              />
+                            </div>
+                          </div>
+                        ) : (
+                          <div className={`p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-900 dark:text-amber-100 ${myTextClass}`}>
+                            {t('payment.qrMissingNotice')}
+                          </div>
+                        )}
+
+                        <div className="space-y-2.5 pt-2 border-t border-[var(--theme-border)] text-xs sm:text-sm">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                             <div>
                               <div className={`text-[11px] font-semibold text-[var(--theme-text-secondary)] uppercase tracking-wider ${myTextClass}`}>
                                 {t('payment.paymentMethod')}
@@ -933,59 +1082,59 @@ export function PaymentSubmissionModal() {
                                 {methodName}
                               </div>
                             </div>
-                          )}
-                          {accountHolderName && (
+                            {accountHolderName && (
+                              <div>
+                                <div className={`text-[11px] font-semibold text-[var(--theme-text-secondary)] uppercase tracking-wider ${myTextClass}`}>
+                                  {t('payment.accountHolder')}
+                                </div>
+                                <div className="font-semibold text-[var(--theme-text-primary)] mt-0.5 break-words">
+                                  {accountHolderName}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+
+                          {accountNumber && (
                             <div>
                               <div className={`text-[11px] font-semibold text-[var(--theme-text-secondary)] uppercase tracking-wider ${myTextClass}`}>
-                                {t('payment.accountHolder')}
+                                {t('payment.accountNumber')}
                               </div>
-                              <div className="font-semibold text-[var(--theme-text-primary)] mt-0.5 break-words">
-                                {accountHolderName}
+                              <div className="mt-1 flex items-center justify-between gap-2 p-2.5 rounded-lg bg-[var(--theme-card-bg)] border border-[var(--theme-border)]">
+                                <span className="font-mono-tabular font-semibold text-[var(--theme-text-primary)] break-all">
+                                  {accountNumber}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={handleCopyAccount}
+                                  className="min-h-[36px] px-2.5 py-1 rounded-md bg-[var(--theme-hover-bg)] text-xs font-semibold text-[var(--theme-text-primary)] inline-flex items-center gap-1 shrink-0"
+                                >
+                                  {copiedAccount ? (
+                                    <>
+                                      <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
+                                      <span className={myTextClass}>{t('payment.copied')}</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3.5 h-3.5" />
+                                      <span className={myTextClass}>{t('payment.copyAccount')}</span>
+                                    </>
+                                  )}
+                                </button>
                               </div>
                             </div>
                           )}
                         </div>
 
-                        {accountNumber && (
-                          <div>
-                            <div className={`text-[11px] font-semibold text-[var(--theme-text-secondary)] uppercase tracking-wider ${myTextClass}`}>
-                              {t('payment.accountNumber')}
+                        {instructions && (
+                          <div className="pt-2 border-t border-[var(--theme-border)]">
+                            <div className={`text-[11px] font-semibold text-[var(--theme-text-secondary)] uppercase tracking-wider mb-1 ${myTextClass}`}>
+                              {t('payment.transferSteps')}
                             </div>
-                            <div className="mt-1 flex items-center justify-between gap-2 p-2.5 rounded-lg bg-[var(--theme-card-bg)] border border-[var(--theme-border)]">
-                              <span className="font-mono-tabular font-semibold text-[var(--theme-text-primary)] break-all">
-                                {accountNumber}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={handleCopyAccount}
-                                className="min-h-[36px] px-2.5 py-1 rounded-md bg-[var(--theme-hover-bg)] text-xs font-semibold text-[var(--theme-text-primary)] inline-flex items-center gap-1 shrink-0"
-                              >
-                                {copiedAccount ? (
-                                  <>
-                                    <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
-                                    <span className={myTextClass}>{t('payment.copied')}</span>
-                                  </>
-                                ) : (
-                                  <>
-                                    <Copy className="w-3.5 h-3.5" />
-                                    <span className={myTextClass}>{t('payment.copyAccount')}</span>
-                                  </>
-                                )}
-                              </button>
-                            </div>
+                            <p className="text-xs text-[var(--theme-text-secondary)] leading-relaxed whitespace-pre-line break-words myanmar-input">
+                              {instructions}
+                            </p>
                           </div>
                         )}
-                      </div>
-                    )}
-
-                    {instructions && (
-                      <div className="pt-2 border-t border-[var(--theme-border)]">
-                        <div className={`text-[11px] font-semibold text-[var(--theme-text-secondary)] uppercase tracking-wider mb-1 ${myTextClass}`}>
-                          {t('payment.transferSteps')}
-                        </div>
-                        <p className="text-xs text-[var(--theme-text-secondary)] leading-relaxed whitespace-pre-line break-words myanmar-input">
-                          {instructions}
-                        </p>
                       </div>
                     )}
                   </div>
@@ -1161,6 +1310,7 @@ export function PaymentSubmissionModal() {
                     submitting ||
                     !firebaseUser ||
                     !hasCompleteAccount ||
+                    !activeMethod ||
                     membershipStatus === 'pending' ||
                     hasPermanentLifetime
                   }

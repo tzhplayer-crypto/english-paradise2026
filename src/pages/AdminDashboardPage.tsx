@@ -50,11 +50,21 @@ import { ALL_SKILL_MODULES, GENERATED_IMAGES } from '../data/defaultSeed';
 import {
   sanitizeDisplayUrl,
   uploadImageAsset,
-  uploadPaymentQrAsset,
+  uploadPaymentMethodQrAsset,
   uploadScopedFile,
+  validatePaymentQrFile,
   validatePaymentScreenshotFile,
   type UploadScope,
 } from '../utils/mediaUpload';
+import {
+  PAYMENT_METHOD_IDS,
+  PAYMENT_METHOD_META,
+  getPaymentMethodLabel,
+  resolvePaymentMethodsMap,
+  type PaymentMethodConfig,
+  type PaymentMethodId,
+  type PaymentMethodsMap,
+} from '../utils/paymentMethods';
 import { parseVideoSource } from '../utils/youtube';
 import { apiFetch, isBackendProtectedApiUrl, resolveApiUrl } from '../utils/apiClient';
 import { auth } from '../firebase';
@@ -129,6 +139,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
     deleteLevel,
     saveMembershipPlan,
     saveSiteSettings,
+    applyPaymentMethodsUpdate,
     addMediaItem,
     deleteMediaItem,
     reviewWritingSubmission,
@@ -1135,7 +1146,9 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                               </span>
                             </span>
                           )}
-                          {s.paymentMethod && <span>Method: {s.paymentMethod}</span>}
+                          {s.paymentMethod && (
+                            <span>Method: {getPaymentMethodLabel(s.paymentMethod)}</span>
+                          )}
                           <span>Submitted: {createdLabel}</span>
                           {s.paymentDate && <span>Payment Date: {s.paymentDate}</span>}
                           {s.screenshotFilename && (
@@ -1169,6 +1182,8 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
 
                         {s.paymentOcrStatus && (() => {
                           const ocr = (s.paymentOcrResult || {}) as {
+                            selectedPaymentMethod?: string | null;
+                            detectedProvider?: string | null;
                             receiverName?: string | null;
                             receiverPhone?: string | null;
                             phoneMatchMode?: 'full' | 'masked_last4' | 'none';
@@ -1185,6 +1200,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                             confidence?: string;
                             reason?: string;
                             matches?: {
+                              paymentProvider?: boolean;
                               receiverName?: boolean;
                               receiverPhone?: boolean;
                               amount?: boolean;
@@ -1194,6 +1210,11 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                           };
                           const isApproved = s.paymentOcrStatus === 'completed';
                           const isFailed = s.paymentOcrStatus === 'failed';
+                          const detectedProviderLabel = ocr.detectedProvider
+                            ? ocr.detectedProvider === 'unknown'
+                              ? 'Unknown'
+                              : getPaymentMethodLabel(ocr.detectedProvider)
+                            : '';
                           return (
                             <div
                               className={`p-2.5 rounded-lg border text-[11px] space-y-1 ${
@@ -1222,8 +1243,18 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                                   </span>
                                 )}
                               </div>
-                              {(ocr.receiverName || ocr.receiverPhone || typeof ocr.amount === 'number' || ocr.transactionId || ocr.transactionDate || ocr.dateValidation) && (
+                              {(detectedProviderLabel || ocr.receiverName || ocr.receiverPhone || typeof ocr.amount === 'number' || ocr.transactionId || ocr.transactionDate || ocr.dateValidation) && (
                                 <div className="flex flex-wrap gap-x-3 gap-y-0.5">
+                                  {detectedProviderLabel && (
+                                    <span>
+                                      Provider: <strong>{detectedProviderLabel}</strong>
+                                      {ocr.matches?.paymentProvider === true
+                                        ? ' (Match)'
+                                        : ocr.matches?.paymentProvider === false
+                                          ? ' (Mismatch)'
+                                          : ''}
+                                    </span>
+                                  )}
                                   {ocr.receiverName && (
                                     <span>
                                       Receiver: <strong>{ocr.receiverName}</strong>
@@ -2768,8 +2799,8 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                 Payment Account & Transfer Instructions
               </h2>
               <p className="text-xs text-[var(--theme-text-secondary)] mt-0.5">
-                Configure the payment method, account holder, account number, QR code image, and
-                instructions shown inside the “Get Lifetime Access” payment submission modal.
+                Independently configure KBZPay, WavePay, and AYA Pay. Only enabled providers are
+                shown to customers inside the payment modal.
               </p>
             </div>
             <PaymentConfigEditor
@@ -2782,25 +2813,10 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                   instructions: '',
                 }
               }
-              onUploadQr={async (file) => {
-                const res = await uploadPaymentQrAsset(file);
-                await addMediaItem({
-                  id: sanitizeId(`media_qr_${Date.now()}`),
-                  name: file.name,
-                  url: res.url,
-                  category: 'image',
-                  mimeType: res.mimeType,
-                  sizeBytes: res.sizeBytes,
-                  altText: 'Payment QR code',
-                  isPublished: true,
-                  uploadedBy: firebaseUser.uid,
-                });
-                return res;
+              onMethodsUpdated={(methods) => {
+                applyPaymentMethodsUpdate(methods);
               }}
-              onSave={async (paymentConfig) => {
-                await saveSiteSettings({ ...siteSettings, paymentConfig });
-                showToast('Saved payment account and transfer instructions.');
-              }}
+              onToast={(msg) => showToast(msg)}
             />
           </div>
 
@@ -3910,77 +3926,202 @@ function MembershipPlanEditor({
   );
 }
 
-function PaymentConfigEditor({
-  initialConfig,
-  onUploadQr,
-  onSave,
+function SinglePaymentMethodCard({
+  methodId,
+  value,
+  imagekitConfigured,
+  onSaved,
+  onToast,
 }: {
-  initialConfig: PaymentConfig;
-  onUploadQr: (
-    file: File
-  ) => Promise<{ url: string; firebaseStorageError?: string }>;
-  onSave: (cfg: PaymentConfig) => Promise<void>;
+  methodId: PaymentMethodId;
+  value: PaymentMethodConfig;
+  imagekitConfigured: boolean | null;
+  onSaved: (nextMethods: PaymentMethodsMap) => void;
+  onToast: (msg: string) => void;
 }) {
-  const [cfg, setCfg] = useState<PaymentConfig>(initialConfig);
+  const meta = PAYMENT_METHOD_META[methodId];
+  const [draft, setDraft] = useState<PaymentMethodConfig>(value);
+  const [previewUrl, setPreviewUrl] = useState('');
   const [uploadingQr, setUploadingQr] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [qrErr, setQrErr] = useState('');
-  const [storageDiag, setStorageDiag] = useState('');
+  const [qrError, setQrError] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const [saveSuccess, setSaveSuccess] = useState('');
 
   React.useEffect(() => {
-    setCfg(initialConfig);
-  }, [initialConfig]);
+    setDraft(value);
+  }, [value]);
 
-  const safeQr = sanitizeDisplayUrl(cfg.qrImageUrl);
+  React.useEffect(() => {
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [previewUrl]);
+
+  const clearPreview = () => {
+    setPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return '';
+    });
+  };
+
+  const displayQrUrl = previewUrl || sanitizeDisplayUrl(draft.qrImageUrl);
 
   const handleQrFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    setQrErr('');
-    setStorageDiag('');
+    setQrError('');
+    setSaveSuccess('');
+    setSaveError('');
+
+    try {
+      validatePaymentQrFile(file);
+    } catch (err) {
+      setQrError(err instanceof Error ? err.message : 'Invalid QR image file.');
+      return;
+    }
+
+    const objectUrl = URL.createObjectURL(file);
+    setPreviewUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return objectUrl;
+    });
+
     setUploadingQr(true);
     try {
-      const res = await onUploadQr(file);
-      setCfg((prev) => ({ ...prev, qrImageUrl: res.url }));
-      if (res.firebaseStorageError) setStorageDiag(res.firebaseStorageError);
+      const uploaded = await uploadPaymentMethodQrAsset(methodId, file);
+      setDraft((prev) => ({
+        ...prev,
+        qrImageUrl: uploaded.url,
+        qrImageFileId: uploaded.fileId || undefined,
+      }));
+      clearPreview();
+      setSaveSuccess('QR code uploaded. Click Save to apply changes.');
     } catch (err) {
-      setQrErr(err instanceof Error ? err.message : 'Unable to upload QR image.');
+      clearPreview();
+      setQrError(err instanceof Error ? err.message : 'Unable to upload QR code image.');
     } finally {
       setUploadingQr(false);
     }
   };
 
+  const handleSave = async () => {
+    setSaving(true);
+    setSaveError('');
+    setSaveSuccess('');
+    try {
+      const user = auth.currentUser;
+      if (!user) {
+        throw new Error('Please sign in as Administrator before saving.');
+      }
+      const token = await user.getIdToken();
+      const payload: PaymentMethodConfig = {
+        enabled: draft.enabled === true,
+        qrImageUrl: draft.qrImageUrl.trim(),
+        accountName: draft.accountName.trim(),
+        accountNumber: draft.accountNumber.trim(),
+        instructions: draft.instructions.trim(),
+        ...(draft.qrImageUrl.trim() && draft.qrImageFileId
+          ? { qrImageFileId: draft.qrImageFileId.trim() }
+          : {}),
+      };
+      const res = await apiFetch(
+        resolveApiUrl(`/api/admin/payment-methods/${encodeURIComponent(methodId)}`),
+        {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || `Unable to save ${meta.label} settings.`);
+      }
+      if (data?.methods) {
+        onSaved(resolvePaymentMethodsMap({ methods: data.methods }));
+      }
+      setSaveSuccess(`${meta.label} settings saved.`);
+      onToast(`Saved ${meta.label} payment configuration.`);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : `Unable to save ${meta.label} settings.`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
-    <div className="p-4 sm:p-6 rounded-xl border border-[var(--theme-border)] space-y-4 text-xs bg-[var(--theme-hover-bg)]">
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div>
-          <label className="block font-semibold text-[var(--theme-text-primary)] mb-1">Payment Method Name</label>
-          <input
-            type="text"
-            placeholder="e.g. KBZPay / Bank Transfer"
-            value={cfg.methodName}
-            onChange={(e) => setCfg({ ...cfg, methodName: e.target.value })}
-            className="w-full min-h-[40px] px-3 py-2 border border-[var(--theme-border)] rounded-lg bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)]"
-          />
+    <div
+      data-testid={`admin-payment-method-${methodId}`}
+      className="p-4 sm:p-5 rounded-xl border border-[var(--theme-border)] space-y-4 text-xs bg-[var(--theme-hover-bg)]"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--theme-border)]">
+        <div className="flex items-center gap-2.5">
+          <span
+            className={`px-2.5 py-1 rounded-md text-[11px] font-bold uppercase tracking-wide ${meta.badgeBgClass} ${meta.badgeTextClass}`}
+          >
+            {meta.shortLabel}
+          </span>
+          <div>
+            <h3 className="text-sm font-semibold text-[var(--theme-text-primary)]">{meta.label}</h3>
+            <p className="text-[11px] text-[var(--theme-text-secondary)]">
+              {draft.enabled ? 'Visible to customers' : 'Hidden from customers'}
+            </p>
+          </div>
         </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={draft.enabled}
+          aria-label={`Enable ${meta.label}`}
+          data-testid={`toggle-payment-method-${methodId}`}
+          onClick={() => {
+            setDraft((prev) => ({ ...prev, enabled: !prev.enabled }));
+            setSaveSuccess('');
+          }}
+          className={`min-h-[36px] px-3.5 py-1.5 rounded-lg border font-semibold inline-flex items-center gap-2 transition-colors ${
+            draft.enabled
+              ? 'bg-emerald-600 border-emerald-600 text-white'
+              : 'bg-[var(--theme-card-bg)] border-[var(--theme-border)] text-[var(--theme-text-secondary)]'
+          }`}
+        >
+          <span>{draft.enabled ? 'Enabled' : 'Disabled'}</span>
+        </button>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div>
-          <label className="block font-semibold text-[var(--theme-text-primary)] mb-1">Account Holder Name</label>
+          <label className="block font-semibold text-[var(--theme-text-primary)] mb-1">
+            Account Holder Name
+          </label>
           <input
             type="text"
+            maxLength={120}
             placeholder="Registered account owner name"
-            value={cfg.accountHolderName}
-            onChange={(e) => setCfg({ ...cfg, accountHolderName: e.target.value })}
+            value={draft.accountName}
+            onChange={(e) => {
+              setDraft((prev) => ({ ...prev, accountName: e.target.value }));
+              setSaveSuccess('');
+            }}
             className="w-full min-h-[40px] px-3 py-2 border border-[var(--theme-border)] rounded-lg bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)]"
           />
         </div>
         <div>
-          <label className="block font-semibold text-[var(--theme-text-primary)] mb-1">Account Number / Phone</label>
+          <label className="block font-semibold text-[var(--theme-text-primary)] mb-1">
+            Wallet Phone / Account ID
+          </label>
           <input
             type="text"
-            placeholder="Account or wallet number"
-            value={cfg.accountNumber}
-            onChange={(e) => setCfg({ ...cfg, accountNumber: e.target.value })}
+            maxLength={120}
+            placeholder="e.g. 09xxxxxxxxx"
+            value={draft.accountNumber}
+            onChange={(e) => {
+              setDraft((prev) => ({ ...prev, accountNumber: e.target.value }));
+              setSaveSuccess('');
+            }}
             className="w-full min-h-[40px] px-3 py-2 border border-[var(--theme-border)] rounded-lg bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] font-mono-tabular"
           />
         </div>
@@ -3989,37 +4130,51 @@ function PaymentConfigEditor({
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
         <div>
           <label className="block font-semibold text-[var(--theme-text-primary)] mb-1">
-            Clear Payment Instructions
+            Payment Instructions
           </label>
           <textarea
             rows={4}
-            placeholder="Step-by-step instructions shown to learners before submitting their payment screenshot..."
-            value={cfg.instructions}
-            onChange={(e) => setCfg({ ...cfg, instructions: e.target.value })}
+            maxLength={1500}
+            placeholder={`Instructions shown to learners who choose ${meta.label}...`}
+            value={draft.instructions}
+            onChange={(e) => {
+              setDraft((prev) => ({ ...prev, instructions: e.target.value }));
+              setSaveSuccess('');
+            }}
             className="w-full p-3 border border-[var(--theme-border)] rounded-lg bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)]"
           />
         </div>
 
         <div className="space-y-2.5 bg-[var(--theme-card-bg)] p-3.5 rounded-xl border border-[var(--theme-border)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-semibold text-[var(--theme-text-primary)]">Payment QR / Scan Image</span>
+            <span className="font-semibold text-[var(--theme-text-primary)]">
+              {meta.label} QR Code
+            </span>
             <div className="flex items-center gap-2">
               <label className="px-3 py-1.5 bg-[var(--theme-button-bg)] text-[var(--theme-button-text)] font-semibold rounded-lg cursor-pointer inline-flex items-center gap-1.5 hover:opacity-90">
                 <Upload className="w-3.5 h-3.5" />
-                <span>{uploadingQr ? 'Uploading...' : safeQr ? 'Replace QR' : 'Upload QR'}</span>
+                <span>
+                  {uploadingQr ? 'Uploading...' : displayQrUrl ? 'Replace QR' : 'Upload QR'}
+                </span>
                 <input
                   type="file"
-                  accept="image/jpeg,image/png,image/webp,image/gif"
-                  disabled={uploadingQr}
+                  accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                  disabled={uploadingQr || saving}
                   onChange={handleQrFile}
                   className="hidden"
                 />
               </label>
-              {safeQr && (
+              {displayQrUrl && (
                 <button
                   type="button"
-                  onClick={() => setCfg((prev) => ({ ...prev, qrImageUrl: '' }))}
-                  className="px-2.5 py-1.5 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-semibold rounded-lg"
+                  disabled={uploadingQr || saving}
+                  onClick={() => {
+                    clearPreview();
+                    setDraft((prev) => ({ ...prev, qrImageUrl: '', qrImageFileId: undefined }));
+                    setQrError('');
+                    setSaveSuccess('QR code removed. Click Save to apply changes.');
+                  }}
+                  className="px-2.5 py-1.5 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-semibold rounded-lg disabled:opacity-50"
                 >
                   Remove
                 </button>
@@ -4027,43 +4182,152 @@ function PaymentConfigEditor({
             </div>
           </div>
 
-          {safeQr ? (
-            <img
-              src={safeQr}
-              alt="Payment QR preview"
-              className="max-h-36 w-auto rounded-lg border border-[var(--theme-border)] object-contain"
-            />
+          {displayQrUrl ? (
+            <div className="space-y-1">
+              <img
+                src={displayQrUrl}
+                alt={`${meta.label} QR preview`}
+                className="max-h-40 w-auto rounded-lg border border-[var(--theme-border)] object-contain bg-white p-1"
+              />
+              {previewUrl && (
+                <div className="text-[11px] text-[var(--theme-text-secondary)]">
+                  Previewing selected image (uploading to ImageKit)...
+                </div>
+              )}
+            </div>
           ) : (
             <p className="text-[11px] text-[var(--theme-text-secondary)]">
-              No QR code uploaded yet. Upload your QR image or leave blank if using account number
-              only.
+              JPG, PNG, or WebP (max 5 MB). Uploaded securely via ImageKit.
             </p>
           )}
-          {qrErr && <div className="text-rose-700 dark:text-rose-300">{qrErr}</div>}
-          {storageDiag && (
+          {imagekitConfigured === false && (
             <div className="p-2 rounded bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200">
-              {storageDiag}
+              ImageKit is not configured on this server yet. QR uploads require
+              IMAGEKIT_URL_ENDPOINT, IMAGEKIT_PUBLIC_KEY, and IMAGEKIT_PRIVATE_KEY.
             </div>
+          )}
+          {qrError && (
+            <div className="text-rose-700 dark:text-rose-300 font-medium">{qrError}</div>
           )}
         </div>
       </div>
 
+      {saveError && (
+        <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/45 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200">
+          {saveError}
+        </div>
+      )}
+      {saveSuccess && (
+        <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200">
+          {saveSuccess}
+        </div>
+      )}
+
       <div className="flex justify-end">
         <button
           type="button"
+          data-testid={`save-payment-method-${methodId}`}
           disabled={saving || uploadingQr}
-          onClick={async () => {
-            setSaving(true);
-            try {
-              await onSave(cfg);
-            } finally {
-              setSaving(false);
-            }
-          }}
-          className="w-full sm:w-auto min-h-[44px] px-6 py-2.5 bg-[var(--theme-button-bg)] hover:opacity-90 text-[var(--theme-button-text)] font-semibold rounded-lg disabled:opacity-60"
+          onClick={handleSave}
+          className="w-full sm:w-auto min-h-[42px] px-5 py-2 bg-[var(--theme-button-bg)] hover:opacity-90 text-[var(--theme-button-text)] font-semibold rounded-lg disabled:opacity-60"
         >
-          {saving ? 'Saving Payment Settings...' : 'Save Payment Settings'}
+          {saving ? `Saving ${meta.label}...` : `Save ${meta.label}`}
         </button>
+      </div>
+    </div>
+  );
+}
+
+function PaymentConfigEditor({
+  initialConfig,
+  onMethodsUpdated,
+  onToast,
+}: {
+  initialConfig: PaymentConfig;
+  onMethodsUpdated: (methods: PaymentMethodsMap) => void;
+  onToast: (msg: string) => void;
+}) {
+  const [methods, setMethods] = useState<PaymentMethodsMap>(() =>
+    resolvePaymentMethodsMap(initialConfig)
+  );
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [imagekitConfigured, setImagekitConfigured] = useState<boolean | null>(null);
+
+  React.useEffect(() => {
+    setMethods(resolvePaymentMethodsMap(initialConfig));
+  }, [initialConfig]);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const user = auth.currentUser;
+        if (!user) {
+          setLoading(false);
+          return;
+        }
+        const token = await user.getIdToken();
+        const res = await apiFetch(resolveApiUrl('/api/admin/payment-methods'), {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data?.error || 'Unable to load payment method settings from server.');
+        }
+        if (!cancelled) {
+          if (data?.methods) {
+            setMethods(resolvePaymentMethodsMap({ methods: data.methods }));
+          }
+          if (typeof data?.imagekitConfigured === 'boolean') {
+            setImagekitConfigured(data.imagekitConfigured);
+          }
+          setLoadError('');
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setLoadError(
+            err instanceof Error
+              ? err.message
+              : 'Unable to load latest payment method settings.'
+          );
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return (
+    <div className="space-y-4">
+      {loading && (
+        <div className="text-xs text-[var(--theme-text-secondary)]">
+          Loading latest payment method configurations...
+        </div>
+      )}
+      {loadError && (
+        <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/45 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-100">
+          {loadError}
+        </div>
+      )}
+      <div className="space-y-4">
+        {PAYMENT_METHOD_IDS.map((methodId) => (
+          <SinglePaymentMethodCard
+            key={methodId}
+            methodId={methodId}
+            value={methods[methodId]}
+            imagekitConfigured={imagekitConfigured}
+            onSaved={(nextMethods) => {
+              setMethods(nextMethods);
+              onMethodsUpdated(nextMethods);
+            }}
+            onToast={onToast}
+          />
+        ))}
       </div>
     </div>
   );

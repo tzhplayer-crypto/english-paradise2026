@@ -24,6 +24,10 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { isProfileExpired } from '../utils/membershipExpiry';
+import {
+  resolvePaymentMethodsMap,
+  type PaymentMethodsMap,
+} from '../utils/paymentMethods';
 import { BRAND_NAME } from '../constants/branding';
 import {
   apiFetch,
@@ -227,6 +231,7 @@ interface AppContextValue {
   deleteLevel: (levelId: string) => Promise<void>;
   saveMembershipPlan: (plan: MembershipPlan) => Promise<void>;
   saveSiteSettings: (settings: SiteSettings) => Promise<void>;
+  applyPaymentMethodsUpdate: (methods: PaymentMethodsMap) => void;
   addMediaItem: (item: MediaItem) => Promise<void>;
   deleteMediaItem: (mediaId: string) => Promise<void>;
   recordProgress: (entry: Omit<StudentProgress, 'id' | 'userId' | 'updatedAt'>) => Promise<void>;
@@ -1154,6 +1159,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           paymentConfig: {
             ...DEFAULT_SITE_SETTINGS.paymentConfig!,
             ...(remoteSettings.paymentConfig || {}),
+            methods: resolvePaymentMethodsMap(remoteSettings.paymentConfig),
           },
           themeConfig: resolvedThemeConfig,
         });
@@ -2495,6 +2501,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           accountHolderName: (settings.paymentConfig.accountHolderName || '').trim().slice(0, 120),
           qrImageUrl: (settings.paymentConfig.qrImageUrl || '').trim().slice(0, 500),
           instructions: (settings.paymentConfig.instructions || '').trim().slice(0, 1500),
+          methods: resolvePaymentMethodsMap(settings.paymentConfig),
         }
       : DEFAULT_SITE_SETTINGS.paymentConfig;
     const navItems = sanitizeNavItems(settings.navItems);
@@ -2532,6 +2539,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, 'siteSettings/global');
     }
+  }, []);
+
+  const applyPaymentMethodsUpdate = useCallback((methods: PaymentMethodsMap) => {
+    setSiteSettings((prev) => ({
+      ...prev,
+      paymentConfig: {
+        ...(prev.paymentConfig || DEFAULT_SITE_SETTINGS.paymentConfig!),
+        methods: resolvePaymentMethodsMap({ methods }),
+      },
+    }));
   }, []);
 
   const addMediaItem = useCallback(
@@ -4100,6 +4117,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     deleteLevel,
     saveMembershipPlan,
     saveSiteSettings,
+    applyPaymentMethodsUpdate,
     addMediaItem,
     deleteMediaItem,
     recordProgress,

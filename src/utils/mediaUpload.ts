@@ -1,6 +1,11 @@
 import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
 import { auth, FIREBASE_STORAGE_BUCKET, storage } from '../firebase';
 import { apiFetch, resolveApiUrl, resolveMediaUrl } from './apiClient';
+import {
+  ALLOWED_PAYMENT_QR_MIMES,
+  MAX_PAYMENT_QR_BYTES,
+  type PaymentMethodId,
+} from './paymentMethods';
 
 export type UploadFolder = 'membership' | 'payment-proofs' | 'media';
 export type UploadScope =
@@ -302,6 +307,63 @@ export async function uploadPaymentQrAsset(file: File): Promise<ImageUploadResul
     mimeType: serverRes.mimeType,
     sizeBytes: serverRes.sizeBytes,
     storageProvider: serverRes.storageProvider,
+  };
+}
+
+export interface PaymentQrUploadResult {
+  url: string;
+  fileId: string;
+  filePath?: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  storageProvider: 'imagekit';
+}
+
+export function validatePaymentQrFile(file: File): void {
+  if (!file || file.size === 0) {
+    throw new Error('Please choose a non-empty QR image file.');
+  }
+  const type = (file.type || '').toLowerCase();
+  const hasExt = file.name.includes('.');
+  const extOk = /\.(jpe?g|png|webp)$/i.test(file.name);
+  if ((type && !ALLOWED_PAYMENT_QR_MIMES.has(type)) || (!type && !extOk) || (hasExt && !extOk)) {
+    throw new Error('QR code image must be a JPG, JPEG, PNG, or WebP file.');
+  }
+  if (file.size > MAX_PAYMENT_QR_BYTES) {
+    throw new Error('QR code image must be 5 MB or smaller.');
+  }
+}
+
+export async function uploadPaymentMethodQrAsset(
+  methodId: PaymentMethodId,
+  file: File
+): Promise<PaymentQrUploadResult> {
+  validatePaymentQrFile(file);
+  const headers = await getBearerHeaders();
+  const fd = new FormData();
+  fd.append('file', file);
+
+  const res = await apiFetch(
+    resolveApiUrl(`/api/admin/payment-methods/${encodeURIComponent(methodId)}/qr`),
+    {
+      method: 'POST',
+      headers,
+      body: fd,
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.url) {
+    throw new Error(data?.error || 'Unable to upload QR code image.');
+  }
+  return {
+    url: String(data.url),
+    fileId: typeof data.fileId === 'string' ? data.fileId : '',
+    filePath: typeof data.filePath === 'string' ? data.filePath : undefined,
+    filename: typeof data.filename === 'string' && data.filename ? data.filename : file.name,
+    mimeType: typeof data.mimeType === 'string' && data.mimeType ? data.mimeType : file.type,
+    sizeBytes: Number(data.sizeBytes || file.size),
+    storageProvider: 'imagekit',
   };
 }
 

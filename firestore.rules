@@ -517,6 +517,37 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidPaymentMethodConfig(cfg) {
+      return cfg is map
+        && cfg.keys().hasAll(['enabled', 'qrImageUrl', 'accountName', 'accountNumber', 'instructions'])
+        && cfg.keys().hasOnly(['enabled', 'qrImageUrl', 'qrImageFileId', 'accountName', 'accountNumber', 'instructions'])
+        && cfg.enabled is bool
+        && cfg.qrImageUrl is string && cfg.qrImageUrl.size() <= 600
+        && (!('qrImageFileId' in cfg) || (cfg.qrImageFileId is string && cfg.qrImageFileId.size() <= 160))
+        && cfg.accountName is string && cfg.accountName.size() <= 120
+        && cfg.accountNumber is string && cfg.accountNumber.size() <= 120
+        && cfg.instructions is string && cfg.instructions.size() <= 1500;
+    }
+
+    function isValidPaymentMethodsMap(methods) {
+      return methods is map
+        && methods.keys().hasOnly(['kbzpay', 'wavepay', 'ayapay'])
+        && (!('kbzpay' in methods) || isValidPaymentMethodConfig(methods.kbzpay))
+        && (!('wavepay' in methods) || isValidPaymentMethodConfig(methods.wavepay))
+        && (!('ayapay' in methods) || isValidPaymentMethodConfig(methods.ayapay));
+    }
+
+    function isValidPaymentConfig(cfg) {
+      return cfg is map
+        && cfg.keys().hasOnly(['methodName', 'accountNumber', 'accountHolderName', 'qrImageUrl', 'instructions', 'methods'])
+        && (!('methodName' in cfg) || (cfg.methodName is string && cfg.methodName.size() <= 120))
+        && (!('accountNumber' in cfg) || (cfg.accountNumber is string && cfg.accountNumber.size() <= 120))
+        && (!('accountHolderName' in cfg) || (cfg.accountHolderName is string && cfg.accountHolderName.size() <= 120))
+        && (!('qrImageUrl' in cfg) || (cfg.qrImageUrl is string && cfg.qrImageUrl.size() <= 600))
+        && (!('instructions' in cfg) || (cfg.instructions is string && cfg.instructions.size() <= 1500))
+        && (!('methods' in cfg) || isValidPaymentMethodsMap(cfg.methods));
+    }
+
     function isValidSiteSettings(data) {
       return data.keys().hasAll(['id', 'brandName', 'isPublic', 'updatedAt'])
         && data.keys().hasOnly(['id', 'brandName', 'footerSummary', 'contactEmail', 'contactPhone', 'contactAddress', 'navItems', 'paymentConfig', 'themeConfig', 'isPublic', 'updatedAt'])
@@ -527,7 +558,7 @@ service cloud.firestore {
         && (!('contactPhone' in data) || (data.contactPhone is string && data.contactPhone.size() <= 60))
         && (!('contactAddress' in data) || (data.contactAddress is string && data.contactAddress.size() <= 240))
         && (!('navItems' in data) || (data.navItems is list && data.navItems.size() <= 15 && (data.navItems.size() == 0 || data.navItems[0] is map)))
-        && (!('paymentConfig' in data) || data.paymentConfig is map)
+        && (!('paymentConfig' in data) || isValidPaymentConfig(data.paymentConfig))
         && (!('themeConfig' in data) || data.themeConfig is map)
         && data.isPublic is bool
         && data.updatedAt is timestamp;

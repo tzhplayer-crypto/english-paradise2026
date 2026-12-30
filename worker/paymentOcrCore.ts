@@ -1,4 +1,11 @@
+import {
+  PAYMENT_METHOD_META,
+  normalizePaymentMethodId,
+  type PaymentMethodId,
+} from '../src/utils/paymentMethods.ts';
+
 export type PaymentOcrConfidence = 'high' | 'medium' | 'low';
+export type PaymentOcrDetectedProvider = PaymentMethodId | 'unknown';
 export type PhoneMatchMode = 'full' | 'masked_last4' | 'none';
 export type PaymentDateValidationStatus =
   | 'within_24h'
@@ -19,6 +26,10 @@ export interface PaymentOcrResult {
   status: 'completed' | 'manual_review' | 'failed';
   provider: 'gemini';
   model: string;
+  selectedPaymentMethod?: PaymentMethodId | null;
+  detectedProvider?: PaymentOcrDetectedProvider;
+  payerName?: string | null;
+  payerPhone?: string | null;
   receiverName: string | null;
   receiverPhone: string | null;
   phoneMatchMode: PhoneMatchMode;
@@ -29,6 +40,7 @@ export interface PaymentOcrResult {
   dateValidation: PaymentDateValidation;
   confidence: PaymentOcrConfidence;
   matches: {
+    paymentProvider?: boolean;
     receiverName: boolean;
     receiverPhone: boolean;
     amount: boolean;
@@ -48,6 +60,7 @@ export interface GeminiOcrConfig {
   apiKey: string;
   expectedReceiverName: string;
   expectedReceiverPhone: string;
+  selectedPaymentMethod?: PaymentMethodId | null;
   model: string;
 }
 
@@ -57,7 +70,7 @@ const GEMINI_ATTEMPT_TIMEOUT_MS = 12_000;
 const GEMINI_TOTAL_BUDGET_MS = 28_000;
 const RETRYABLE_HTTP_STATUSES = new Set([500, 502, 503, 504]);
 const FALLBACK_HTTP_STATUSES = new Set([404, 500, 502, 503, 504]);
-// Consistent server timezone for naive Myanmar KPay receipt timestamps (UTC+06:30, no DST).
+// Consistent server timezone for naive Myanmar mobile wallet receipt timestamps (UTC+06:30, no DST).
 const DEFAULT_RECEIPT_TZ_OFFSET_MINUTES = 6 * 60 + 30;
 const MAX_PAYMENT_AGE_MS = 24 * 60 * 60 * 1000;
 
@@ -548,11 +561,19 @@ export function sanitizeOcrError(rawError: unknown, secrets?: Array<string | und
   return msg.replace(/AIza[0-9A-Za-z_-]{10,}/g, '[redacted-key]').slice(0, 220) || 'OCR processing failed.';
 }
 
-function failedResult(reason: string, model = DEFAULT_GEMINI_MODEL): PaymentOcrResult {
+function failedResult(
+  reason: string,
+  model = DEFAULT_GEMINI_MODEL,
+  selectedPaymentMethod: PaymentMethodId | null = null
+): PaymentOcrResult {
   return {
     status: 'failed',
     provider: 'gemini',
     model,
+    ...(selectedPaymentMethod ? { selectedPaymentMethod } : {}),
+    detectedProvider: 'unknown',
+    payerName: null,
+    payerPhone: null,
     receiverName: null,
     receiverPhone: null,
     phoneMatchMode: 'none',
@@ -568,6 +589,7 @@ function failedResult(reason: string, model = DEFAULT_GEMINI_MODEL): PaymentOcrR
     },
     confidence: 'low',
     matches: {
+      ...(selectedPaymentMethod ? { paymentProvider: false } : {}),
       receiverName: false,
       receiverPhone: false,
       amount: false,
@@ -586,14 +608,33 @@ export function evaluateExtractedOcrFields(input: {
   expectedPhone: string;
   expectedAmount: number;
   expectedCurrency: string;
+  selectedPaymentMethod?: PaymentMethodId | null;
   model: string;
   now?: Date;
 }): PaymentOcrResult {
   const nowDate = input.now ?? new Date();
+  const selectedPaymentMethod = input.selectedPaymentMethod ?? null;
   const normalizedExpectedName = normalizeReceiverName(input.expectedName);
   const expectedAmount = parseOcrAmount(input.expectedAmount);
   const expectedCurrency = input.expectedCurrency.trim().toUpperCase();
 
+  const rawDetectedProvider =
+    typeof input.extracted.detectedProvider === 'string'
+      ? input.extracted.detectedProvider
+      : typeof input.extracted.paymentProvider === 'string'
+        ? input.extracted.paymentProvider
+        : '';
+  const detectedProvider: PaymentOcrDetectedProvider =
+    normalizePaymentMethodId(rawDetectedProvider) || 'unknown';
+
+  const payerName =
+    typeof input.extracted.payerName === 'string' && input.extracted.payerName.trim()
+      ? input.extracted.payerName.trim().slice(0, 120)
+      : null;
+  const payerPhone =
+    typeof input.extracted.payerPhone === 'string' && input.extracted.payerPhone.trim()
+      ? input.extracted.payerPhone.trim().slice(0, 40)
+      : null;
   const receiverName =
     typeof input.extracted.receiverName === 'string'
       ? input.extracted.receiverName.trim().slice(0, 120)
@@ -625,7 +666,13 @@ export function evaluateExtractedOcrFields(input: {
   const phoneMatch = matchReceiverPhone(receiverPhone, input.expectedPhone);
   const dateValidation = validatePaymentDate(transactionDate, nowDate);
 
-  const matches = {
+  const hasSelectedMethod = selectedPaymentMethod !== null;
+  const paymentProviderMatched = hasSelectedMethod
+    ? detectedProvider !== 'unknown' && detectedProvider === selectedPaymentMethod
+    : true;
+
+  const matches: PaymentOcrResult['matches'] = {
+    ...(hasSelectedMethod ? { paymentProvider: paymentProviderMatched } : {}),
     receiverName: Boolean(
       receiverName &&
         normalizedExpectedName &&
@@ -639,6 +686,7 @@ export function evaluateExtractedOcrFields(input: {
 
   const approved =
     confidence === 'high' &&
+    paymentProviderMatched &&
     matches.receiverName &&
     matches.receiverPhone &&
     matches.amount &&
@@ -647,11 +695,24 @@ export function evaluateExtractedOcrFields(input: {
 
   let reason =
     phoneMatch.mode === 'masked_last4'
-      ? 'Receiver name, masked receiver phone (last 4 digits), payment amount, currency, and payment date matched.'
-      : 'Receiver name, receiver phone, payment amount, currency, and payment date matched.';
+      ? hasSelectedMethod
+        ? `${PAYMENT_METHOD_META[selectedPaymentMethod].label} receipt verified: provider, receiver name, masked receiver phone (last 4 digits), payment amount, currency, and payment date matched.`
+        : 'Receiver name, masked receiver phone (last 4 digits), payment amount, currency, and payment date matched.'
+      : hasSelectedMethod
+        ? `${PAYMENT_METHOD_META[selectedPaymentMethod].label} receipt verified: provider, receiver name, receiver phone, payment amount, currency, and payment date matched.`
+        : 'Receiver name, receiver phone, payment amount, currency, and payment date matched.';
   if (!approved) {
     const issues: string[] = [];
     if (confidence !== 'high') issues.push(`OCR confidence was ${confidence}`);
+    if (hasSelectedMethod && !paymentProviderMatched) {
+      if (detectedProvider === 'unknown') {
+        issues.push('payment provider could not be reliably identified on the receipt');
+      } else {
+        issues.push(
+          `detected receipt provider (${PAYMENT_METHOD_META[detectedProvider].label}) did not match selected method (${PAYMENT_METHOD_META[selectedPaymentMethod].label})`
+        );
+      }
+    }
     if (!matches.receiverName) issues.push('receiver name did not match');
     if (!matches.receiverPhone) {
       issues.push(
@@ -670,6 +731,10 @@ export function evaluateExtractedOcrFields(input: {
     status: approved ? 'completed' : 'manual_review',
     provider: 'gemini',
     model: input.model,
+    ...(hasSelectedMethod ? { selectedPaymentMethod } : {}),
+    detectedProvider,
+    payerName,
+    payerPhone,
     receiverName,
     receiverPhone,
     phoneMatchMode: phoneMatch.mode,
@@ -693,6 +758,7 @@ export async function verifyPaymentScreenshotCore(
     mimeType: string;
     expectedAmount: number;
     expectedCurrency?: string;
+    selectedPaymentMethod?: PaymentMethodId | null;
     now?: Date;
   }
 ): Promise<PaymentOcrResult> {
@@ -702,16 +768,17 @@ export async function verifyPaymentScreenshotCore(
   const expectedPhone = normalizeReceiverPhone(config.expectedReceiverPhone);
   const expectedAmount = parseOcrAmount(input.expectedAmount);
   const expectedCurrency = (input.expectedCurrency || 'MMK').trim().toUpperCase();
+  const selectedPaymentMethod = input.selectedPaymentMethod ?? config.selectedPaymentMethod ?? null;
 
-  if (!apiKey) return failedResult('Gemini API key is not configured.', model);
+  if (!apiKey) return failedResult('Gemini API key is not configured.', model, selectedPaymentMethod);
   if (!expectedName || !expectedPhone) {
-    return failedResult('Expected receiving account details are not configured.', model);
+    return failedResult('Expected receiving account details are not configured.', model, selectedPaymentMethod);
   }
   if (expectedAmount === null || expectedAmount <= 0) {
-    return failedResult('Expected payment amount is invalid.', model);
+    return failedResult('Expected payment amount is invalid.', model, selectedPaymentMethod);
   }
   if (!input.imageBytes || input.imageBytes.byteLength === 0) {
-    return failedResult('Payment screenshot bytes are empty.', model);
+    return failedResult('Payment screenshot bytes are empty.', model, selectedPaymentMethod);
   }
 
   const candidateModels = getCandidateGeminiModels(model);
@@ -719,20 +786,30 @@ export async function verifyPaymentScreenshotCore(
 
   try {
     const base64 = bytesToBase64Pure(input.imageBytes);
+    const contextLine = selectedPaymentMethod
+      ? `Verification context: The customer selected ${PAYMENT_METHOD_META[selectedPaymentMethod].label} (${selectedPaymentMethod}). Do NOT assume the receipt matches — detect the actual provider strictly from the image.`
+      : 'Identify which Myanmar payment provider issued the receipt strictly from the image.';
     const prompt = [
-      'Read this Myanmar KPay payment receipt carefully.',
-      'Extract ONLY the RECEIVING account information, not the sender or payer information.',
+      'Read this Myanmar mobile wallet payment receipt carefully. Supported providers are KBZPay (KPay), WavePay (Wave Money), and AYA Pay.',
+      contextLine,
+      'Provider-specific hints:',
+      '- KBZPay (KPay): blue branding/logo, "KBZPay", "Transaction No.", "Transfer To".',
+      '- WavePay (Wave Money): yellow branding/logo, "WavePay" / "Wave Money", "Transaction ID" / "Ref ID", "Receiver" / "To".',
+      '- AYA Pay: red branding/logo, "AYA Pay" / "AYAPay", "Transaction ID" / "Reference No.", "Beneficiary" / "To".',
+      'detectedProvider: return "kbzpay", "wavepay", "ayapay", or "unknown" strictly based on clear receipt branding/text. If uncertain, return "unknown".',
+      'Extract receiver information carefully and NEVER confuse sender/payer with receiver:',
       'receiverName: the name of the account that RECEIVED the money.',
-      'receiverPhone: the exact phone number text of the account that RECEIVED the money, preserving any mask characters such as * if masked.',
+      'receiverPhone: the exact phone number or account ID text of the account that RECEIVED the money, preserving any mask characters such as * if masked.',
+      'payerName: the name of the sender/payer if clearly visible, otherwise null.',
+      'payerPhone: the phone number of the sender/payer if clearly visible, otherwise null.',
       'amount: the exact transferred amount as an integer, without commas or currency symbols.',
       'currency: the currency shown on the receipt (for example MMK or Ks).',
       'transactionId: the transaction reference/number if clearly visible, otherwise null.',
       'transactionDate: the full transaction date AND time text exactly as shown (including AM/PM or timezone offset if visible), otherwise null.',
-      'confidence: high, medium, or low based on whether receiverName, receiverPhone, amount, currency, and transactionDate are ALL clearly readable.',
-      'If a field is not clearly visible, return null for that field.',
-      'Never guess, infer, or substitute the sender name or sender phone.',
+      'confidence: high, medium, or low based on whether detectedProvider, receiverName, receiverPhone, amount, currency, and transactionDate are ALL clearly readable.',
+      'If a field is not clearly visible, return null for that field. Never guess or substitute sender details as receiver details.',
       'Return JSON only using exactly these keys:',
-      '{"receiverName":string|null,"receiverPhone":string|null,"amount":number|null,"currency":string|null,"transactionId":string|null,"transactionDate":string|null,"confidence":"high"|"medium"|"low"}',
+      '{"detectedProvider":"kbzpay"|"wavepay"|"ayapay"|"unknown","receiverName":string|null,"receiverPhone":string|null,"payerName":string|null,"payerPhone":string|null,"amount":number|null,"currency":string|null,"transactionId":string|null,"transactionDate":string|null,"confidence":"high"|"medium"|"low"}',
     ].join('\n');
 
     const requestBody = JSON.stringify({
@@ -1016,6 +1093,7 @@ export async function verifyPaymentScreenshotCore(
       expectedPhone,
       expectedAmount,
       expectedCurrency,
+      selectedPaymentMethod,
       model: activeModel,
       now: input.now,
     });

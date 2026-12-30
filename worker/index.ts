@@ -175,8 +175,18 @@ import {
 import {
   ALL_SKILL_MODULES,
   DEFAULT_MEMBERSHIP_PLANS,
+  DEFAULT_SITE_SETTINGS,
 } from '../src/data/defaultSeed.ts';
 import { planExpiryTimestampMigration } from '../src/utils/membershipExpiry.ts';
+import {
+  MAX_PAYMENT_QR_BYTES,
+  PAYMENT_METHOD_IDS,
+  isValidPaymentMethodId,
+  parseSubmittedPaymentMethodId,
+  resolvePaymentMethodsMap,
+  stripPrivatePaymentConfigFields,
+  validateAdminPaymentMethodPatch,
+} from '../src/utils/paymentMethods.ts';
 import {
   getGeminiOcrConfigStatus,
   isGeminiOcrAutoApprovalEnabled,
@@ -188,6 +198,7 @@ import type {
   Lesson,
   MembershipPlan,
   MembershipSubscription,
+  SiteSettings,
   SkillModule,
   UserProfile,
 } from '../src/types.ts';
@@ -753,6 +764,292 @@ app.get('/api/membership/status', requireAuth, async (c) => {
   }
 });
 
+// 3b. Public & Admin Payment Method Management APIs
+async function fetchSiteSettingsSafe(
+  env: WorkerEnv,
+  bearerToken?: string
+): Promise<SiteSettings | null> {
+  if (bearerToken) {
+    return fsGetDoc<SiteSettings>(env, 'siteSettings', 'global', bearerToken).catch(() => null);
+  }
+  const projectId = (env.FIREBASE_PROJECT_ID || '').trim();
+  const dbId = (env.FIREBASE_FIRESTORE_DATABASE_ID || '(default)').trim();
+  if (!projectId) return null;
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(dbId)}/documents/siteSettings/global`;
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+    if (!res.ok) return null;
+    const raw = (await res.json().catch(() => null)) as {
+      name?: string;
+      fields?: Parameters<typeof fromFirestoreDoc>[0]['fields'];
+    } | null;
+    if (!raw?.fields) return null;
+    return fromFirestoreDoc<SiteSettings>({
+      name: raw.name || 'siteSettings/global',
+      fields: raw.fields,
+    });
+  } catch {
+    return null;
+  }
+}
+
+app.get('/api/payments/methods', async (c) => {
+  try {
+    let bearerToken: string | undefined;
+    try {
+      const saToken = await mintServiceAccountFirestoreToken(c.env);
+      if (saToken) bearerToken = saToken;
+    } catch {
+      bearerToken = undefined;
+    }
+    const settings = await fetchSiteSettingsSafe(c.env, bearerToken);
+    const publicPayload = stripPrivatePaymentConfigFields(settings?.paymentConfig);
+    return c.json(publicPayload, 200, {
+      'Cache-Control': 'no-store',
+    });
+  } catch (err) {
+    return errorResponse(c, err, 'Unable to load payment methods.');
+  }
+});
+
+app.get('/api/admin/payment-methods', requireAuth, async (c) => {
+  try {
+    const caller = c.get('verifiedCaller');
+    const membership = await resolveCallerMembership(c.env, caller);
+    if (!membership.isAdmin) {
+      return c.json({ error: 'Administrator privileges required.' }, 403);
+    }
+    const settings = await fsGetDoc<SiteSettings>(
+      c.env,
+      'siteSettings',
+      'global',
+      caller.idToken
+    ).catch(() => null);
+    return c.json({
+      methods: resolvePaymentMethodsMap(settings?.paymentConfig),
+      imagekitConfigured: isImageKitConfigured(c.env),
+      imagekitPartialConfig: hasPartialImageKitConfig(c.env),
+    });
+  } catch (err) {
+    return errorResponse(c, err, 'Unable to load payment method settings.');
+  }
+});
+
+app.put('/api/admin/payment-methods/:methodId', requireAuth, async (c) => {
+  try {
+    const caller = c.get('verifiedCaller');
+    const membership = await resolveCallerMembership(c.env, caller);
+    if (!membership.isAdmin) {
+      return c.json({ error: 'Administrator privileges required.' }, 403);
+    }
+
+    const rawMethodId = String(c.req.param('methodId') || '').trim().toLowerCase();
+    if (!isValidPaymentMethodId(rawMethodId)) {
+      return c.json(
+        { error: 'Invalid payment method. Supported values: kbzpay, wavepay, ayapay.' },
+        400
+      );
+    }
+
+    const body = await c.req.json().catch(() => null);
+    const validated = validateAdminPaymentMethodPatch(body);
+    if (!validated.ok) {
+      return c.json({ error: validated.error }, 400);
+    }
+
+    let writeToken = caller.idToken;
+    try {
+      const saToken = await mintServiceAccountFirestoreToken(c.env);
+      if (saToken) writeToken = saToken;
+    } catch {
+      writeToken = caller.idToken;
+    }
+
+    const existingMeta = await fsGetRawDocWithMeta(
+      c.env,
+      'siteSettings',
+      'global',
+      writeToken
+    ).catch(() => null);
+    const existingSettings = existingMeta
+      ? fromFirestoreDoc<SiteSettings>({
+          name: 'siteSettings/global',
+          fields: existingMeta.fields,
+        })
+      : null;
+    const prevMethods = resolvePaymentMethodsMap(existingSettings?.paymentConfig);
+    const previousMethod = prevMethods[rawMethodId];
+    const nextMethods = {
+      ...prevMethods,
+      [rawMethodId]: validated.value,
+    };
+
+    if (existingMeta) {
+      await fsCommit(
+        c.env,
+        [
+          {
+            collection: 'siteSettings',
+            docId: 'global',
+            fields: {
+              paymentConfig: {
+                methods: {
+                  [rawMethodId]: validated.value,
+                },
+              },
+            },
+            updateMaskPaths: [`paymentConfig.methods.${rawMethodId}`],
+            serverTimestampFields: ['updatedAt'],
+            mustExist: true,
+          },
+        ],
+        writeToken
+      );
+    } else {
+      await fsCommit(
+        c.env,
+        [
+          {
+            collection: 'siteSettings',
+            docId: 'global',
+            fields: {
+              id: 'global',
+              brandName: DEFAULT_SITE_SETTINGS.brandName,
+              footerSummary: DEFAULT_SITE_SETTINGS.footerSummary,
+              contactEmail: DEFAULT_SITE_SETTINGS.contactEmail,
+              contactPhone: DEFAULT_SITE_SETTINGS.contactPhone,
+              contactAddress: DEFAULT_SITE_SETTINGS.contactAddress,
+              navItems: DEFAULT_SITE_SETTINGS.navItems,
+              paymentConfig: {
+                ...(DEFAULT_SITE_SETTINGS.paymentConfig || {
+                  methodName: '',
+                  accountNumber: '',
+                  accountHolderName: '',
+                  qrImageUrl: '',
+                  instructions: '',
+                }),
+                methods: nextMethods,
+              },
+              themeConfig: DEFAULT_SITE_SETTINGS.themeConfig,
+              isPublic: true,
+            },
+            serverTimestampFields: ['updatedAt'],
+            mustExist: false,
+          },
+        ],
+        writeToken
+      );
+    }
+
+    // Best-effort cleanup of replaced/removed ImageKit QR asset after successful save.
+    if (
+      previousMethod.qrImageFileId &&
+      previousMethod.qrImageFileId !== validated.value.qrImageFileId &&
+      isImageKitConfigured(c.env)
+    ) {
+      await deleteImageKitFile(c.env, previousMethod.qrImageFileId).catch((cleanupErr) => {
+        console.warn('[admin/payment-methods] Failed to clean up replaced QR file', {
+          methodId: rawMethodId,
+          reason: sanitizeImageKitError(c.env, cleanupErr),
+        });
+      });
+    }
+
+    return c.json({
+      ok: true,
+      methodId: rawMethodId,
+      method: validated.value,
+      methods: nextMethods,
+    });
+  } catch (err) {
+    return errorResponse(c, err, 'Unable to update payment method configuration.');
+  }
+});
+
+app.post('/api/admin/payment-methods/:methodId/qr', requireAuth, async (c) => {
+  try {
+    const caller = c.get('verifiedCaller');
+    const membership = await resolveCallerMembership(c.env, caller);
+    if (!membership.isAdmin) {
+      return c.json({ error: 'Administrator privileges required.' }, 403);
+    }
+
+    const rawMethodId = String(c.req.param('methodId') || '').trim().toLowerCase();
+    if (!isValidPaymentMethodId(rawMethodId)) {
+      return c.json(
+        { error: 'Invalid payment method. Supported values: kbzpay, wavepay, ayapay.' },
+        400
+      );
+    }
+
+    const form = await c.req.formData().catch(() => null);
+    if (!form) {
+      return c.json({ error: 'Expected multipart/form-data QR image upload.' }, 400);
+    }
+    const fileEntry = form.get('file');
+    if (!(fileEntry instanceof File) || fileEntry.size === 0) {
+      return c.json({ error: 'Please select a non-empty QR image file.' }, 400);
+    }
+    if (fileEntry.size > MAX_PAYMENT_QR_BYTES) {
+      return c.json({ error: 'QR image must be 5 MB or smaller.' }, 400);
+    }
+
+    const bytes = new Uint8Array(await fileEntry.arrayBuffer());
+    const check = validatePaymentScreenshotBytes(bytes, fileEntry.name, fileEntry.type);
+    if (!check.valid) {
+      return c.json(
+        {
+          error: check.error.replace(/payment screenshot/gi, 'QR image'),
+        },
+        400
+      );
+    }
+
+    if (hasPartialImageKitConfig(c.env)) {
+      return c.json(
+        {
+          error:
+            'ImageKit configuration is incomplete. Set IMAGEKIT_URL_ENDPOINT, IMAGEKIT_PUBLIC_KEY, and IMAGEKIT_PRIVATE_KEY.',
+        },
+        500
+      );
+    }
+    if (!isImageKitConfigured(c.env)) {
+      return c.json(
+        {
+          error:
+            'ImageKit is not configured on this server. Configure IMAGEKIT_URL_ENDPOINT, IMAGEKIT_PUBLIC_KEY, and IMAGEKIT_PRIVATE_KEY to upload QR codes.',
+        },
+        503
+      );
+    }
+
+    const uniqueName = `qr-${rawMethodId}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}${check.ext}`;
+    const uploaded = await uploadBufferToImageKit(c.env, {
+      bytes,
+      fileName: uniqueName,
+      mimeType: check.normalizedMime,
+      folder: '/eclub4u/payment-qr',
+      isPrivateFile: false,
+      tags: ['payment-qr', rawMethodId],
+    });
+
+    return c.json({
+      ok: true,
+      methodId: rawMethodId,
+      url: uploaded.url,
+      fileId: uploaded.fileId,
+      filePath: uploaded.filePath,
+      filename: safeBasename(fileEntry.name || uniqueName).slice(0, 160),
+      mimeType: check.normalizedMime,
+      sizeBytes: bytes.byteLength,
+      storageProvider: 'imagekit',
+    });
+  } catch (err) {
+    return errorResponse(c, err, 'Unable to upload payment QR code.');
+  }
+});
+
 // 4. POST /api/upload
 app.post('/api/upload', requireAuth, async (c) => {
   try {
@@ -1136,6 +1433,18 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
       }
     }
 
+    const selectedPaymentMethod = parseSubmittedPaymentMethodId(paymentMethod);
+    if (!selectedPaymentMethod) {
+      return c.json(
+        {
+          error:
+            'Please select a valid official payment method (KBZPay, WavePay, or AYA Pay).',
+        },
+        400
+      );
+    }
+    paymentMethod = selectedPaymentMethod;
+
     const idempotencyKey = /^[a-zA-Z0-9_-]{8,80}$/.test(rawIdempotencyKey)
       ? rawIdempotencyKey
       : '';
@@ -1266,7 +1575,7 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
 
     const normalizedTx = transactionId.toLowerCase();
     let duplicateCheckFailed = false;
-    const [existingSubs, resolvedPlan] = await Promise.all([
+    const [existingSubs, resolvedPlan, siteSettingsDoc] = await Promise.all([
       fsQueryDocsByField<MembershipSubscription>(
         c.env,
         'membershipSubscriptions',
@@ -1294,7 +1603,43 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
         });
         return null;
       }),
+      fsGetDoc<SiteSettings>(
+        c.env,
+        'siteSettings',
+        'global',
+        paymentFirestoreToken
+      ).catch((settingsErr) => {
+        console.warn('[payments/submit] siteSettings lookup failed', {
+          stage: 'payment_methods_lookup',
+          httpStatus: settingsErr instanceof HttpError ? settingsErr.status : 500,
+        });
+        return null;
+      }),
     ]);
+
+    const configuredMethodsMap = resolvePaymentMethodsMap(siteSettingsDoc?.paymentConfig);
+    const hasAnyEnabledMethod = PAYMENT_METHOD_IDS.some(
+      (id) => configuredMethodsMap[id].enabled
+    );
+    if (!hasAnyEnabledMethod) {
+      return c.json(
+        {
+          error:
+            'No payment methods are currently enabled by the administrator. Please try again later or contact support.',
+        },
+        400
+      );
+    }
+    const selectedMethodCfg = configuredMethodsMap[selectedPaymentMethod];
+    if (!selectedMethodCfg || !selectedMethodCfg.enabled) {
+      return c.json(
+        {
+          error:
+            'The selected payment method is not currently enabled. Please choose an available payment method.',
+        },
+        400
+      );
+    }
 
     if (!membership.isAdmin) {
       if (existingSubs.some((item) => item.status === 'pending_verification')) {
@@ -1538,6 +1883,7 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
     const immediateResponsePayload = {
       subscriptionId: subId,
       membershipStatus: keepApprovedForUpgrade ? 'approved' : 'pending',
+      paymentMethod: selectedPaymentMethod,
       paymentOcrStatus: ocrEnabled ? ('processing' as const) : ('disabled' as const),
       paymentOcrApproved: false,
       imagekitStorageStatus: imagekitUploadStatus,
@@ -1604,6 +1950,9 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
               mimeType: validatedImage.mimeType,
               expectedAmount: amount,
               expectedCurrency: currency,
+              selectedPaymentMethod,
+              expectedReceiverName: selectedMethodCfg.accountName || undefined,
+              expectedReceiverPhone: selectedMethodCfg.accountNumber || undefined,
             });
 
             let ocrAutoApproved = false;
