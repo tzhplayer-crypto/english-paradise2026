@@ -44,6 +44,11 @@ export interface WorkerEnv {
   CFO_EXPECTED_RECEIVER_NAME?: string;
   CFO_EXPECTED_RECEIVER_PHONE?: string;
 
+  // Direct Google Sheets API v4 Sync (Service Account JSON MUST live in Worker secret)
+  GOOGLE_SHEETS_SPREADSHEET_ID?: string;
+  GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON?: string;
+  GOOGLE_SHEETS_SYNC_ENABLED?: string;
+
   // Gmail OAuth 2.0 (Secrets)
   GMAIL_CLIENT_ID?: string;
   GMAIL_CLIENT_SECRET?: string;

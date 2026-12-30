@@ -343,8 +343,8 @@ test('Contract: Express server.ts fixes missing-field error, derives identity se
   assert.ok(server.includes('authoritativeEmail'), 'server.ts must derive authoritativeEmail');
   assert.ok(server.includes('authoritativeName'), 'server.ts must derive authoritativeName');
   assert.ok(
-    server.includes('rawPaymentDate || new Date().toISOString().slice(0, 10)'),
-    'server.ts must generate paymentDate internally when omitted'
+    server.includes('resolveBusinessPaymentDate(rawPaymentDate, new Date())'),
+    'server.ts must generate paymentDate internally in Asia/Yangon timezone when omitted'
   );
   assert.ok(server.includes('paymentIdempotencyCache'), 'server.ts must support idempotent replay in memory');
   assert.ok(

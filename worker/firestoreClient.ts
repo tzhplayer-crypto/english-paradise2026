@@ -401,6 +401,59 @@ export async function fsListAllRawDocs(
   return items;
 }
 
+export interface RawFirestorePageResult {
+  items: RawFirestoreListItem[];
+  nextPageToken: string;
+}
+
+/**
+ * Fetches exactly one cursor-paginated page from Firestore REST API so large
+ * historical backfills can resume safely without hitting Worker CPU or subrequest caps.
+ */
+export async function fsListPageRawDocs(
+  env: WorkerEnv,
+  collectionName: string,
+  bearerToken: string,
+  options?: { pageSize?: number; pageToken?: string }
+): Promise<RawFirestorePageResult> {
+  const { base } = getFirestoreBaseUrl(env);
+  const pageSize = Math.max(1, Math.min(200, Math.round(options?.pageSize ?? 50)));
+  const qs = new URLSearchParams({ pageSize: String(pageSize) });
+  if (options?.pageToken) qs.set('pageToken', options.pageToken);
+
+  const res = await fetch(`${base}/${collectionName}?${qs.toString()}`, {
+    headers: { Authorization: `Bearer ${bearerToken}` },
+    signal: AbortSignal.timeout(FIRESTORE_FETCH_TIMEOUT_MS),
+  });
+
+  if (res.status === 401 || res.status === 403) {
+    throw new HttpError(403, 'Access denied by Firestore security rules.');
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new HttpError(res.status, `Firestore page list failed: ${errText.slice(0, 200)}`);
+  }
+
+  const payload = (await res.json()) as {
+    documents?: FirestoreDocument[];
+    nextPageToken?: string;
+  };
+
+  const items: RawFirestoreListItem[] = [];
+  for (const doc of payload.documents || []) {
+    const id = doc.name ? doc.name.split('/').pop() || '' : '';
+    if (id) {
+      items.push({ id, fields: doc.fields || {} });
+    }
+  }
+
+  return {
+    items,
+    nextPageToken: typeof payload.nextPageToken === 'string' ? payload.nextPageToken : '',
+  };
+}
+
 export async function fsQueryDocsByField<T>(
   env: WorkerEnv,
   collectionName: string,

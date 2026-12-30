@@ -141,6 +141,9 @@ export function diagnoseDecisionRuleFailures(input: {
       'restoredAt', 'restoredBy', 'restoredByUid',
       'revocationStatus', 'revokedAt', 'revokedBy', 'revokedByUid',
       'revocationReason', 'previousStatus',
+      'normalizedTransactionId', 'source', 'telegramChatId',
+      'extensionEventId', 'approvalDateYangon',
+      'effectiveStartDate', 'effectiveEndDate',
     ]);
     for (const req of subRequired) {
       if (!(req in sub)) issues.push(`sub.missing:${req}`);
@@ -250,6 +253,13 @@ export function diagnoseDecisionRuleFailures(input: {
     checkStr('revokedByUid', 0, 128);
     checkStr('revocationReason', 0, 400);
     checkEnum('previousStatus', ['pending_verification', 'verified', 'rejected', 'active', 'cancelled']);
+    checkStr('normalizedTransactionId', 0, 140);
+    checkEnum('source', ['web_app', 'telegram', 'admin_manual']);
+    checkStr('telegramChatId', 0, 64);
+    checkStr('extensionEventId', 0, 140);
+    checkStr('approvalDateYangon', 0, 40);
+    checkStr('effectiveStartDate', 0, 64);
+    checkStr('effectiveEndDate', 0, 64);
     checkEnum('status', ['pending_verification', 'verified', 'rejected', 'active', 'cancelled']);
     if (!isTimestamp(sub.createdAt)) issues.push(`sub.badType:createdAt:${fieldKind(sub.createdAt)}`);
     if (!isTimestamp(sub.updatedAt)) issues.push(`sub.badType:updatedAt:${fieldKind(sub.updatedAt)}`);

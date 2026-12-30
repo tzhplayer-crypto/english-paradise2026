@@ -424,6 +424,9 @@ service cloud.firestore {
           'restoredAt', 'restoredBy', 'restoredByUid',
           'revocationStatus', 'revokedAt', 'revokedBy', 'revokedByUid',
           'revocationReason', 'previousStatus',
+          'normalizedTransactionId', 'source', 'telegramChatId',
+          'extensionEventId', 'approvalDateYangon',
+          'effectiveStartDate', 'effectiveEndDate',
           'status', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
@@ -499,6 +502,13 @@ service cloud.firestore {
         && (!('revokedByUid' in data) || (data.revokedByUid is string && data.revokedByUid.size() <= 128))
         && (!('revocationReason' in data) || (data.revocationReason is string && data.revocationReason.size() <= 400))
         && (!('previousStatus' in data) || data.previousStatus in ['pending_verification', 'verified', 'rejected', 'active', 'cancelled'])
+        && (!('normalizedTransactionId' in data) || (data.normalizedTransactionId is string && data.normalizedTransactionId.size() <= 140))
+        && (!('source' in data) || data.source in ['web_app', 'telegram', 'admin_manual'])
+        && (!('telegramChatId' in data) || (data.telegramChatId is string && data.telegramChatId.size() <= 64))
+        && (!('extensionEventId' in data) || (data.extensionEventId is string && data.extensionEventId.size() <= 140))
+        && (!('approvalDateYangon' in data) || (data.approvalDateYangon is string && data.approvalDateYangon.size() <= 40))
+        && (!('effectiveStartDate' in data) || (data.effectiveStartDate is string && data.effectiveStartDate.size() <= 64))
+        && (!('effectiveEndDate' in data) || (data.effectiveEndDate is string && data.effectiveEndDate.size() <= 64))
         && data.status in ['pending_verification', 'verified', 'rejected', 'active', 'cancelled']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;

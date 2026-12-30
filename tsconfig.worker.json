@@ -21,7 +21,10 @@
     "server/telegram.ts",
     "src/data/defaultSeed.ts",
     "src/utils/membershipExpiry.ts",
+    "src/utils/membershipRecalc.ts",
     "src/utils/paymentMethods.ts",
+    "src/utils/yangonTime.ts",
+    "src/utils/googleSheetsMapping.ts",
     "src/types.ts"
   ],
   "exclude": ["node_modules", "dist", "dist-worker"]

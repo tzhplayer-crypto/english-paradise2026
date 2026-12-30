@@ -13,6 +13,7 @@ import {
   computePlanEntitlement,
   isLifetimeUserProfile,
 } from './membershipDecision.ts';
+import { resolveBusinessPaymentDate } from '../src/utils/yangonTime.ts';
 
 export type CfoPaymentSource = 'web_app' | 'telegram';
 export type CfoAutoApprovalStateSource = 'firestore_synced' | 'env' | 'default_off';
@@ -91,6 +92,7 @@ export interface CfoAutoDecisionResult {
   auditActor?: string;
   entitlement?: CfoEntitlementSummary;
   writesApplied?: number;
+  ledgerSubscriptionId?: string;
   message?: string;
 }
 
@@ -860,16 +862,42 @@ export async function processCfoAutoDecision(
       };
     }
 
+    const cleanTgChatId = cleanDecisionField(payload.telegramChatId, 64);
+    const txHash = crypto
+      .createHash('sha256')
+      .update(`${eligibility.normalizedTxId}|${cleanTgChatId}|${targetUserId}`)
+      .digest('hex')
+      .slice(0, 20);
+    const deterministicSubId = `sub_tg_${txHash}`;
+    const extensionEventId = `evt_tg_${txHash}`;
+
     const extensionPlan = buildDirectMembershipExtensionWrite({
       targetUserId,
       targetUser,
       plan: eligibility.matchedPlan,
       actorUid: CFO_AUTO_APPROVAL_ACTOR_ID,
+      actorEmail: CFO_AUTO_APPROVAL_ACTOR_EMAIL,
+      ledgerMeta: {
+        subscriptionId: deterministicSubId,
+        extensionEventId,
+        source: 'telegram',
+        telegramChatId: cleanTgChatId,
+        transactionId: cleanDecisionField(payload.transactionId, 120),
+        paymentMethod: cleanDecisionField(payload.paymentMethod, 64) || undefined,
+        amount:
+          Number.isFinite(payload.paidAmount) && payload.paidAmount >= 0
+            ? payload.paidAmount
+            : eligibility.matchedPlan.priceAmount,
+        currency: cleanDecisionField(payload.currency, 16) || 'MMK',
+        paymentDate: resolveBusinessPaymentDate(payload.paymentDate, nowDate),
+        studentEmail: cleanDecisionField(payload.studentEmail, 200) || targetUser.email,
+        studentName: cleanDecisionField(payload.studentName, 120) || targetUser.displayName,
+        actorEmail: CFO_AUTO_APPROVAL_ACTOR_EMAIL,
+      },
       now: nowDate,
     });
 
     await deps.commitWrites(extensionPlan.writes);
-    const cleanTgChatId = cleanDecisionField(payload.telegramChatId, 64);
     markTransactionProcessed(eligibility.normalizedTxId, `tg:${cleanTgChatId}`, nowMs);
 
     return {
@@ -883,6 +911,7 @@ export async function processCfoAutoDecision(
       mode: 'auto_approved',
       auditActor: CFO_AUTO_APPROVAL_ACTOR_ID,
       writesApplied: extensionPlan.writes.length,
+      ledgerSubscriptionId: extensionPlan.ledgerSubscriptionId,
       entitlement: {
         planId: eligibility.matchedPlan.id,
         planName: eligibility.matchedPlan.name,
@@ -892,7 +921,7 @@ export async function processCfoAutoDecision(
         membershipExpiresAt: extensionPlan.membershipExpiresAt,
         allowedModules: extensionPlan.allowedModules,
       },
-      message: 'Telegram payment verified and Website student membership extended.',
+      message: 'Telegram payment verified, ledger record created, and Website student membership extended.',
     };
   }
 

@@ -42,6 +42,7 @@ import { AdminPushNotificationsPanel } from '../components/admin/AdminPushNotifi
 import { AdminAdvertisementsPanel } from '../components/admin/AdminAdvertisementsPanel';
 import { AdminStudentDevicesModal } from '../components/admin/AdminStudentDevicesModal';
 import { PaymentAiRetryQueueCard } from '../components/admin/PaymentAiRetryQueueCard';
+import { AdminGoogleSheetsCard } from '../components/admin/AdminGoogleSheetsCard';
 import { SectionManagerPanel } from '../components/admin/SectionManagerPanel';
 import { BilingualContentEditorPanel } from '../components/admin/BilingualContentEditorPanel';
 import { NavigationManagerPanel } from '../components/admin/NavigationManagerPanel';
@@ -2972,8 +2973,9 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
             <ThemeCustomizerPanel onToast={showToast} />
           </div>
 
-          <div className="xl:col-span-12">
+          <div className="xl:col-span-12 space-y-6">
             <AdminIntegrationsStatusPanel />
+            <AdminGoogleSheetsCard onToast={showToast} />
           </div>
         </div>
       )}

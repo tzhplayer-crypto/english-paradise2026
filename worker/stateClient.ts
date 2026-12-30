@@ -439,3 +439,165 @@ export async function verifyOtpChallengeAtomic(
   }
   return { ok: true, challengeId: data.challengeId || params.challengeId };
 }
+
+// --- Durable Google Sheets Sync Outbox ---
+
+export interface SheetsOutboxItem {
+  eventId: string;
+  entityType: string;
+  entityId: string;
+  operation: string;
+  payload: Record<string, unknown>;
+  attempts: number;
+  maxAttempts: number;
+  lastError?: string;
+  createdAt: number;
+}
+
+export interface SheetsBackfillCursorState {
+  phase: 'users' | 'subscriptions' | 'done';
+  usersPageToken: string;
+  subscriptionsPageToken: string;
+  processedUsers: number;
+  processedSubscriptions: number;
+  summary: {
+    toCreate: number;
+    toUpdate: number;
+    skipped: number;
+    failed: number;
+  };
+  dryRun: boolean;
+  updatedAt: string;
+}
+
+export interface SheetsOutboxStatusSummary {
+  counts: {
+    pending: number;
+    processing: number;
+    retry: number;
+    completed: number;
+    dead_letter: number;
+  };
+  recent: Array<{
+    eventId: string;
+    entityType: string;
+    entityId: string;
+    operation: string;
+    status: string;
+    attempts: number;
+    maxAttempts: number;
+    nextRetryAt: number;
+    lastError?: string;
+    createdAt: number;
+    updatedAt: number;
+    completedAt?: number;
+  }>;
+  backfillState: SheetsBackfillCursorState | null;
+}
+
+export async function enqueueSheetsOutboxAtomic(
+  env: WorkerEnv,
+  params: {
+    eventId: string;
+    entityType: 'user' | 'subscription' | 'history' | 'reconcile';
+    entityId: string;
+    operation: string;
+    payload: Record<string, unknown>;
+    maxAttempts?: number;
+  }
+): Promise<{ ok: boolean; enqueued?: boolean; deduplicated?: boolean; error?: string }> {
+  const { status, data } = await callDo<{
+    ok?: boolean;
+    enqueued?: boolean;
+    deduplicated?: boolean;
+    error?: string;
+  }>(env, '/sheets/enqueue', params);
+  return {
+    ok: status < 400 && Boolean(data.ok),
+    enqueued: data.enqueued,
+    deduplicated: data.deduplicated,
+    error: data.error,
+  };
+}
+
+export async function claimSheetsOutboxBatch(
+  env: WorkerEnv,
+  options?: { limit?: number; leaseMs?: number }
+): Promise<SheetsOutboxItem[]> {
+  const { status, data } = await callDo<{ ok?: boolean; items?: SheetsOutboxItem[] }>(
+    env,
+    '/sheets/claim',
+    options || {}
+  );
+  if (status >= 400 || !data.ok) return [];
+  return Array.isArray(data.items) ? data.items : [];
+}
+
+export async function completeSheetsOutboxEvent(
+  env: WorkerEnv,
+  eventId: string
+): Promise<void> {
+  await callDo(env, '/sheets/complete', { eventId });
+}
+
+export async function failSheetsOutboxEvent(
+  env: WorkerEnv,
+  params: { eventId: string; error: string; permanent?: boolean }
+): Promise<{ status?: string; attempts?: number; nextRetryAt?: number; backoffMs?: number }> {
+  const { data } = await callDo<{
+    status?: string;
+    attempts?: number;
+    nextRetryAt?: number;
+    backoffMs?: number;
+  }>(env, '/sheets/fail', params);
+  return data;
+}
+
+export async function listSheetsOutboxStatus(
+  env: WorkerEnv,
+  limit = 25
+): Promise<SheetsOutboxStatusSummary> {
+  const { data } = await callDo<{
+    ok?: boolean;
+    counts?: SheetsOutboxStatusSummary['counts'];
+    recent?: SheetsOutboxStatusSummary['recent'];
+    backfillState?: SheetsBackfillCursorState | null;
+  }>(env, '/sheets/list', { limit });
+  return {
+    counts: data.counts || {
+      pending: 0,
+      processing: 0,
+      retry: 0,
+      completed: 0,
+      dead_letter: 0,
+    },
+    recent: Array.isArray(data.recent) ? data.recent : [],
+    backfillState: data.backfillState ?? null,
+  };
+}
+
+export async function retrySheetsOutboxEvents(
+  env: WorkerEnv,
+  params: { eventId?: string; retryAllFailed?: boolean }
+): Promise<{ ok: boolean; resetCount: number }> {
+  const { data } = await callDo<{ ok?: boolean; resetCount?: number }>(
+    env,
+    '/sheets/retry',
+    params
+  );
+  return { ok: Boolean(data.ok), resetCount: Number(data.resetCount || 0) };
+}
+
+export async function manageSheetsBackfillState(
+  env: WorkerEnv,
+  action: 'get' | 'set' | 'reset',
+  state?: SheetsBackfillCursorState | null
+): Promise<SheetsBackfillCursorState | null> {
+  const { data } = await callDo<{ state?: SheetsBackfillCursorState | null }>(
+    env,
+    '/sheets/backfill-state',
+    { action, state }
+  );
+  return data.state ?? null;
+}
+

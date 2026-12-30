@@ -16,6 +16,16 @@ import {
   handleScheduledAdvertisementExpirations,
   registerAdvertisementRoutes,
 } from './advertisements.ts';
+import { registerGoogleSheetsRoutes } from './sheetsRoutes.ts';
+import {
+  enqueueSheetsSubscriptionSync,
+  processDueSheetsOutbox,
+} from './sheetsOutbox.ts';
+import {
+  findNormalizedDuplicateSubscriptions,
+  normalizeTransactionIdCanonical,
+} from '../src/utils/membershipRecalc.ts';
+import { resolveBusinessPaymentDate } from '../src/utils/yangonTime.ts';
 import {
   buildUnexpectedOcrFailureResult,
   handleScheduledPaymentAiRetries,
@@ -1521,8 +1531,8 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
         400
       );
     }
-    // paymentDate is optional from clients; generate YYYY-MM-DD internally on the server for legacy storage.
-    paymentDate = paymentDate || new Date().toISOString().slice(0, 10);
+    // paymentDate is optional from clients; derive YYYY-MM-DD in Asia/Yangon business timezone.
+    paymentDate = resolveBusinessPaymentDate(paymentDate, new Date());
     if (!screenshotFile) {
       return c.json(
         { error: 'Please upload your payment screenshot (JPG, JPEG, PNG, or WebP, max 5 MB).' },
@@ -1573,7 +1583,7 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
       );
     }
 
-    const normalizedTx = transactionId.toLowerCase();
+    const normalizedTx = normalizeTransactionIdCanonical(transactionId);
     let duplicateCheckFailed = false;
     const [existingSubs, resolvedPlan, siteSettingsDoc] = await Promise.all([
       fsQueryDocsByField<MembershipSubscription>(
@@ -1647,17 +1657,46 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
       }
     }
     if (normalizedTx) {
-      const dupTx = existingSubs.find(
-        (item) =>
-          item.status !== 'rejected' &&
-          String(item.transactionId || item.paymentReference || '').trim().toLowerCase() ===
-            normalizedTx
-      );
-      if (dupTx) {
+      const userDup = findNormalizedDuplicateSubscriptions(existingSubs, transactionId);
+      if (userDup.length > 0) {
         return c.json(
           { error: 'This Transaction ID has already been submitted for verification.' },
           409
         );
+      }
+      // Global cross-customer duplicate check across ALL payment records (exact + normalized)
+      const [globalNormMatches, globalExactMatches] = await Promise.all([
+        fsQueryDocsByField<MembershipSubscription>(
+          c.env,
+          'membershipSubscriptions',
+          'normalizedTransactionId',
+          normalizedTx,
+          paymentFirestoreToken,
+          10
+        ).catch(() => null),
+        fsQueryDocsByField<MembershipSubscription>(
+          c.env,
+          'membershipSubscriptions',
+          'transactionId',
+          transactionId.trim(),
+          paymentFirestoreToken,
+          10
+        ).catch(() => null),
+      ]);
+      if (globalNormMatches === null && globalExactMatches === null) {
+        duplicateCheckFailed = true;
+      } else {
+        const merged = [...(globalNormMatches || []), ...(globalExactMatches || [])];
+        const globalDup = findNormalizedDuplicateSubscriptions(merged, transactionId);
+        if (globalDup.length > 0) {
+          return c.json(
+            {
+              error:
+                'This Transaction ID has already been used on another payment record. If this is an error, contact support for manual verification.',
+            },
+            409
+          );
+        }
       }
     }
     if (
@@ -1764,7 +1803,9 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
       amount,
       currency,
       paymentVerified: false,
+      source: 'web_app',
       ...(transactionId ? { paymentReference: transactionId, transactionId } : {}),
+      ...(normalizedTx ? { normalizedTransactionId: normalizedTx } : {}),
       paymentDate,
       ...(idempotencyKey ? { idempotencyKey } : {}),
       screenshotAttached: imagekitUploadStatus === 'stored',
@@ -1879,6 +1920,17 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
       throw commitErr;
     }
 
+    // Non-blocking enqueue for direct Google Sheets sync outbox
+    await enqueueSheetsSubscriptionSync(c.env, {
+      subscriptionId: subId,
+      userId: caller.uid,
+      eventType: 'Payment Submitted',
+      newStatus: 'pending_verification',
+      actor: authoritativeEmail,
+      source: 'web_app',
+      eventKey: 'submitted',
+    });
+
     const ocrEnabled = isGeminiOcrAutoApprovalEnabled(c.env);
     const immediateResponsePayload = {
       subscriptionId: subId,
@@ -1967,43 +2019,68 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
                   );
                 }
 
-                const effectiveTxId = normalizeTransactionId(
+                const effectiveTxId = normalizeTransactionIdCanonical(
                   transactionId || ocrResult.transactionId || ''
                 );
 
                 if (ocrResult.transactionId && !transactionId) {
-                  const ocrTxLower = ocrResult.transactionId.trim().toLowerCase();
-                  if (
-                    existingSubs.some(
-                      (item) =>
-                        item.id !== subId &&
-                        item.status !== 'rejected' &&
-                        String(item.transactionId || item.paymentReference || '')
-                          .trim()
-                          .toLowerCase() === ocrTxLower
-                    )
-                  ) {
+                  const localDup = findNormalizedDuplicateSubscriptions(
+                    existingSubs,
+                    ocrResult.transactionId,
+                    { excludeSubId: subId }
+                  );
+                  if (localDup.length > 0) {
                     throw new Error(
                       'Duplicate transaction ID detected from receipt OCR. Manual review required.'
                     );
                   }
 
-                  const globalMatches = await fsQueryDocsByField<MembershipSubscription>(
-                    envSnapshot,
-                    'membershipSubscriptions',
-                    'transactionId',
-                    ocrResult.transactionId.trim(),
-                    paymentFirestoreToken,
-                    5
-                  ).catch(() => null);
-                  if (globalMatches === null) {
+                  const [globalNormMatches, globalExactMatches, globalRefMatches] = await Promise.all([
+                    fsQueryDocsByField<MembershipSubscription>(
+                      envSnapshot,
+                      'membershipSubscriptions',
+                      'normalizedTransactionId',
+                      effectiveTxId,
+                      paymentFirestoreToken,
+                      10
+                    ).catch(() => null),
+                    fsQueryDocsByField<MembershipSubscription>(
+                      envSnapshot,
+                      'membershipSubscriptions',
+                      'transactionId',
+                      ocrResult.transactionId.trim(),
+                      paymentFirestoreToken,
+                      10
+                    ).catch(() => null),
+                    fsQueryDocsByField<MembershipSubscription>(
+                      envSnapshot,
+                      'membershipSubscriptions',
+                      'paymentReference',
+                      ocrResult.transactionId.trim(),
+                      paymentFirestoreToken,
+                      10
+                    ).catch(() => null),
+                  ]);
+                  if (
+                    globalNormMatches === null &&
+                    globalExactMatches === null &&
+                    globalRefMatches === null
+                  ) {
                     throw new Error(
                       'Global duplicate transaction check unavailable. Manual review required.'
                     );
                   }
-                  if (
-                    globalMatches.some((item) => item.id !== subId && item.status !== 'rejected')
-                  ) {
+                  const combined = [
+                    ...(globalNormMatches || []),
+                    ...(globalExactMatches || []),
+                    ...(globalRefMatches || []),
+                  ];
+                  const globalDup = findNormalizedDuplicateSubscriptions(
+                    combined,
+                    ocrResult.transactionId,
+                    { excludeSubId: subId }
+                  );
+                  if (globalDup.length > 0) {
                     throw new Error(
                       'Duplicate transaction ID detected from receipt OCR. Manual review required.'
                     );
@@ -2101,6 +2178,16 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
                 if (reservedTxId) {
                   await commitProcessedTxAtomic(envSnapshot, reservedTxId, subId).catch(() => {});
                 }
+                await enqueueSheetsSubscriptionSync(envSnapshot, {
+                  subscriptionId: subId,
+                  userId: callerUid,
+                  eventType: 'New Subscription',
+                  previousStatus: 'pending_verification',
+                  newStatus: 'approved',
+                  actor: 'Gemini OCR Auto Approval',
+                  source: 'web_app',
+                  eventKey: 'ocr_approved',
+                });
               } catch (approvalErr) {
                 if (reservedTxId) {
                   await releaseProcessedTxAtomic(envSnapshot, reservedTxId, subId).catch(() => {});
@@ -3612,27 +3699,111 @@ app.post('/api/admin/memberships/:subId/decision', requireAuth, async (c) => {
       });
     }
 
-    let authMode: 'service-account' | 'caller-token' | undefined;
-    if (approve) {
-      await fsCommit(c.env, plan.writes, caller.idToken);
-    } else {
-      const subWrite = plan.writes.find(
-        (w) => w.collection === 'membershipSubscriptions' && w.docId === subId
+    const subWrite = plan.writes.find(
+      (w) => w.collection === 'membershipSubscriptions' && w.docId === subId
+    );
+    if (subWrite && subDocMeta.updateTime) {
+      subWrite.currentUpdateTime = subDocMeta.updateTime;
+    }
+
+    const txId = normalizeTransactionIdCanonical(
+      subDoc.transactionId || subDoc.paymentReference || ''
+    );
+    let reservedManualTxId = '';
+
+    if (approve && txId && txId.length >= 4) {
+      // Final global normalized duplicate check across ALL customers before manual approval
+      const rawTxStr = String(subDoc.transactionId || subDoc.paymentReference || '').trim();
+      const [normMatches, exactMatches, refMatches] = await Promise.all([
+        fsQueryDocsByField<MembershipSubscription>(
+          c.env,
+          'membershipSubscriptions',
+          'normalizedTransactionId',
+          txId,
+          caller.idToken,
+          10
+        ).catch(() => []),
+        rawTxStr
+          ? fsQueryDocsByField<MembershipSubscription>(
+              c.env,
+              'membershipSubscriptions',
+              'transactionId',
+              rawTxStr,
+              caller.idToken,
+              10
+            ).catch(() => [])
+          : Promise.resolve([]),
+        rawTxStr
+          ? fsQueryDocsByField<MembershipSubscription>(
+              c.env,
+              'membershipSubscriptions',
+              'paymentReference',
+              rawTxStr,
+              caller.idToken,
+              10
+            ).catch(() => [])
+          : Promise.resolve([]),
+      ]);
+      const globalDup = findNormalizedDuplicateSubscriptions(
+        [...normMatches, ...exactMatches, ...refMatches],
+        txId,
+        { excludeSubId: subId }
       );
-      if (subWrite && subDocMeta.updateTime) {
-        subWrite.currentUpdateTime = subDocMeta.updateTime;
+      if (globalDup.some((d) => d.status === 'verified' || d.status === 'active')) {
+        return c.json(
+          {
+            error:
+              'Duplicate transaction ID detected: another approved payment already uses this transaction reference. Keep this request in Manual Review or reject it.',
+            code: 'DUPLICATE_TRANSACTION_ID',
+          },
+          409
+        );
       }
+
+      // Atomic reservation to prevent concurrent manual+auto or double-admin approval races
+      const reservation = await reserveProcessedTxAtomic(c.env, txId, subId);
+      if (!reservation.ok || reservation.duplicate) {
+        return c.json(
+          {
+            error:
+              'This transaction ID is currently being approved or has already been processed for another payment.',
+            code: 'CONCURRENT_OR_DUPLICATE_TX',
+          },
+          409
+        );
+      }
+      reservedManualTxId = txId;
+    }
+
+    let authMode: 'service-account' | 'caller-token' | undefined;
+    try {
       authMode = await commitWorkerAdminMembershipWrites(c.env, caller, plan.writes);
+    } catch (commitErr) {
+      if (reservedManualTxId) {
+        await releaseProcessedTxAtomic(c.env, reservedManualTxId, subId).catch(() => {});
+      }
+      throw commitErr;
     }
 
     // Record manual approval tx ID in Durable Object so later automated callbacks detect duplicates
     let notificationResult: Awaited<ReturnType<typeof sendMembershipRenewalNotification>> | null =
       null;
     if (approve) {
-      const txId = normalizeTransactionId(subDoc.transactionId || subDoc.paymentReference || '');
-      if (txId && txId.length >= 4) {
-        await commitProcessedTxAtomic(c.env, txId, subId).catch(() => {});
+      if (reservedManualTxId) {
+        await commitProcessedTxAtomic(c.env, reservedManualTxId, subId).catch(() => {});
       }
+
+      // Non-blocking enqueue for direct Google Sheets sync outbox
+      await enqueueSheetsSubscriptionSync(c.env, {
+        subscriptionId: subId,
+        userId: targetUserId,
+        eventType: targetUser?.membershipStatus === 'approved' ? 'Renewal' : 'New Subscription',
+        previousStatus: subDoc.status,
+        newStatus: 'approved',
+        actor: caller.email || caller.uid,
+        source: (subDoc as { source?: string }).source || 'web_app',
+        eventKey: 'approved',
+      });
 
       // Send idempotent localized membership renewal/extension notification ONLY AFTER fsCommit succeeds
       if (targetUserId && targetUserId !== 'guest' && isValidFirestoreId(targetUserId)) {
@@ -3646,6 +3817,18 @@ app.post('/api/admin/memberships/:subId/decision', requireAuth, async (c) => {
           return null;
         });
       }
+    } else {
+      await enqueueSheetsSubscriptionSync(c.env, {
+        subscriptionId: subId,
+        userId: targetUserId,
+        eventType: 'Rejection',
+        previousStatus: subDoc.status,
+        newStatus: 'rejected',
+        actor: caller.email || caller.uid,
+        source: (subDoc as { source?: string }).source || 'web_app',
+        notes: rejectionReason,
+        eventKey: 'rejected',
+      });
     }
 
     return c.json({
@@ -3743,10 +3926,24 @@ app.post('/api/admin/memberships/:subId/revoke', requireAuth, async (c) => {
         })
       : null;
 
+    const remainingSubscriptions =
+      targetUserId && targetUserId !== 'guest' && isValidFirestoreId(targetUserId)
+        ? await fsQueryDocsByField<MembershipSubscription>(
+            c.env,
+            'membershipSubscriptions',
+            'userId',
+            targetUserId,
+            caller.idToken,
+            200
+          ).catch(() => undefined)
+        : undefined;
+
     const plan = buildMembershipRevokeWrites({
       subId,
       subDoc,
       targetUser,
+      remainingSubscriptions,
+      fallbackPlans: DEFAULT_MEMBERSHIP_PLANS,
       reason,
       confirmReRevoke,
       actorEmailOrId: caller.email || caller.uid,
@@ -3773,6 +3970,18 @@ app.post('/api/admin/memberships/:subId/revoke', requireAuth, async (c) => {
 
     const authMode = await commitWorkerAdminMembershipWrites(c.env, caller, plan.writes);
 
+    await enqueueSheetsSubscriptionSync(c.env, {
+      subscriptionId: subId,
+      userId: targetUserId,
+      eventType: 'Revocation',
+      previousStatus: plan.previousStatus,
+      newStatus: 'revoked',
+      actor: caller.email || caller.uid,
+      source: (subDoc as { source?: string }).source || 'web_app',
+      notes: reason,
+      eventKey: `revoked_${plan.revokedAt.replace(/[^a-zA-Z0-9]/g, '').slice(0, 14)}`,
+    });
+
     return c.json({
       ok: true,
       subscriptionId: subId,
@@ -3784,6 +3993,10 @@ app.post('/api/admin/memberships/:subId/revoke', requireAuth, async (c) => {
       revocationReason: reason,
       previousStatus: plan.previousStatus,
       alreadyRevoked: Boolean(plan.alreadyRevoked),
+      remainingActiveAccess: Boolean(plan.remainingActiveAccess),
+      effectiveMembershipStatus: plan.effectiveMembershipStatus,
+      effectivePlanId: plan.effectivePlanId,
+      effectivePlanName: plan.effectivePlanName,
       authMode,
     });
   } catch (err) {
@@ -3869,6 +4082,17 @@ app.post('/api/admin/memberships/:subId/archive', requireAuth, async (c) => {
 
     const authMode = await commitWorkerAdminMembershipWrites(c.env, caller, plan.writes);
 
+    await enqueueSheetsSubscriptionSync(c.env, {
+      subscriptionId: subId,
+      userId: subDoc.userId,
+      eventType: 'Archived',
+      previousStatus: subDoc.status,
+      newStatus: 'archived',
+      actor: caller.email || caller.uid,
+      source: (subDoc as { source?: string }).source || 'web_app',
+      eventKey: `archived_${plan.archivedAt.replace(/[^a-zA-Z0-9]/g, '').slice(0, 14)}`,
+    });
+
     return c.json({
       ok: true,
       subscriptionId: subId,
@@ -3940,6 +4164,17 @@ app.post('/api/admin/memberships/:subId/restore', requireAuth, async (c) => {
     }
 
     const authMode = await commitWorkerAdminMembershipWrites(c.env, caller, plan.writes);
+
+    await enqueueSheetsSubscriptionSync(c.env, {
+      subscriptionId: subId,
+      userId: subDoc.userId,
+      eventType: 'Restored',
+      previousStatus: 'archived',
+      newStatus: subDoc.status,
+      actor: caller.email || caller.uid,
+      source: (subDoc as { source?: string }).source || 'web_app',
+      eventKey: `restored_${plan.restoredAt.replace(/[^a-zA-Z0-9]/g, '').slice(0, 14)}`,
+    });
 
     return c.json({
       ok: true,
@@ -4535,6 +4770,21 @@ app.post('/api/cfo/auto-decision', async (c) => {
       if (result.approved && normalizedTxId && txSubKey) {
         await commitProcessedTxAtomic(c.env, normalizedTxId, txSubKey).catch(() => {});
         committed = true;
+      }
+
+      if (result.approved) {
+        const syncSubId =
+          result.ledgerSubscriptionId || cleanDecisionField(payload.subscriptionId, 128);
+        if (syncSubId) {
+          await enqueueSheetsSubscriptionSync(c.env, {
+            subscriptionId: syncSubId,
+            eventType: payload.source === 'telegram' ? 'Extension' : 'New Subscription',
+            newStatus: 'approved',
+            actor: 'CFO Auto Approval',
+            source: payload.source,
+            eventKey: payload.source === 'telegram' ? 'tg_extension' : 'cfo_approved',
+          });
+        }
       }
 
       const { httpStatus, ...body } = result;
@@ -5276,6 +5526,7 @@ registerDeviceSessionRoutes(app);
 registerPushRoutes(app);
 registerWritingTelegramRoutes(app);
 registerAdvertisementRoutes(app);
+registerGoogleSheetsRoutes(app, requireAuth);
 
 app.onError((err, c) => errorResponse(c, err, 'Request failed.'));
 app.notFound((c) => c.json({ error: 'API route not found.' }, 404));
@@ -5292,6 +5543,7 @@ export default {
         handleScheduledPush(env),
         handleScheduledPaymentAiRetries(env),
         handleScheduledAdvertisementExpirations(env),
+        processDueSheetsOutbox(env, { limit: 10 }),
       ])
     );
   },

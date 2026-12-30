@@ -487,6 +487,13 @@ export interface MembershipSubscription {
 
   // Verification
   paymentMethod?: string;
+  normalizedTransactionId?: string;
+  source?: 'web_app' | 'telegram' | 'admin_manual';
+  telegramChatId?: string;
+  extensionEventId?: string;
+  approvalDateYangon?: string;
+  effectiveStartDate?: string;
+  effectiveEndDate?: string;
   verifiedBy?: string;
   verifiedByUid?: string;
   verifiedAt?: string;

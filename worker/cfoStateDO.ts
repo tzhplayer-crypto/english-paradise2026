@@ -88,6 +88,23 @@ export class CfoStateDurableObject {
         consumed_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_otp_challenges_email_status ON otp_challenges(canonical_email, purpose, status);
+      CREATE TABLE IF NOT EXISTS sheets_sync_outbox (
+        event_id TEXT PRIMARY KEY,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        operation TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 8,
+        next_retry_at INTEGER NOT NULL,
+        lease_expires_at INTEGER,
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        completed_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_sheets_outbox_status_retry ON sheets_sync_outbox(status, next_retry_at);
     `);
     this.initialized = true;
   }
@@ -1217,6 +1234,311 @@ export class CfoStateDurableObject {
           'pending'
         );
         return this.json({ ok: true, verified: true, challengeId });
+      }
+
+      // --- Durable Google Sheets Sync Outbox ---
+      if (path === '/sheets/enqueue' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          eventId?: string;
+          entityType?: string;
+          entityId?: string;
+          operation?: string;
+          payload?: unknown;
+          maxAttempts?: number;
+        };
+        const eventId = typeof body.eventId === 'string' ? body.eventId.trim().slice(0, 160) : '';
+        const entityType = typeof body.entityType === 'string' ? body.entityType.trim().slice(0, 48) : '';
+        const entityId = typeof body.entityId === 'string' ? body.entityId.trim().slice(0, 160) : '';
+        const operation = typeof body.operation === 'string' ? body.operation.trim().slice(0, 64) : '';
+        if (!eventId || !entityType || !entityId || !operation) {
+          return this.json({ ok: false, error: 'Missing required outbox event fields.' }, 400);
+        }
+        const payloadJson = JSON.stringify(body.payload ?? {});
+        if (payloadJson.length > 32_768) {
+          return this.json({ ok: false, error: 'Outbox payload too large.' }, 400);
+        }
+        const maxAttempts = Math.max(1, Math.min(20, Math.round(Number(body.maxAttempts || 8))));
+
+        const existing = sql
+          .exec('SELECT status FROM sheets_sync_outbox WHERE event_id = ?', eventId)
+          .toArray();
+        if (existing.length > 0) {
+          const curStatus = String(existing[0].status);
+          if (curStatus === 'completed') {
+            return this.json({ ok: true, enqueued: false, deduplicated: true, eventId });
+          }
+          // Refresh payload for still-pending / retry / failed events without wiping attempts
+          sql.exec(
+            'UPDATE sheets_sync_outbox SET payload_json = ?, updated_at = ? WHERE event_id = ?',
+            payloadJson,
+            now,
+            eventId
+          );
+          return this.json({ ok: true, enqueued: false, updated: true, eventId });
+        }
+
+        sql.exec(
+          `INSERT INTO sheets_sync_outbox (
+            event_id, entity_type, entity_id, operation, payload_json,
+            status, attempts, max_attempts, next_retry_at, lease_expires_at,
+            last_error, created_at, updated_at, completed_at
+          ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, NULL, NULL, ?, ?, NULL)`,
+          eventId,
+          entityType,
+          entityId,
+          operation,
+          payloadJson,
+          maxAttempts,
+          now,
+          now,
+          now
+        );
+        return this.json({ ok: true, enqueued: true, eventId });
+      }
+
+      if (path === '/sheets/claim' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          limit?: number;
+          leaseMs?: number;
+        };
+        const limit = Math.max(1, Math.min(25, Math.round(Number(body.limit || 10))));
+        const leaseMs = Math.max(10_000, Math.min(300_000, Math.round(Number(body.leaseMs || 60_000))));
+
+        // Reclaim expired processing leases back to retry
+        sql.exec(
+          `UPDATE sheets_sync_outbox
+           SET status = 'retry', lease_expires_at = NULL, updated_at = ?
+           WHERE status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`,
+          now,
+          now
+        );
+
+        const rows = sql
+          .exec(
+            `SELECT event_id, entity_type, entity_id, operation, payload_json, status, attempts, max_attempts, next_retry_at, last_error, created_at, updated_at
+             FROM sheets_sync_outbox
+             WHERE status IN ('pending', 'retry') AND next_retry_at <= ?
+             ORDER BY created_at ASC
+             LIMIT ?`,
+            now,
+            limit
+          )
+          .toArray();
+
+        const claimed = [];
+        for (const row of rows) {
+          const eventId = String(row.event_id);
+          sql.exec(
+            `UPDATE sheets_sync_outbox
+             SET status = 'processing', lease_expires_at = ?, updated_at = ?
+             WHERE event_id = ?`,
+            now + leaseMs,
+            now,
+            eventId
+          );
+          let payload: unknown = {};
+          try {
+            payload = JSON.parse(String(row.payload_json || '{}'));
+          } catch {
+            payload = {};
+          }
+          claimed.push({
+            eventId,
+            entityType: String(row.entity_type),
+            entityId: String(row.entity_id),
+            operation: String(row.operation),
+            payload,
+            attempts: Number(row.attempts || 0),
+            maxAttempts: Number(row.max_attempts || 8),
+            lastError: row.last_error ? String(row.last_error) : undefined,
+            createdAt: Number(row.created_at || now),
+          });
+        }
+
+        return this.json({ ok: true, items: claimed });
+      }
+
+      if (path === '/sheets/complete' && request.method === 'POST') {
+        const body = (await request.json()) as { eventId?: string };
+        const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : '';
+        if (!eventId) return this.json({ ok: false, error: 'Missing eventId.' }, 400);
+        sql.exec(
+          `UPDATE sheets_sync_outbox
+           SET status = 'completed', lease_expires_at = NULL, last_error = NULL, completed_at = ?, updated_at = ?
+           WHERE event_id = ?`,
+          now,
+          now,
+          eventId
+        );
+        return this.json({ ok: true, eventId });
+      }
+
+      if (path === '/sheets/fail' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          eventId?: string;
+          error?: string;
+          permanent?: boolean;
+        };
+        const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : '';
+        if (!eventId) return this.json({ ok: false, error: 'Missing eventId.' }, 400);
+        const safeErr = String(body.error || 'Sync error').replace(/[\r\n\0]+/g, ' ').slice(0, 400);
+
+        const rows = sql
+          .exec('SELECT attempts, max_attempts FROM sheets_sync_outbox WHERE event_id = ?', eventId)
+          .toArray();
+        if (rows.length === 0) return this.json({ ok: false, error: 'Event not found.' }, 404);
+
+        const nextAttempts = Number(rows[0].attempts || 0) + 1;
+        const maxAttempts = Number(rows[0].max_attempts || 8);
+        const isDeadLetter = Boolean(body.permanent) || nextAttempts >= maxAttempts;
+        // Exponential backoff: 1m, 2m, 4m, 8m, ... capped at 6h
+        const backoffMs = Math.min(60_000 * Math.pow(2, Math.max(0, nextAttempts - 1)), 6 * 60 * 60 * 1000);
+        const nextRetryAt = isDeadLetter ? now : now + backoffMs;
+        const nextStatus = isDeadLetter ? 'dead_letter' : 'retry';
+
+        sql.exec(
+          `UPDATE sheets_sync_outbox
+           SET status = ?, attempts = ?, next_retry_at = ?, lease_expires_at = NULL, last_error = ?, updated_at = ?
+           WHERE event_id = ?`,
+          nextStatus,
+          nextAttempts,
+          nextRetryAt,
+          safeErr,
+          now,
+          eventId
+        );
+
+        return this.json({
+          ok: true,
+          eventId,
+          status: nextStatus,
+          attempts: nextAttempts,
+          nextRetryAt,
+          backoffMs: isDeadLetter ? 0 : backoffMs,
+        });
+      }
+
+      if (path === '/sheets/list' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as { limit?: number };
+        const limit = Math.max(1, Math.min(100, Math.round(Number(body.limit || 25))));
+
+        const countRows = sql
+          .exec('SELECT status, COUNT(*) as cnt FROM sheets_sync_outbox GROUP BY status')
+          .toArray();
+        const counts: Record<string, number> = {
+          pending: 0,
+          processing: 0,
+          retry: 0,
+          completed: 0,
+          dead_letter: 0,
+        };
+        for (const r of countRows) {
+          counts[String(r.status)] = Number(r.cnt || 0);
+        }
+
+        const recentRows = sql
+          .exec(
+            `SELECT event_id, entity_type, entity_id, operation, status, attempts, max_attempts, next_retry_at, last_error, created_at, updated_at, completed_at
+             FROM sheets_sync_outbox
+             ORDER BY updated_at DESC
+             LIMIT ?`,
+            limit
+          )
+          .toArray();
+
+        const recent = recentRows.map((r) => ({
+          eventId: String(r.event_id),
+          entityType: String(r.entity_type),
+          entityId: String(r.entity_id),
+          operation: String(r.operation),
+          status: String(r.status),
+          attempts: Number(r.attempts || 0),
+          maxAttempts: Number(r.max_attempts || 8),
+          nextRetryAt: Number(r.next_retry_at || 0),
+          lastError: r.last_error ? String(r.last_error) : undefined,
+          createdAt: Number(r.created_at || 0),
+          updatedAt: Number(r.updated_at || 0),
+          completedAt: r.completed_at ? Number(r.completed_at) : undefined,
+        }));
+
+        const backfillRows = sql
+          .exec('SELECT value_json FROM kv_state WHERE key = ?', 'sheets:backfill_state')
+          .toArray();
+        let backfillState: unknown = null;
+        if (backfillRows.length > 0) {
+          try {
+            backfillState = JSON.parse(String(backfillRows[0].value_json));
+          } catch {
+            backfillState = null;
+          }
+        }
+
+        return this.json({ ok: true, counts, recent, backfillState });
+      }
+
+      if (path === '/sheets/retry' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          eventId?: string;
+          retryAllFailed?: boolean;
+        };
+        if (body.eventId && typeof body.eventId === 'string') {
+          const eventId = body.eventId.trim();
+          sql.exec(
+            `UPDATE sheets_sync_outbox
+             SET status = 'pending', next_retry_at = ?, lease_expires_at = NULL, updated_at = ?
+             WHERE event_id = ? AND status IN ('retry', 'dead_letter', 'pending')`,
+            now,
+            now,
+            eventId
+          );
+          return this.json({ ok: true, resetCount: 1, eventId });
+        }
+        if (body.retryAllFailed) {
+          const before = sql
+            .exec(`SELECT COUNT(*) as cnt FROM sheets_sync_outbox WHERE status IN ('retry', 'dead_letter')`)
+            .toArray();
+          const resetCount = Number(before[0]?.cnt || 0);
+          sql.exec(
+            `UPDATE sheets_sync_outbox
+             SET status = 'pending', next_retry_at = ?, lease_expires_at = NULL, updated_at = ?
+             WHERE status IN ('retry', 'dead_letter')`,
+            now,
+            now
+          );
+          return this.json({ ok: true, resetCount });
+        }
+        return this.json({ ok: false, error: 'Specify eventId or retryAllFailed: true.' }, 400);
+      }
+
+      if (path === '/sheets/backfill-state' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          action?: 'get' | 'set' | 'reset';
+          state?: unknown;
+        };
+        if (body.action === 'reset') {
+          sql.exec('DELETE FROM kv_state WHERE key = ?', 'sheets:backfill_state');
+          return this.json({ ok: true, state: null });
+        }
+        if (body.action === 'set') {
+          sql.exec(
+            'INSERT OR REPLACE INTO kv_state (key, value_json, expires_at) VALUES (?, ?, NULL)',
+            'sheets:backfill_state',
+            JSON.stringify(body.state ?? {})
+          );
+          return this.json({ ok: true, state: body.state ?? null });
+        }
+        const rows = sql
+          .exec('SELECT value_json FROM kv_state WHERE key = ?', 'sheets:backfill_state')
+          .toArray();
+        let state: unknown = null;
+        if (rows.length > 0) {
+          try {
+            state = JSON.parse(String(rows[0].value_json));
+          } catch {
+            state = null;
+          }
+        }
+        return this.json({ ok: true, state });
       }
 
       return this.json({ ok: false, error: 'not_found' }, 404);

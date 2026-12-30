@@ -4,6 +4,14 @@ import {
   resolveEffectiveExpiryMs,
 } from '../src/utils/membershipExpiry.ts';
 import { ALL_SKILL_MODULES } from '../src/data/defaultSeed.ts';
+import {
+  computeEffectiveMembershipFromSubscriptions,
+  normalizeTransactionIdCanonical,
+} from '../src/utils/membershipRecalc.ts';
+import {
+  getYangonDateString,
+  resolveBusinessPaymentDate,
+} from '../src/utils/yangonTime.ts';
 import type {
   MembershipPlan,
   MembershipSubscription,
@@ -135,6 +143,7 @@ export function buildMembershipDecisionWrites(
       ? input.rejectionReason.trim().slice(0, 400)
       : '';
 
+  const approvalDateYangon = getYangonDateString(nowDate);
   const subUpdateFields: Record<string, unknown> = {
     paymentVerified: approve,
     status: approve ? 'verified' : 'rejected',
@@ -149,21 +158,17 @@ export function buildMembershipDecisionWrites(
     'verifiedByUid',
     'verifiedAt',
   ];
+  const canonicalTx = normalizeTransactionIdCanonical(
+    subDoc.transactionId || subDoc.paymentReference || ''
+  );
+  if (canonicalTx && !(subDoc as { normalizedTransactionId?: string }).normalizedTransactionId) {
+    subUpdateFields.normalizedTransactionId = canonicalTx;
+    subMaskPaths.push('normalizedTransactionId');
+  }
   if (!approve && cleanRejectionReason) {
     subUpdateFields.rejectionReason = cleanRejectionReason;
     subMaskPaths.push('rejectionReason');
   }
-
-  const writes: CommitWriteInput[] = [
-    {
-      collection: 'membershipSubscriptions',
-      docId: subId,
-      fields: subUpdateFields,
-      updateMaskPaths: subMaskPaths,
-      serverTimestampFields: ['updatedAt'],
-      mustExist: true,
-    },
-  ];
 
   const durationDays =
     typeof subDoc.durationDays === 'number'
@@ -184,6 +189,27 @@ export function buildMembershipDecisionWrites(
     ? null
     : computeExtendedExpiryDate(targetUser, durationDays, nowMs);
   const membershipExpiresAt = expiresAtDate ? expiresAtDate.toISOString() : '';
+
+  if (approve) {
+    subUpdateFields.approvalDateYangon = approvalDateYangon;
+    subUpdateFields.effectiveStartDate = nowIso;
+    subMaskPaths.push('approvalDateYangon', 'effectiveStartDate');
+    if (membershipExpiresAt) {
+      subUpdateFields.effectiveEndDate = membershipExpiresAt;
+      subMaskPaths.push('effectiveEndDate');
+    }
+  }
+
+  const writes: CommitWriteInput[] = [
+    {
+      collection: 'membershipSubscriptions',
+      docId: subId,
+      fields: subUpdateFields,
+      updateMaskPaths: subMaskPaths,
+      serverTimestampFields: ['updatedAt'],
+      mustExist: true,
+    },
+  ];
   const rawModules =
     Array.isArray(subDoc.allowedModules) && subDoc.allowedModules.length > 0
       ? subDoc.allowedModules
@@ -344,11 +370,28 @@ export function computePlanEntitlement(
   };
 }
 
+export interface DirectExtensionLedgerMeta {
+  subscriptionId: string;
+  extensionEventId?: string;
+  source?: 'telegram' | 'admin_manual';
+  telegramChatId?: string;
+  transactionId?: string;
+  paymentMethod?: string;
+  amount?: number;
+  currency?: string;
+  paymentDate?: string;
+  studentEmail?: string;
+  studentName?: string;
+  actorEmail?: string;
+}
+
 export interface BuildDirectMembershipExtensionInput {
   targetUserId: string;
   targetUser: UserProfile;
   plan: MembershipPlan;
   actorUid: string;
+  actorEmail?: string;
+  ledgerMeta?: DirectExtensionLedgerMeta;
   now?: Date;
 }
 
@@ -356,12 +399,18 @@ export interface BuildDirectMembershipExtensionInput {
  * Pure write-builder for direct Website student membership extensions
  * (used when a Telegram Sales Bot payment is CFO-approved and matched to
  * exactly one existing non-lifetime Website `users` document by email).
+ *
+ * When `ledgerMeta` is supplied, atomically creates a deterministic
+ * `membershipSubscriptions` ledger document (`mustExist: false`) in the same
+ * commit batch so payment history, revenue reporting, duplicate protection,
+ * and Google Sheets synchronization stay strictly consistent.
  */
 export function buildDirectMembershipExtensionWrite(
   input: BuildDirectMembershipExtensionInput
-): MembershipDecisionPlanResult {
+): MembershipDecisionPlanResult & { ledgerSubscriptionId?: string } {
   const nowDate = input.now ?? new Date();
   const nowIso = nowDate.toISOString();
+  const approvalDateYangon = getYangonDateString(nowDate);
   const entitlement = computePlanEntitlement(input.plan, nowDate, input.targetUser);
 
   const userFields: Record<string, unknown> = {
@@ -391,18 +440,77 @@ export function buildDirectMembershipExtensionWrite(
     userMaskPaths.push('lifetimeActivatedAt');
   }
 
+  const writes: CommitWriteInput[] = [];
+  let ledgerSubscriptionId: string | undefined;
+
+  if (input.ledgerMeta?.subscriptionId) {
+    const meta = input.ledgerMeta;
+    ledgerSubscriptionId = meta.subscriptionId;
+    const rawTxId = (meta.transactionId || '').trim().slice(0, 120);
+    const normalizedTxId = normalizeTransactionIdCanonical(rawTxId);
+    const paymentDateYangon = resolveBusinessPaymentDate(meta.paymentDate, nowDate);
+    const userEmail = (meta.studentEmail || input.targetUser.email || '').trim().slice(0, 200);
+    const userName = (meta.studentName || input.targetUser.displayName || '').trim().slice(0, 120);
+    const amount =
+      typeof meta.amount === 'number' && Number.isFinite(meta.amount)
+        ? Math.max(0, meta.amount)
+        : Math.max(0, Number(input.plan.priceAmount || 0));
+    const currency = (meta.currency || input.plan.currency || 'MMK').trim().slice(0, 16) || 'MMK';
+
+    const subFields: Record<string, unknown> = {
+      id: meta.subscriptionId,
+      userId: input.targetUserId,
+      userEmail,
+      ...(userName ? { userName, fullName: userName } : {}),
+      planId: entitlement.planId,
+      planName: entitlement.planName,
+      billingType: input.plan.billingType === 'recurring' ? 'recurring' : 'one_time',
+      billingCycle: 'one_time',
+      durationDays: entitlement.durationDays,
+      ...(input.plan.durationLabel ? { durationLabel: input.plan.durationLabel.slice(0, 100) } : {}),
+      allowedModules: entitlement.allowedModules,
+      amount,
+      currency,
+      paymentVerified: true,
+      ...(rawTxId ? { paymentReference: rawTxId, transactionId: rawTxId } : {}),
+      ...(normalizedTxId ? { normalizedTransactionId: normalizedTxId } : {}),
+      ...(meta.paymentMethod ? { paymentMethod: meta.paymentMethod.trim().slice(0, 120) } : {}),
+      paymentDate: paymentDateYangon,
+      approvalDateYangon,
+      effectiveStartDate: nowIso,
+      ...(entitlement.membershipExpiresAt ? { effectiveEndDate: entitlement.membershipExpiresAt } : {}),
+      source: meta.source || 'telegram',
+      ...(meta.telegramChatId ? { telegramChatId: meta.telegramChatId.trim().slice(0, 64) } : {}),
+      ...(meta.extensionEventId ? { extensionEventId: meta.extensionEventId.trim().slice(0, 140) } : {}),
+      verifiedBy: meta.actorEmail || input.actorEmail || input.actorUid,
+      verifiedByUid: input.actorUid,
+      verifiedAt: nowIso,
+      screenshotAttached: false,
+      screenshotStorageMode: 'none',
+      status: 'verified',
+    };
+
+    writes.push({
+      collection: 'membershipSubscriptions',
+      docId: meta.subscriptionId,
+      fields: subFields,
+      serverTimestampFields: ['createdAt', 'updatedAt'],
+      mustExist: false,
+    });
+  }
+
+  writes.push({
+    collection: 'users',
+    docId: input.targetUserId,
+    fields: userFields,
+    updateMaskPaths: userMaskPaths,
+    serverTimestampFields: ['updatedAt'],
+    mustExist: true,
+  });
+
   return {
     alreadyProcessed: false,
-    writes: [
-      {
-        collection: 'users',
-        docId: input.targetUserId,
-        fields: userFields,
-        updateMaskPaths: userMaskPaths,
-        serverTimestampFields: ['updatedAt'],
-        mustExist: true,
-      },
-    ],
+    writes,
     membershipStatus: 'approved',
     durationDays: entitlement.durationDays,
     isLifetime: entitlement.isLifetime,
@@ -410,6 +518,7 @@ export function buildDirectMembershipExtensionWrite(
     membershipExpiresAt: entitlement.membershipExpiresAt,
     membershipExpiresAtTs: entitlement.membershipExpiresAtTs,
     allowedModules: entitlement.allowedModules,
+    ...(ledgerSubscriptionId ? { ledgerSubscriptionId } : {}),
   };
 }
 
@@ -417,6 +526,8 @@ export interface BuildMembershipRevokeInput {
   subId: string;
   subDoc: MembershipSubscription;
   targetUser: UserProfile | null;
+  remainingSubscriptions?: MembershipSubscription[];
+  fallbackPlans?: MembershipPlan[];
   reason?: string;
   confirmReRevoke?: boolean;
   actorEmailOrId: string;
@@ -432,6 +543,10 @@ export interface MembershipRevokePlanResult {
   writes: CommitWriteInput[];
   revokedAt: string;
   previousStatus: string;
+  remainingActiveAccess?: boolean;
+  effectiveMembershipStatus?: string;
+  effectivePlanId?: string;
+  effectivePlanName?: string;
 }
 
 /**
@@ -532,6 +647,11 @@ export function buildMembershipRevokeWrites(
     },
   ];
 
+  let remainingActiveAccess = false;
+  let effectiveMembershipStatus = 'inactive';
+  let effectivePlanId = '';
+  let effectivePlanName = '';
+
   if (targetUserId && targetUserId !== 'guest' && targetUser) {
     const rawPendingSubId = (
       targetUser as unknown as { pendingSubscriptionId?: unknown }
@@ -539,41 +659,95 @@ export function buildMembershipRevokeWrites(
     const shouldClearPendingSubId =
       rawPendingSubId === subId || rawPendingSubId === null;
 
-    const userFields: Record<string, unknown> = {
-      membershipStatus: 'inactive',
-      membershipTier: 'free',
-      lifetimeAccess: false,
-      membershipExpiresAt: '',
-      membershipExpiresAtTs: null,
-      activePlanId: '',
-      activePlanName: '',
-      allowedModules: [],
-      approvedByAdminId: input.actorUid,
-    };
-    const userMaskPaths = [
-      'membershipStatus',
-      'membershipTier',
-      'lifetimeAccess',
-      'membershipExpiresAt',
-      'membershipExpiresAtTs',
-      'activePlanId',
-      'activePlanName',
-      'allowedModules',
-      'approvedByAdminId',
-    ];
-    if (shouldClearPendingSubId) {
-      userFields.pendingSubscriptionId = '';
-      userMaskPaths.push('pendingSubscriptionId');
-    }
+    // Recalculate effective membership from ALL remaining valid subscriptions
+    // so revoking one subscription never deactivates another valid active or lifetime plan.
+    const recalc = Array.isArray(input.remainingSubscriptions)
+      ? computeEffectiveMembershipFromSubscriptions(input.remainingSubscriptions, {
+          excludeSubId: subId,
+          now: nowDate,
+          fallbackPlans: input.fallbackPlans,
+          markRevokedIfEmpty: true,
+        })
+      : null;
 
-    writes.push({
-      collection: 'users',
-      docId: targetUserId,
-      fields: userFields,
-      updateMaskPaths: userMaskPaths,
-      serverTimestampFields: ['updatedAt'],
-      mustExist: true,
-    });
+    if (recalc && recalc.hasActiveAccess) {
+      remainingActiveAccess = true;
+      effectiveMembershipStatus = recalc.membershipStatus;
+      effectivePlanId = recalc.activePlanId;
+      effectivePlanName = recalc.activePlanName;
+
+      const userFields: Record<string, unknown> = {
+        membershipStatus: 'approved',
+        membershipTier: recalc.membershipTier,
+        lifetimeAccess: recalc.lifetimeAccess,
+        membershipExpiresAt: recalc.membershipExpiresAt,
+        membershipExpiresAtTs:
+          recalc.membershipExpiresAtMs !== null ? new Date(recalc.membershipExpiresAtMs) : null,
+        activePlanId: recalc.activePlanId,
+        activePlanName: recalc.activePlanName,
+        allowedModules: recalc.allowedModules,
+        approvedByAdminId: input.actorUid,
+      };
+      const userMaskPaths = [
+        'membershipStatus',
+        'membershipTier',
+        'lifetimeAccess',
+        'membershipExpiresAt',
+        'membershipExpiresAtTs',
+        'activePlanId',
+        'activePlanName',
+        'allowedModules',
+        'approvedByAdminId',
+      ];
+      if (shouldClearPendingSubId) {
+        userFields.pendingSubscriptionId = '';
+        userMaskPaths.push('pendingSubscriptionId');
+      }
+      writes.push({
+        collection: 'users',
+        docId: targetUserId,
+        fields: userFields,
+        updateMaskPaths: userMaskPaths,
+        serverTimestampFields: ['updatedAt'],
+        mustExist: true,
+      });
+    } else {
+      const userFields: Record<string, unknown> = {
+        membershipStatus: 'inactive',
+        membershipTier: 'free',
+        lifetimeAccess: false,
+        membershipExpiresAt: '',
+        membershipExpiresAtTs: null,
+        activePlanId: '',
+        activePlanName: '',
+        allowedModules: [],
+        approvedByAdminId: input.actorUid,
+      };
+      const userMaskPaths = [
+        'membershipStatus',
+        'membershipTier',
+        'lifetimeAccess',
+        'membershipExpiresAt',
+        'membershipExpiresAtTs',
+        'activePlanId',
+        'activePlanName',
+        'allowedModules',
+        'approvedByAdminId',
+      ];
+      if (shouldClearPendingSubId) {
+        userFields.pendingSubscriptionId = '';
+        userMaskPaths.push('pendingSubscriptionId');
+      }
+
+      writes.push({
+        collection: 'users',
+        docId: targetUserId,
+        fields: userFields,
+        updateMaskPaths: userMaskPaths,
+        serverTimestampFields: ['updatedAt'],
+        mustExist: true,
+      });
+    }
   }
 
   return {
@@ -582,6 +756,10 @@ export function buildMembershipRevokeWrites(
     writes,
     revokedAt: nowIso,
     previousStatus,
+    remainingActiveAccess,
+    effectiveMembershipStatus,
+    effectivePlanId,
+    effectivePlanName,
   };
 }
 

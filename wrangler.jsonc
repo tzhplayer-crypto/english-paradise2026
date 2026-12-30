@@ -32,6 +32,7 @@
     "CFO_EXPECTED_RECEIVER_NAME": "Thein Zaw Hein",
     "CFO_EXPECTED_RECEIVER_PHONE": "09688453575",
     "GEMINI_OCR_AUTO_APPROVAL_ENABLED": "true",
+    "GOOGLE_SHEETS_SPREADSHEET_ID": "1MaEpCkGT5qIPXmDZanV6z1y5nplIlWmA",
     "R2_ENABLED": "false"
   },
   // Atomic SQLite-backed Durable Object for persistent nonce replay protection,
