@@ -149,8 +149,62 @@ export interface SyncedCfoAutoApprovalRecord {
   updatedAt?: string;
 }
 
+export function normalizeAuthEmail(raw: string | undefined | null): string {
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+}
+
 export function getWorkerAdminEmail(env: WorkerEnv): string {
-  return (env.ADMIN_EMAIL || 'tzhplayer6@gmail.com').trim().toLowerCase();
+  return normalizeAuthEmail(env.ADMIN_EMAIL || 'tzhplayer6@gmail.com');
+}
+
+export type AdminAuthDenialReason =
+  | 'email_mismatch'
+  | 'email_unverified'
+  | 'google_provider_required';
+
+export interface AdminAuthEvaluation {
+  isAdmin: boolean;
+  emailMatches: boolean;
+  reason?: AdminAuthDenialReason;
+}
+
+/**
+ * Authoritative Google-origin admin authorization check shared across Worker routes:
+ * 1. Exact normalized ADMIN_EMAIL match
+ * 2. Verified email claim (`email_verified === true`)
+ * 3. Direct Google Sign-In (`google.com`) OR device-bound custom token minted from Google Sign-In
+ */
+export function evaluateGoogleAdminAuth(
+  env: WorkerEnv,
+  caller: VerifiedFirebaseCaller
+): AdminAuthEvaluation {
+  const adminEmail = getWorkerAdminEmail(env);
+  const callerEmail = normalizeAuthEmail(caller.email);
+  const emailMatches = Boolean(adminEmail && callerEmail === adminEmail);
+  if (!emailMatches) {
+    return { isAdmin: false, emailMatches: false, reason: 'email_mismatch' };
+  }
+  if (caller.emailVerified !== true) {
+    return { isAdmin: false, emailMatches: true, reason: 'email_unverified' };
+  }
+  const provider = (caller.signInProvider || '').trim().toLowerCase();
+  const deviceProvider = (caller.deviceAuthProvider || '').trim().toLowerCase();
+  const hasGoogleOrigin =
+    provider === 'google.com' ||
+    (provider === 'custom' &&
+      deviceProvider === 'google.com' &&
+      Boolean(caller.deviceSessionId && caller.deviceSessionId.trim()));
+  if (!hasGoogleOrigin) {
+    return { isAdmin: false, emailMatches: true, reason: 'google_provider_required' };
+  }
+  return { isAdmin: true, emailMatches: true };
+}
+
+export function isAuthorizedGoogleAdmin(
+  env: WorkerEnv,
+  caller: VerifiedFirebaseCaller
+): boolean {
+  return evaluateGoogleAdminAuth(env, caller).isAdmin;
 }
 
 export function getWorkerFirebaseConfig(env: WorkerEnv): {

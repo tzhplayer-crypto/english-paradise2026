@@ -1,6 +1,6 @@
 import type { Context, Hono } from 'hono';
 import {
-  getWorkerAdminEmail,
+  evaluateGoogleAdminAuth,
   HttpError,
   isValidFirestoreId,
   type VerifiedFirebaseCaller,
@@ -256,18 +256,6 @@ async function requireFirebaseUser(c: DeviceContext): Promise<VerifiedFirebaseCa
   return verifyBearerHeader(c.req.header('authorization'), c.env);
 }
 
-function isAdminDeviceCaller(env: WorkerEnv, caller: VerifiedFirebaseCaller): boolean {
-  const adminEmail = getWorkerAdminEmail(env);
-  return (
-    caller.emailVerified === true &&
-    caller.email.trim().toLowerCase() === adminEmail &&
-    (caller.signInProvider === 'google.com' ||
-      (caller.signInProvider === 'custom' &&
-        caller.deviceAuthProvider === 'google.com' &&
-        Boolean(caller.deviceSessionId)))
-  );
-}
-
 async function requireAdminWithActiveDevice(c: DeviceContext): Promise<VerifiedFirebaseCaller> {
   const caller = await requireFirebaseUser(c);
   const check = await enforceDeviceSessionForRequest(
@@ -280,7 +268,22 @@ async function requireAdminWithActiveDevice(c: DeviceContext): Promise<VerifiedF
   if (!check.ok) {
     throw new HttpError(check.status, check.error, check.code);
   }
-  if (!isAdminDeviceCaller(c.env, caller)) {
+  const evaluation = evaluateGoogleAdminAuth(c.env, caller);
+  if (!evaluation.isAdmin) {
+    if (evaluation.reason === 'email_unverified') {
+      throw new HttpError(
+        403,
+        'Your administrator email is not verified. Please sign in with a verified Google account.',
+        'EMAIL_NOT_VERIFIED'
+      );
+    }
+    if (evaluation.reason === 'google_provider_required') {
+      throw new HttpError(
+        403,
+        'Please sign out and sign in with Google again to refresh your verified administrator session.',
+        'GOOGLE_REAUTH_REQUIRED'
+      );
+    }
     throw new HttpError(403, 'Administrator access is required.');
   }
   return caller;

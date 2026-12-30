@@ -37,8 +37,8 @@ import {
 } from './paymentAiRetry.ts';
 import { getVapidConfigStatus } from './webPush.ts';
 import {
+  evaluateGoogleAdminAuth,
   formatBackendMediaUrl,
-  getWorkerAdminEmail,
   HttpError,
   isValidFirestoreId,
   type VerifiedFirebaseCaller,
@@ -747,11 +747,14 @@ app.get('/api/membership/status', requireAuth, async (c) => {
   try {
     const caller = c.get('verifiedCaller');
     const membership = await resolveCallerMembership(c.env, caller);
+    const adminEval = evaluateGoogleAdminAuth(c.env, caller);
     const adminReauthRequired = Boolean(
-      caller.emailVerified &&
-        caller.email.trim().toLowerCase() === getWorkerAdminEmail(c.env) &&
-        !membership.isAdmin
+      adminEval.emailMatches &&
+        !membership.isAdmin &&
+        adminEval.reason === 'google_provider_required'
     );
+    const adminAuthReason =
+      adminEval.emailMatches && !membership.isAdmin ? adminEval.reason : undefined;
     return c.json({
       uid: membership.uid,
       email: membership.email,
@@ -765,6 +768,7 @@ app.get('/api/membership/status', requireAuth, async (c) => {
       isAdmin: membership.isAdmin,
       isTeacher: membership.isTeacher,
       ...(adminReauthRequired ? { adminReauthRequired: true } : {}),
+      ...(adminAuthReason ? { adminAuthReason } : {}),
       hasLessonAccess: membership.hasLessonAccess,
       r2Configured: isR2Configured(c.env),
       r2Status: getR2Status(c.env),

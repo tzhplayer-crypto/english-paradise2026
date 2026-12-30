@@ -59,7 +59,8 @@ service cloud.firestore {
 
     function isAdminToken() {
       return request.auth != null
-        && request.auth.token.email == 'tzhplayer6@gmail.com'
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'tzhplayer6@gmail.com'
         && request.auth.token.email_verified == true
         && hasGoogleOriginAuth();
     }

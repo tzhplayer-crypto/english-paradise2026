@@ -555,6 +555,8 @@ export const EN_MESSAGES = {
   'admin.openingGoogle': 'Opening Google Sign-In...',
   'admin.accessRestrictedTitle': 'Access Restricted',
   'admin.accessRestrictedDesc': 'Your account ({email}) is a standard student account and does not have administrator permissions.',
+  'admin.verificationRequiredTitle': 'Administrator Verification Required',
+  'admin.verificationRequiredDesc': 'We could not finish verifying administrator permissions for {email}. Please retry verification or sign out and sign in with Google again.',
   'admin.openPortal': 'Open Student Portal',
   'admin.returnHome': 'Return Home',
   'admin.consoleSubtitleAdmin': 'Administrator & Visual CMS',

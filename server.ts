@@ -7,6 +7,7 @@ import path from 'path';
 import crypto from 'crypto';
 import {
   ADMIN_EMAIL,
+  evaluateGoogleAdminAuth,
   HttpError,
   verifyBearerRequest,
   type VerifiedFirebaseCaller,
@@ -994,11 +995,14 @@ export async function createServerApp(): Promise<express.Express> {
     try {
       const caller = (req as AuthedRequest).verifiedCaller!;
       const membership = await resolveCallerMembership(caller);
+      const adminEval = evaluateGoogleAdminAuth(caller, ADMIN_EMAIL);
       const adminReauthRequired = Boolean(
-        caller.emailVerified &&
-          caller.email.trim().toLowerCase() === ADMIN_EMAIL &&
-          !membership.isAdmin
+        caller.email.trim().toLowerCase() === ADMIN_EMAIL &&
+          !membership.isAdmin &&
+          adminEval.reason === 'google_provider_required'
       );
+      const adminAuthReason =
+        adminEval.emailMatches && !membership.isAdmin ? adminEval.reason : undefined;
       res.json({
         uid: membership.uid,
         email: membership.email,
@@ -1011,6 +1015,7 @@ export async function createServerApp(): Promise<express.Express> {
         isAdmin: membership.isAdmin,
         isTeacher: membership.isTeacher,
         ...(adminReauthRequired ? { adminReauthRequired: true } : {}),
+        ...(adminAuthReason ? { adminAuthReason } : {}),
         hasLessonAccess: membership.hasLessonAccess,
         r2Configured: isR2Configured(),
         r2Status: getR2Status(),

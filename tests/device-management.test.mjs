@@ -504,10 +504,12 @@ test('Device Management: firestore.rules blocks direct access without active dev
     )
   );
   assert.ok(rules.includes('allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());'));
-  // Ensure worker preserves Google-origin admin access on device-bound custom tokens only
+  // Ensure worker preserves Google-origin admin access on device-bound custom tokens only via shared helper
   const fcSrc = fs.readFileSync(new URL('../worker/firestoreClient.ts', import.meta.url), 'utf8');
-  assert.ok(fcSrc.includes("caller.deviceAuthProvider === 'google.com'"));
-  assert.ok(fcSrc.includes('Boolean(caller.deviceSessionId)'));
+  const typesSrc = fs.readFileSync(new URL('../worker/types.ts', import.meta.url), 'utf8');
+  assert.ok(fcSrc.includes('isAuthorizedGoogleAdmin(env, caller)'));
+  assert.ok(typesSrc.includes("deviceProvider === 'google.com'"));
+  assert.ok(typesSrc.includes('Boolean(caller.deviceSessionId && caller.deviceSessionId.trim())'));
   // Ensure Firestore Rules isAdmin() enforces Google-origin auth consistently
   assert.ok(rules.includes('function hasGoogleOriginAuth()'));
   assert.ok(rules.includes("request.auth.token.firebase.sign_in_provider == 'google.com'"));
@@ -1585,10 +1587,11 @@ test('resolveCallerMembership normalizes admin email and enforces Google-origin 
   const workerIdx = fs.readFileSync(new URL('../worker/index.ts', import.meta.url), 'utf8');
   const statusStart = workerIdx.indexOf("app.get('/api/membership/status'");
   const statusBlock = workerIdx.slice(statusStart, workerIdx.indexOf("app.post('/api/upload'", statusStart));
-  assert.ok(statusBlock.includes('caller.emailVerified'));
-  assert.ok(statusBlock.includes('caller.email.trim().toLowerCase() === getWorkerAdminEmail(c.env)'));
+  assert.ok(statusBlock.includes('evaluateGoogleAdminAuth(c.env, caller)'));
+  assert.ok(statusBlock.includes("adminEval.reason === 'google_provider_required'"));
   assert.ok(statusBlock.includes('!membership.isAdmin'));
   assert.ok(statusBlock.includes('...(adminReauthRequired ? { adminReauthRequired: true } : {})'));
+  assert.ok(statusBlock.includes('...(adminAuthReason ? { adminAuthReason } : {})'));
 });
 
 test('AppContext and AdminDashboardPage surface diagnosable auth/admin errors without weakening access gates', () => {
@@ -1607,13 +1610,13 @@ test('AppContext and AdminDashboardPage surface diagnosable auth/admin errors wi
   assert.ok(appCtx.includes('INVALID_STATUS_RESPONSE'));
   assert.ok(appCtx.includes("'X-Device-Session-Id': effectiveSessionId"));
   // Admin check must never be weakened to bypass emailVerified or server isAdmin
-  assert.ok(appCtx.includes('Boolean(user.emailVerified && statusPayload?.isAdmin)'));
+  assert.ok(appCtx.includes('Boolean(effectiveEmailVerified && statusPayload?.isAdmin)'));
 
   // AdminDashboardPage renders diagnosable alert banners for both authStatusError and adminDataError
   assert.ok(adminSrc.includes('authStatusError'));
   assert.ok(adminSrc.includes('adminDataError'));
   assert.ok(adminSrc.includes('Retry verification'));
-  assert.ok(adminSrc.includes('Sign out &amp; sign in again'));
+  assert.ok(adminSrc.includes('Sign out &amp; sign in with Google'));
   assert.ok(adminSrc.includes('refreshUserAndAdminData'));
   assert.ok(adminSrc.includes('role="alert"'));
 });

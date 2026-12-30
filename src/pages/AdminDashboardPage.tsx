@@ -579,13 +579,17 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
   }
 
   if (!isTeacher) {
+    const hasVerificationError = Boolean(authStatusError);
     return (
       <main className="max-w-[640px] mx-auto px-4 sm:px-6 py-12 sm:py-20 text-center space-y-4">
         <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[var(--theme-text-primary)]">
-          {t('admin.accessRestrictedTitle')}
+          {t(hasVerificationError ? 'admin.verificationRequiredTitle' : 'admin.accessRestrictedTitle')}
         </h1>
         <p className="text-sm text-[var(--theme-text-secondary)]">
-          {t('admin.accessRestrictedDesc', { email: firebaseUser.email || '' })}
+          {t(
+            hasVerificationError ? 'admin.verificationRequiredDesc' : 'admin.accessRestrictedDesc',
+            { email: firebaseUser.email || '' }
+          )}
         </p>
         {authStatusError && (
           <div
@@ -635,7 +639,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
                 }}
                 className="px-3.5 py-2 rounded-lg border border-amber-400 dark:border-amber-700 text-amber-950 dark:text-amber-100 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-xs font-semibold disabled:opacity-60"
               >
-                Sign out &amp; sign in again
+                Sign out &amp; sign in with Google
               </button>
             </div>
           </div>

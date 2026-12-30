@@ -562,6 +562,8 @@ export const MY_MESSAGES: Record<TranslationKey, string> = {
   'admin.openingGoogle': 'Google ဝင်ရောက်မှု ဖွင့်နေသည်...',
   'admin.accessRestrictedTitle': 'ဝင်ရောက်ခွင့် ကန့်သတ်ထားသည်',
   'admin.accessRestrictedDesc': 'သင်၏ အကောင့် ({email}) သည် သာမန်ကျောင်းသား အကောင့်ဖြစ်ပြီး Admin ခွင့်ပြုချက် မရှိပါ။',
+  'admin.verificationRequiredTitle': 'စီမံခန့်ခွဲသူ အတည်ပြုချက် လိုအပ်သည်',
+  'admin.verificationRequiredDesc': '{email} အတွက် စီမံခန့်ခွဲသူ ခွင့်ပြုချက်ကို အတည်မပြုနိုင်သေးပါ။ ထပ်မံစစ်ဆေးပါ သို့မဟုတ် အကောင့်ထွက်၍ Google ဖြင့် ပြန်ဝင်ပါ။',
   'admin.openPortal': 'ကျောင်းသား ပေါ်တယ် ဖွင့်ရန်',
   'admin.returnHome': 'ပင်မစာမျက်နှာသို့ ပြန်သွားရန်',
   'admin.consoleSubtitleAdmin': 'စီမံခန့်ခွဲသူ & Visual CMS',

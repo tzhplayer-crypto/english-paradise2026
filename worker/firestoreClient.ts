@@ -1,7 +1,7 @@
 import {
-  getWorkerAdminEmail,
   getWorkerFirebaseConfig,
   HttpError,
+  isAuthorizedGoogleAdmin,
   type VerifiedFirebaseCaller,
   type WorkerEnv,
 } from './types.ts';
@@ -715,17 +715,7 @@ export async function resolveCallerMembership(
   env: WorkerEnv,
   caller: VerifiedFirebaseCaller
 ): Promise<ServerCallerMembership> {
-  const adminEmail = getWorkerAdminEmail(env);
-
-  const isAuthorizedGoogleAdmin =
-    caller.emailVerified &&
-    caller.email.trim().toLowerCase() === adminEmail &&
-    (caller.signInProvider === 'google.com' ||
-      (caller.signInProvider === 'custom' &&
-        caller.deviceAuthProvider === 'google.com' &&
-        Boolean(caller.deviceSessionId)));
-
-  const hasAdminGrant = isAuthorizedGoogleAdmin;
+  const hasAdminGrant = isAuthorizedGoogleAdmin(env, caller);
 
   let hasTeacherGrant = hasAdminGrant;
 

@@ -94,7 +94,7 @@ export function diagnoseDecisionRuleFailures(input: {
   const issues: string[] = [];
   const { caller, subId, targetUserId, rawSubFields, rawUserFields, writes } = input;
 
-  if (caller.email.toLowerCase() !== ADMIN_EMAIL) {
+  if (caller.email.trim().toLowerCase() !== ADMIN_EMAIL) {
     issues.push('auth.emailMismatch');
   }
   if (!caller.emailVerified) {

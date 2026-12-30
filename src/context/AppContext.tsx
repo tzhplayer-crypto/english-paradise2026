@@ -731,6 +731,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [isAdminGrant, setIsAdminGrant] = useState(false);
   const [isTeacherGrant, setIsTeacherGrant] = useState(false);
+  const [verifiedEmailClaimUid, setVerifiedEmailClaimUid] = useState<string>('');
   const [authStatusError, setAuthStatusError] = useState<AuthStatusErrorState | null>(null);
   const [adminDataError, setAdminDataError] = useState<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -800,15 +801,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [notificationReads, setNotificationReads] = useState<NotificationReadState[]>([]);
   const [allNotifications, setAllNotifications] = useState<AppNotification[]>([]);
 
+  const isEmailVerifiedForSession = useMemo(() => {
+    if (!firebaseUser) return false;
+    return Boolean(firebaseUser.emailVerified || verifiedEmailClaimUid === firebaseUser.uid);
+  }, [firebaseUser, verifiedEmailClaimUid]);
+
   const isAdmin = useMemo(() => {
-    if (!firebaseUser || !firebaseUser.emailVerified) return false;
+    if (!firebaseUser || !isEmailVerifiedForSession) return false;
     return isAdminGrant;
-  }, [firebaseUser, isAdminGrant]);
+  }, [firebaseUser, isEmailVerifiedForSession, isAdminGrant]);
 
   const isTeacher = useMemo(() => {
-    if (!firebaseUser || !firebaseUser.emailVerified) return false;
+    if (!firebaseUser || !isEmailVerifiedForSession) return false;
     return isAdmin || isTeacherGrant || userProfile?.role === 'teacher';
-  }, [firebaseUser, isAdmin, isTeacherGrant, userProfile]);
+  }, [firebaseUser, isEmailVerifiedForSession, isAdmin, isTeacherGrant, userProfile]);
 
   const themeConfig = useMemo<SiteThemeConfig>(
     () => sanitizeThemeConfig(siteSettings.themeConfig),
@@ -1513,6 +1519,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setAllSubscriptions([]);
     setIsAdminGrant(false);
     setIsTeacherGrant(false);
+    setVerifiedEmailClaimUid('');
     setAuthStatusError(null);
     setAdminDataError(null);
     await signOutUser().catch(() => {});
@@ -1581,15 +1588,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const upgradedCustomTokenAttemptRef = useRef<string>('');
   const verifiedAdminUidRef = useRef<string>('');
+  const syncGenerationRef = useRef<number>(0);
   const pendingSignupDisplayNameRef = useRef<string>('');
   const [newlyRegisteredUid, setNewlyRegisteredUid] = useState<string | null>(null);
   const clearNewlyRegisteredUid = useCallback(() => setNewlyRegisteredUid(null), []);
 
   const syncAuthUserSession = useCallback(
     async (user: User, forceTokenRefresh = false) => {
+      const syncId = ++syncGenerationRef.current;
+      const isStaleSync = () => syncGenerationRef.current !== syncId;
       try {
+        if (forceTokenRefresh || !user.emailVerified) {
+          await user.reload().catch(() => {});
+          if (isStaleSync()) return;
+        }
         const tokenResult = await user.getIdTokenResult(forceTokenRefresh);
+        if (isStaleSync()) return;
         let token = tokenResult.token;
+        let tokenEmailVerified = tokenResult.claims.email_verified === true;
         const boundClaimSessionId =
           typeof tokenResult.claims.deviceSessionId === 'string' &&
           tokenResult.claims.deviceSessionId.trim()
@@ -1602,6 +1618,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           token,
           boundClaimSessionId
         ).catch(() => null);
+        if (isStaleSync()) return;
         if (reg && !reg.ok) {
           if (reg.code === 'DEVICE_LIMIT_EXCEEDED') {
             setAuthStatusError(null);
@@ -1643,8 +1660,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (auth.currentUser) {
-          token = await auth.currentUser.getIdToken();
+          const latestTokenResult = await auth.currentUser
+            .getIdTokenResult(forceTokenRefresh)
+            .catch(() => null);
+          if (isStaleSync()) return;
+          if (latestTokenResult?.token) {
+            token = latestTokenResult.token;
+            tokenEmailVerified =
+              tokenEmailVerified || latestTokenResult.claims.email_verified === true;
+          } else {
+            token = await auth.currentUser.getIdToken(forceTokenRefresh);
+            if (isStaleSync()) return;
+          }
         }
+        const effectiveEmailVerified = Boolean(user.emailVerified || tokenEmailVerified);
+        setVerifiedEmailClaimUid(tokenEmailVerified ? user.uid : '');
         setDeviceLimitState(null);
         setDeviceRevokedNotice(null);
 
@@ -1664,12 +1694,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           getDoc(doc(db, 'teachers', user.uid)).catch(() => null),
           getDoc(doc(db, 'users', user.uid)).catch(() => null),
         ]);
+        if (isStaleSync()) return;
 
         let nextAuthError: AuthStatusErrorState | null = null;
         let statusPayload: {
           isAdmin?: boolean;
           isTeacher?: boolean;
           adminReauthRequired?: boolean;
+          adminAuthReason?: 'email_mismatch' | 'email_unverified' | 'google_provider_required';
         } | null = null;
 
         if (!statusRes) {
@@ -1695,6 +1727,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             await handleForcedDeviceSignOut(safeMessage);
             return;
           }
+          if (!forceTokenRefresh && statusRes.status === 401 && auth.currentUser?.uid === user.uid) {
+            await syncAuthUserSession(auth.currentUser, true);
+            return;
+          }
           nextAuthError = {
             code: safeCode,
             httpStatus: statusRes.status,
@@ -1708,6 +1744,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             isAdmin?: boolean;
             isTeacher?: boolean;
             adminReauthRequired?: boolean;
+            adminAuthReason?: 'email_mismatch' | 'email_unverified' | 'google_provider_required';
           } | null;
           if (!statusPayload) {
             nextAuthError = {
@@ -1716,13 +1753,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               message:
                 'The verification API returned an unexpected response. Please retry or sign out and sign in again.',
             };
+          } else if (
+            !forceTokenRefresh &&
+            (statusPayload.adminReauthRequired || statusPayload.adminAuthReason === 'email_unverified') &&
+            auth.currentUser?.uid === user.uid
+          ) {
+            await syncAuthUserSession(auth.currentUser, true);
+            return;
+          } else if (statusPayload.adminAuthReason === 'email_unverified') {
+            nextAuthError = {
+              code: 'EMAIL_NOT_VERIFIED',
+              message:
+                'Your administrator email is not verified on this session. Please sign out and sign in with your verified Google account.',
+            };
           } else if (statusPayload.adminReauthRequired) {
             nextAuthError = {
               code: 'GOOGLE_REAUTH_REQUIRED',
               message:
                 'Please sign out and sign in with Google again to refresh your verified administrator session.',
             };
-          } else if (statusPayload.isAdmin && !user.emailVerified) {
+          } else if (statusPayload.isAdmin && !effectiveEmailVerified) {
             nextAuthError = {
               code: 'EMAIL_NOT_VERIFIED',
               message:
@@ -1752,7 +1802,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
         let hasAdminGrant = false;
         if (statusPayload) {
-          hasAdminGrant = Boolean(user.emailVerified && statusPayload?.isAdmin);
+          hasAdminGrant = Boolean(effectiveEmailVerified && statusPayload?.isAdmin);
           if (hasAdminGrant) {
             verifiedAdminUidRef.current = user.uid;
           } else if (verifiedAdminUidRef.current === user.uid) {
@@ -1760,7 +1810,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           }
         } else if (
           isTransientStatusFailure &&
-          user.emailVerified &&
+          effectiveEmailVerified &&
           verifiedAdminUidRef.current === user.uid
         ) {
           // Keep the previously server-verified grant for the exact same UID during transient outages.
@@ -1771,9 +1821,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         const hasTeacherGrant = Boolean(
-          user.emailVerified &&
+          effectiveEmailVerified &&
             (statusPayload?.isTeacher || teacherDoc?.exists() || hasAdminGrant)
         );
+        if (isStaleSync()) return;
         setAuthStatusError(nextAuthError);
         setIsAdminGrant(hasAdminGrant);
         setIsTeacherGrant(hasTeacherGrant);
@@ -1823,7 +1874,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             'An error occurred while verifying your account permissions. Please retry or sign in again.',
         });
       } finally {
-        setAuthReady(true);
+        if (!isStaleSync()) {
+          setAuthReady(true);
+        }
       }
     },
     [handleForcedDeviceSignOut]
@@ -1868,7 +1921,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setDeviceLimitState(null);
       setDeviceRevokedNotice(null);
       setAuthStatusError(null);
-      await syncAuthUserSession(user, false);
+      await syncAuthUserSession(user, true);
     } else if (reg.code === 'DEVICE_LIMIT_EXCEEDED') {
       setDeviceLimitState({
         exceeded: true,
@@ -1885,6 +1938,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
       if (!user) {
+        syncGenerationRef.current += 1;
         setUserProfile(null);
         setDeviceLimitState(null);
         setLessons([]);
@@ -1895,6 +1949,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setAllUsers([]);
         setAllSubscriptions([]);
         setIsAdminGrant(false);
+        setVerifiedEmailClaimUid('');
         setAuthStatusError(null);
         setAdminDataError(null);
         upgradedCustomTokenAttemptRef.current = '';
@@ -1909,6 +1964,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (verifiedAdminUidRef.current && verifiedAdminUidRef.current !== user.uid) {
         verifiedAdminUidRef.current = '';
         setIsAdminGrant(false);
+        setIsTeacherGrant(false);
+        setVerifiedEmailClaimUid('');
       }
       setUserProfile((prev) => (prev && prev.uid === user.uid ? prev : null));
       setMyPurchaseRequests((prev) => (prev.length > 0 && prev[0]?.userId === user.uid ? prev : []));
@@ -1931,6 +1988,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (!active || !redirectUser) return;
         setRedirectAuthError(null);
         setAuthModalOpen(false);
+        void syncAuthUserSession(redirectUser, true);
       })
       .catch((error) => {
         if (!active) return;
@@ -1943,17 +2001,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => {
       active = false;
     };
-  }, []);
+  }, [syncAuthUserSession]);
 
-  const signIn = useCallback(async (mode?: GoogleSignInMode) => {
-    setRedirectAuthError(null);
-    const resolvedMode: GoogleSignInMode =
-      mode ?? (shouldPreferRedirectAuth() ? 'redirect' : 'popup');
-    const result = await signInWithGoogle({ mode: resolvedMode });
-    if (result.mode === 'popup' && result.user) {
-      setAuthModalOpen(false);
-    }
-  }, []);
+  const signIn = useCallback(
+    async (mode?: GoogleSignInMode) => {
+      setRedirectAuthError(null);
+      const resolvedMode: GoogleSignInMode =
+        mode ?? (shouldPreferRedirectAuth() ? 'redirect' : 'popup');
+      const result = await signInWithGoogle({ mode: resolvedMode });
+      if (result.mode === 'popup' && result.user) {
+        setAuthModalOpen(false);
+        await syncAuthUserSession(result.user, true);
+      }
+    },
+    [syncAuthUserSession]
+  );
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
     await signInWithEmailAndPassword(auth, email.trim(), password);

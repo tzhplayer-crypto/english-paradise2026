@@ -1,7 +1,7 @@
 import {
-  ADMIN_EMAIL,
   getFirebaseConfig,
   HttpError,
+  isAuthorizedGoogleAdmin,
   type VerifiedFirebaseCaller,
 } from './auth.ts';
 import type { MembershipStatus, SkillModule, UserProfile } from '../src/types.ts';
@@ -677,15 +677,7 @@ export function deriveMembershipStatus(
 export async function resolveCallerMembership(
   caller: VerifiedFirebaseCaller
 ): Promise<ServerCallerMembership> {
-  const isAuthorizedGoogleAdmin =
-    caller.emailVerified &&
-    caller.email.trim().toLowerCase() === ADMIN_EMAIL &&
-    (caller.signInProvider === 'google.com' ||
-      (caller.signInProvider === 'custom' &&
-        caller.deviceAuthProvider === 'google.com' &&
-        Boolean(caller.deviceSessionId)));
-
-  const hasAdminGrant = isAuthorizedGoogleAdmin;
+  const hasAdminGrant = isAuthorizedGoogleAdmin(caller);
 
   let hasTeacherGrant = hasAdminGrant;
 

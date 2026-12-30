@@ -1,7 +1,7 @@
 import type { Context, Hono } from 'hono';
 import {
-  getWorkerAdminEmail,
   HttpError,
+  isAuthorizedGoogleAdmin,
   isValidFirestoreId,
   type VerifiedFirebaseCaller,
   type WorkerEnv,
@@ -1022,15 +1022,7 @@ function generateCampaignId(): string {
 }
 
 function isAdminCaller(env: WorkerEnv, caller: VerifiedFirebaseCaller): boolean {
-  const adminEmail = getWorkerAdminEmail(env);
-  return (
-    caller.emailVerified === true &&
-    caller.email.trim().toLowerCase() === adminEmail &&
-    (caller.signInProvider === 'google.com' ||
-      (caller.signInProvider === 'custom' &&
-        caller.deviceAuthProvider === 'google.com' &&
-        Boolean(caller.deviceSessionId)))
-  );
+  return isAuthorizedGoogleAdmin(env, caller);
 }
 
 async function resolveAdminFirestoreToken(
