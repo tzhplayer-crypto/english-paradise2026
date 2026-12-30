@@ -192,6 +192,7 @@ export interface PublicAdvertisementDTO {
   id: string;
   title: string;
   description: string;
+  shortDescription: string;
   adType: AdTypeValue;
   sponsorName: string;
   desktopBannerUrl: string;
@@ -550,6 +551,7 @@ export function toPublicAdvertisement(ad: StoredAdvertisement): PublicAdvertisem
     id: ad.id,
     title: ad.title,
     description: ad.description,
+    shortDescription: ad.description,
     adType: ad.adType,
     sponsorName: ad.advertiserName,
     desktopBannerUrl: ad.desktopBannerUrl,
@@ -682,10 +684,15 @@ export function evaluateAdTransition(
       if (existing.endAtMs <= nowMs) {
         return { ok: false, status: 400, error: 'Cannot approve a campaign whose end date has already passed.' };
       }
+      const nextStatus: AdStatusValue = isAdPaidAndVerified(existing)
+        ? existing.startAtMs > nowMs
+          ? 'scheduled'
+          : 'active'
+        : 'approved';
       return {
         ok: true,
         next: {
-          status: 'approved',
+          status: nextStatus,
           approved: true,
           approvedAt: nowIso,
           rejectionReason: '',
@@ -1001,84 +1008,167 @@ export function buildAdvertiserSummary(advertiser: StoredAdvertiser, ads: Stored
 }
 
 /**
- * Scheduled cron task to expire ended campaigns and activate paid/approved scheduled campaigns.
+ * Pure, idempotent campaign scheduling reconciliation rule.
+ * Returns the next status when a transition is due, or `null` if no change is needed.
+ *
+ * Invariants:
+ * - `paused`, `draft`, `pending_review`, `rejected`, `archived`, and `expired` NEVER auto-start or auto-resume.
+ * - Unapproved or unpaid/unverified `active`/`scheduled` campaigns are automatically paused.
+ * - Approved + verified-paid campaigns automatically become `scheduled` before `startAtMs`,
+ *   `active` inside `[startAtMs, endAtMs)`, and `expired` at/after `endAtMs`.
+ * - Calling again immediately after applying the returned status always returns `null` (idempotent).
  */
-export async function handleScheduledAdvertisementExpirations(env: WorkerEnv): Promise<{
-  checked: number;
+export function computeScheduleReconciliation(
+  ad: StoredAdvertisement,
+  nowMs: number
+): AdStatusValue | null {
+  switch (ad.status) {
+    case 'paused':
+    case 'draft':
+    case 'pending_review':
+    case 'rejected':
+    case 'archived':
+    case 'expired':
+      return null;
+
+    case 'active': {
+      if (!ad.approved || !isAdPaidAndVerified(ad)) {
+        return 'paused';
+      }
+      if (ad.endAtMs > 0 && ad.endAtMs <= nowMs) {
+        return 'expired';
+      }
+      if (ad.startAtMs > nowMs) {
+        return 'scheduled';
+      }
+      return null;
+    }
+
+    case 'scheduled': {
+      if (!ad.approved || !isAdPaidAndVerified(ad)) {
+        return 'paused';
+      }
+      if (ad.endAtMs > 0 && ad.endAtMs <= nowMs) {
+        return 'expired';
+      }
+      if (
+        ad.startAtMs > 0 &&
+        ad.startAtMs <= nowMs &&
+        ad.endAtMs > nowMs &&
+        Boolean(ad.desktopBannerUrl) &&
+        ad.placements.length > 0
+      ) {
+        return 'active';
+      }
+      return null;
+    }
+
+    case 'approved': {
+      if (!ad.approved) {
+        return null;
+      }
+      if (ad.endAtMs > 0 && ad.endAtMs <= nowMs) {
+        return 'expired';
+      }
+      if (
+        isAdPaidAndVerified(ad) &&
+        Boolean(ad.desktopBannerUrl) &&
+        ad.placements.length > 0
+      ) {
+        if (ad.startAtMs > nowMs) {
+          return 'scheduled';
+        }
+        if (ad.startAtMs > 0 && ad.startAtMs <= nowMs && ad.endAtMs > nowMs) {
+          return 'active';
+        }
+      }
+      return null;
+    }
+  }
+}
+
+async function reconcileDueAdsInWorker(
+  env: WorkerEnv,
+  ads: StoredAdvertisement[],
+  saToken: string,
+  nowMs: number
+): Promise<{
+  ads: StoredAdvertisement[];
   expired: number;
   activated: number;
+  scheduled: number;
   pausedUnpaid: number;
 }> {
-  if (!hasServiceAccountSecret(env)) {
-    return { checked: 0, expired: 0, activated: 0, pausedUnpaid: 0 };
-  }
-  const saToken = await mintServiceAccountFirestoreToken(env);
-  if (!saToken) {
-    return { checked: 0, expired: 0, activated: 0, pausedUnpaid: 0 };
-  }
-  const ads = await listAllAdvertisements(env, saToken);
-  const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
-
   let expired = 0;
   let activated = 0;
+  let scheduled = 0;
   let pausedUnpaid = 0;
 
+  const updatedAds: StoredAdvertisement[] = [];
   for (const ad of ads) {
-    if ((ad.status === 'active' || ad.status === 'scheduled') && ad.endAtMs > 0 && ad.endAtMs <= nowMs) {
+    const nextStatus = computeScheduleReconciliation(ad, nowMs);
+    if (!nextStatus || nextStatus === ad.status) {
+      updatedAds.push(ad);
+      continue;
+    }
+
+    try {
       await fsCommit(
         env,
         [
           {
             collection: ADVERTISEMENTS_COLLECTION,
             docId: ad.id,
-            fields: { status: 'expired', updatedAt: nowIso },
+            fields: { status: nextStatus, updatedAt: nowIso },
             updateMaskPaths: ['status', 'updatedAt'],
             mustExist: true,
           },
         ],
         saToken
-      ).catch(() => {});
-      expired++;
-      continue;
-    }
-
-    if (ad.status === 'scheduled' && ad.startAtMs > 0 && ad.startAtMs <= nowMs && ad.endAtMs > nowMs) {
-      if (ad.approved && isAdPaidAndVerified(ad)) {
-        await fsCommit(
-          env,
-          [
-            {
-              collection: ADVERTISEMENTS_COLLECTION,
-              docId: ad.id,
-              fields: { status: 'active', updatedAt: nowIso },
-              updateMaskPaths: ['status', 'updatedAt'],
-              mustExist: true,
-            },
-          ],
-          saToken
-        ).catch(() => {});
-        activated++;
-      } else {
-        await fsCommit(
-          env,
-          [
-            {
-              collection: ADVERTISEMENTS_COLLECTION,
-              docId: ad.id,
-              fields: { status: 'paused', updatedAt: nowIso },
-              updateMaskPaths: ['status', 'updatedAt'],
-              mustExist: true,
-            },
-          ],
-          saToken
-        ).catch(() => {});
-        pausedUnpaid++;
-      }
+      );
+      if (nextStatus === 'expired') expired++;
+      else if (nextStatus === 'active') activated++;
+      else if (nextStatus === 'scheduled') scheduled++;
+      else if (nextStatus === 'paused') pausedUnpaid++;
+      updatedAds.push({ ...ad, status: nextStatus, updatedAt: nowIso });
+    } catch {
+      // Transient Firestore write failure: leave current state untouched so next Cron/read retries cleanly.
+      updatedAds.push(ad);
     }
   }
 
-  return { checked: ads.length, expired, activated, pausedUnpaid };
+  return { ads: updatedAds, expired, activated, scheduled, pausedUnpaid };
+}
+
+/**
+ * Scheduled cron task to idempotently reconcile due advertisement campaigns:
+ * auto-schedule approved+paid future campaigns, auto-activate at start time,
+ * auto-expire at end time, and auto-pause unpaid/unapproved active/scheduled campaigns.
+ */
+export async function handleScheduledAdvertisementExpirations(env: WorkerEnv): Promise<{
+  checked: number;
+  expired: number;
+  activated: number;
+  scheduled: number;
+  pausedUnpaid: number;
+}> {
+  if (!hasServiceAccountSecret(env)) {
+    return { checked: 0, expired: 0, activated: 0, scheduled: 0, pausedUnpaid: 0 };
+  }
+  const saToken = await mintServiceAccountFirestoreToken(env);
+  if (!saToken) {
+    return { checked: 0, expired: 0, activated: 0, scheduled: 0, pausedUnpaid: 0 };
+  }
+  const ads = await listAllAdvertisements(env, saToken);
+  const res = await reconcileDueAdsInWorker(env, ads, saToken, Date.now());
+  return {
+    checked: ads.length,
+    expired: res.expired,
+    activated: res.activated,
+    scheduled: res.scheduled,
+    pausedUnpaid: res.pausedUnpaid,
+  };
 }
 
 export function registerAdvertisementRoutes(app: Hono<AdsHonoEnv>): void {
@@ -1112,8 +1202,9 @@ export function registerAdvertisementRoutes(app: Hono<AdsHonoEnv>): void {
       if (!saToken) {
         return c.json({ ok: true, ads: [] });
       }
-      const allAds = await listAllAdvertisements(c.env, saToken);
+      const rawAds = await listAllAdvertisements(c.env, saToken);
       const nowMs = Date.now();
+      const { ads: allAds } = await reconcileDueAdsInWorker(c.env, rawAds, saToken, nowMs);
       const eligible = sortPublicAds(
         allAds.filter((ad) => isAdPubliclyEligible(ad, nowMs, placement))
       ).map(toPublicAdvertisement);
@@ -1336,11 +1427,12 @@ export function registerAdvertisementRoutes(app: Hono<AdsHonoEnv>): void {
   app.get('/api/admin/ads/overview', async (c) => {
     try {
       const { saToken } = await requireAdminCaller(c);
-      const [ads, advertisers] = await Promise.all([
+      const [rawAds, advertisers] = await Promise.all([
         listAllAdvertisements(c.env, saToken),
         listAllAdvertisers(c.env, saToken),
       ]);
       const nowMs = Date.now();
+      const { ads } = await reconcileDueAdsInWorker(c.env, rawAds, saToken, nowMs);
 
       let activeCount = 0;
       let pendingReviewCount = 0;
@@ -1500,8 +1592,9 @@ export function registerAdvertisementRoutes(app: Hono<AdsHonoEnv>): void {
       const page = Math.max(1, Number.parseInt(c.req.query('page') || '1', 10) || 1);
       const pageSize = Math.max(1, Math.min(100, Number.parseInt(c.req.query('pageSize') || '12', 10) || 12));
 
-      const allAds = await listAllAdvertisements(c.env, saToken);
+      const rawAds = await listAllAdvertisements(c.env, saToken);
       const nowMs = Date.now();
+      const { ads: allAds } = await reconcileDueAdsInWorker(c.env, rawAds, saToken, nowMs);
 
       const filtered = allAds
         .filter((ad) => {
@@ -2052,12 +2145,13 @@ export function registerAdvertisementRoutes(app: Hono<AdsHonoEnv>): void {
         );
       }
 
-      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       const paymentVerified = paymentStatus === 'paid' && verifyPayment;
       const autoPause =
         !paymentVerified && (existing.status === 'active' || existing.status === 'scheduled');
 
-      const updated: StoredAdvertisement = {
+      const candidateUpdated: StoredAdvertisement = {
         ...existing,
         agreedPriceMmk,
         amountPaidMmk,
@@ -2073,6 +2167,14 @@ export function registerAdvertisementRoutes(app: Hono<AdsHonoEnv>): void {
         updatedAt: nowIso,
       };
 
+      const autoTransitionedTo = autoPause
+        ? null
+        : computeScheduleReconciliation(candidateUpdated, nowMs);
+      const updated: StoredAdvertisement =
+        autoTransitionedTo && autoTransitionedTo !== candidateUpdated.status
+          ? { ...candidateUpdated, status: autoTransitionedTo }
+          : candidateUpdated;
+
       await fsCommit(
         c.env,
         [
@@ -2086,7 +2188,12 @@ export function registerAdvertisementRoutes(app: Hono<AdsHonoEnv>): void {
         saToken
       );
 
-      return c.json({ ok: true, advertisement: updated, autoPaused: autoPause });
+      return c.json({
+        ok: true,
+        advertisement: updated,
+        autoPaused: autoPause,
+        autoTransitionedTo: autoTransitionedTo || null,
+      });
     } catch (err) {
       return safeError(c, err, 'Unable to update payment record.');
     }

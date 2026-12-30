@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   ADVERTISEMENT_IMAGEKIT_FOLDER,
   calculateCtr,
+  computeScheduleReconciliation,
   detectPlacementScheduleOverlaps,
   evaluateAdTransition,
   extractImageDimensions,
@@ -20,9 +21,12 @@ import {
   validateAdImageBytes,
 } from '../worker/advertisements.ts';
 import {
+  getAdNextTransitionHint,
   isAdProhibitedRoute,
   isSafeAdDestinationUrl,
+  isoToYangonDatetimeInput,
   parseJsonOrThrow,
+  yangonDatetimeInputToIso,
 } from '../src/utils/adsClient.ts';
 
 function buildMinimalPng(width, height) {
@@ -410,4 +414,262 @@ test('14. parseJsonOrThrow rejects non-JSON HTML and classifies 401/403/404/500/
     { status: 503, headers: { 'content-type': 'application/json' } }
   );
   await assert.rejects(() => parseJsonOrThrow(r503, 'fallback'), /FIREBASE_SERVICE_ACCOUNT_JSON is not configured/);
+});
+
+test('15. Homepage & all placements render title and shortDescription without empty placeholders or private data', () => {
+  const ad = makeBaseAd({
+    title: 'Summer Speaking Bootcamp',
+    description: 'Small-group coaching in Yangon.',
+  });
+  const pub = toPublicAdvertisement(ad);
+  assert.equal(pub.title, 'Summer Speaking Bootcamp');
+  assert.equal(pub.shortDescription, 'Small-group coaching in Yangon.');
+  assert.equal(pub.description, 'Small-group coaching in Yangon.');
+  assert.ok(Array.isArray(pub.placements) && pub.placements.includes('homepage_hero'));
+  assert.equal('internalNotes' in pub, false);
+  assert.equal('paymentStatus' in pub, false);
+  assert.equal('paymentVerified' in pub, false);
+  assert.equal('agreedPriceMmk' in pub, false);
+  assert.equal('amountPaidMmk' in pub, false);
+  assert.equal('approvedByEmail' in pub, false);
+
+  const slotSrc = fs.readFileSync(path.resolve('src/components/ads/SponsoredAdSlot.tsx'), 'utf8');
+  assert.doesNotMatch(
+    slotSrc,
+    /placement !== 'homepage_hero'\s*&&\s*placement !== 'learning_dashboard_banner'/,
+    'Homepage hero and learning dashboard banners must NOT suppress title/description'
+  );
+  assert.match(slotSrc, /const displayTitle = \(ad\.title \|\| ''\)\.trim\(\);/);
+  assert.match(
+    slotSrc,
+    /const displayDescription = \(ad\.shortDescription \?\? ad\.description \?\? ''\)\.trim\(\);/
+  );
+  assert.match(slotSrc, /const hasCopy = Boolean\(displayTitle \|\| displayDescription\);/);
+  assert.match(slotSrc, /\{hasCopy && \(/);
+  assert.match(slotSrc, /\{displayTitle && \(/);
+  assert.match(slotSrc, /\{displayDescription && \(/);
+  assert.match(slotSrc, /ads\.sponsoredLabel/);
+  assert.match(slotSrc, /ads\.advertisementLabel/);
+
+  const modalSrc = fs.readFileSync(path.resolve('src/components/admin/AdminAdModals.tsx'), 'utf8');
+  assert.match(modalSrc, /CampaignPreviewModal/);
+  assert.match(modalSrc, /getAdNextTransitionHint\(ad\)/);
+});
+
+test('16. Asia/Yangon (+06:30) datetime helpers round-trip accurately and AdminAdModals uses them consistently', () => {
+  const input = '2026-12-30T09:00';
+  const iso = yangonDatetimeInputToIso(input);
+  assert.equal(iso, '2026-12-30T02:30:00.000Z');
+  assert.equal(isoToYangonDatetimeInput(iso), input);
+
+  // Midnight Yangon = 17:30 UTC previous day
+  const midnightIso = yangonDatetimeInputToIso('2026-12-30T00:00');
+  assert.equal(midnightIso, '2026-12-29T17:30:00.000Z');
+  assert.equal(isoToYangonDatetimeInput(midnightIso), '2026-12-30T00:00');
+
+  // Invalid inputs return null safely
+  assert.equal(yangonDatetimeInputToIso(''), null);
+  assert.equal(yangonDatetimeInputToIso('not-a-date'), null);
+  assert.equal(isoToYangonDatetimeInput(''), '');
+
+  const modalSrc = fs.readFileSync(path.resolve('src/components/admin/AdminAdModals.tsx'), 'utf8');
+  assert.match(modalSrc, /isoToYangonDatetimeInput/);
+  assert.match(modalSrc, /yangonDatetimeInputToIso/);
+  assert.doesNotMatch(modalSrc, /toLocalDatetimeValue/);
+  assert.doesNotMatch(modalSrc, /Date\.parse\(startLocal\)/);
+  assert.doesNotMatch(modalSrc, /Date\.parse\(endLocal\)/);
+  assert.match(modalSrc, /Asia\/Yangon/);
+});
+
+test('17. Scheduled campaign before start time stays scheduled and is not publicly eligible', () => {
+  const now = Date.parse('2026-12-29T08:00:00.000Z');
+  const futureAd = makeBaseAd({
+    status: 'scheduled',
+    approved: true,
+    startAt: new Date(now + 3_600_000).toISOString(),
+    endAt: new Date(now + 86_400_000).toISOString(),
+    startAtMs: now + 3_600_000,
+    endAtMs: now + 86_400_000,
+  });
+  assert.equal(computeScheduleReconciliation(futureAd, now), null);
+  assert.equal(isAdPubliclyEligible(futureAd, now, 'homepage_hero'), false);
+  const hint = getAdNextTransitionHint(futureAd, now);
+  assert.match(hint, /auto-starts/i);
+  assert.match(hint, /15:30 MMT/);
+});
+
+test('18. Automatic activation at start time for both scheduled and approved+paid campaigns', () => {
+  const now = Date.parse('2026-12-29T08:00:00.000Z');
+
+  // Scheduled campaign reaching exact startAtMs -> active
+  const dueScheduled = makeBaseAd({
+    status: 'scheduled',
+    approved: true,
+    startAtMs: now,
+    endAtMs: now + 86_400_000,
+  });
+  assert.equal(computeScheduleReconciliation(dueScheduled, now), 'active');
+
+  // Approved + paid + verified campaign inside window -> active
+  const dueApproved = makeBaseAd({
+    status: 'approved',
+    approved: true,
+    startAtMs: now - 1000,
+    endAtMs: now + 86_400_000,
+  });
+  assert.equal(computeScheduleReconciliation(dueApproved, now), 'active');
+
+  // Approved + paid + verified campaign before startAtMs -> scheduled
+  const futureApproved = makeBaseAd({
+    status: 'approved',
+    approved: true,
+    startAtMs: now + 60_000,
+    endAtMs: now + 86_400_000,
+  });
+  assert.equal(computeScheduleReconciliation(futureApproved, now), 'scheduled');
+
+  // Approving an already paid+verified campaign auto-schedules (future) or auto-activates (current)
+  const pendingFuture = makeBaseAd({
+    status: 'pending_review',
+    approved: false,
+    startAtMs: now + 60_000,
+    endAtMs: now + 86_400_000,
+  });
+  const approveFuture = evaluateAdTransition(pendingFuture, 'approve', now);
+  assert.equal(approveFuture.ok, true);
+  if (approveFuture.ok) {
+    assert.equal(approveFuture.next.status, 'scheduled');
+    assert.equal(approveFuture.next.approved, true);
+  }
+
+  const pendingNow = makeBaseAd({
+    status: 'pending_review',
+    approved: false,
+    startAtMs: now - 60_000,
+    endAtMs: now + 86_400_000,
+  });
+  const approveNow = evaluateAdTransition(pendingNow, 'approve', now);
+  assert.equal(approveNow.ok, true);
+  if (approveNow.ok) {
+    assert.equal(approveNow.next.status, 'active');
+    assert.equal(approveNow.next.approved, true);
+  }
+
+  // Active campaign moved back into the future reverts to scheduled
+  const shiftedFutureActive = makeBaseAd({
+    status: 'active',
+    approved: true,
+    startAtMs: now + 60_000,
+    endAtMs: now + 86_400_000,
+  });
+  assert.equal(computeScheduleReconciliation(shiftedFutureActive, now), 'scheduled');
+});
+
+test('19. Automatic expiration at end time for active, scheduled, and approved campaigns', () => {
+  const now = Date.parse('2026-12-29T08:00:00.000Z');
+  for (const status of ['active', 'scheduled', 'approved']) {
+    const expired = makeBaseAd({
+      status,
+      approved: true,
+      startAtMs: now - 86_400_000,
+      endAtMs: now,
+    });
+    assert.equal(
+      computeScheduleReconciliation(expired, now),
+      'expired',
+      `Status "${status}" must auto-expire at endAtMs`
+    );
+  }
+});
+
+test('20. Paused campaign never auto-restarts even when approved, paid, verified, and inside schedule window', () => {
+  const now = Date.parse('2026-12-29T08:00:00.000Z');
+  const paused = makeBaseAd({
+    status: 'paused',
+    approved: true,
+    startAtMs: now - 60_000,
+    endAtMs: now + 86_400_000,
+  });
+  assert.equal(computeScheduleReconciliation(paused, now), null);
+  assert.equal(isAdPubliclyEligible(paused, now, 'homepage_hero'), false);
+  assert.match(getAdNextTransitionHint(paused, now), /manual resume required/i);
+});
+
+test('21. Unverified, unpaid, partially paid, or refunded campaigns never auto-activate and active/scheduled auto-pause if unpaid', () => {
+  const now = Date.parse('2026-12-29T08:00:00.000Z');
+  const badPayments = [
+    { paymentStatus: 'unpaid', amountPaidMmk: 0, paymentVerified: false },
+    { paymentStatus: 'partially_paid', amountPaidMmk: 50000, paymentVerified: false },
+    { paymentStatus: 'refunded', amountPaidMmk: 150000, paymentVerified: false },
+    { paymentStatus: 'paid', amountPaidMmk: 150000, paymentVerified: false },
+    { paymentStatus: 'paid', amountPaidMmk: 100000, paymentVerified: true },
+  ];
+
+  for (const override of badPayments) {
+    const pending = makeBaseAd({ status: 'pending_review', approved: false, ...override });
+    const approveRes = evaluateAdTransition(pending, 'approve', now);
+    assert.equal(approveRes.ok, true);
+    if (approveRes.ok) {
+      assert.equal(
+        approveRes.next.status,
+        'approved',
+        `Unpaid/unverified approve must stay 'approved', got ${approveRes.next.status}`
+      );
+    }
+
+    const approvedWaiting = makeBaseAd({ status: 'approved', approved: true, ...override });
+    assert.equal(computeScheduleReconciliation(approvedWaiting, now), null);
+    assert.equal(isAdPubliclyEligible(approvedWaiting, now, 'homepage_hero'), false);
+
+    const activeUnpaid = makeBaseAd({ status: 'active', approved: true, ...override });
+    assert.equal(computeScheduleReconciliation(activeUnpaid, now), 'paused');
+
+    const scheduledUnpaid = makeBaseAd({ status: 'scheduled', approved: true, ...override });
+    assert.equal(computeScheduleReconciliation(scheduledUnpaid, now), 'paused');
+  }
+});
+
+test('22. Unapproved campaigns cannot activate automatically', () => {
+  const now = Date.parse('2026-12-29T08:00:00.000Z');
+  for (const status of ['draft', 'pending_review', 'rejected', 'archived']) {
+    const ad = makeBaseAd({ status, approved: false });
+    assert.equal(computeScheduleReconciliation(ad, now), null);
+    assert.equal(isAdPubliclyEligible(ad, now, 'homepage_hero'), false);
+  }
+  const approvedFlagFalse = makeBaseAd({ status: 'approved', approved: false });
+  assert.equal(computeScheduleReconciliation(approvedFlagFalse, now), null);
+  assert.equal(isAdPubliclyEligible(approvedFlagFalse, now, 'homepage_hero'), false);
+});
+
+test('23. Reconciliation/cron is strictly idempotent and Preview + Production APIs share identical scheduling behavior', () => {
+  const now = Date.parse('2026-12-29T08:00:00.000Z');
+  const scenarios = [
+    makeBaseAd({ status: 'scheduled', startAtMs: now - 1000, endAtMs: now + 86_400_000 }),
+    makeBaseAd({ status: 'approved', startAtMs: now + 60_000, endAtMs: now + 86_400_000 }),
+    makeBaseAd({ status: 'approved', startAtMs: now - 60_000, endAtMs: now + 86_400_000 }),
+    makeBaseAd({ status: 'active', startAtMs: now - 86_400_000, endAtMs: now - 1 }),
+    makeBaseAd({ status: 'scheduled', startAtMs: now - 86_400_000, endAtMs: now - 1 }),
+    makeBaseAd({ status: 'active', paymentVerified: false }),
+    makeBaseAd({ status: 'paused', startAtMs: now - 1000, endAtMs: now + 86_400_000 }),
+    makeBaseAd({ status: 'expired', startAtMs: now - 86_400_000, endAtMs: now - 1 }),
+  ];
+
+  for (const ad of scenarios) {
+    const first = computeScheduleReconciliation(ad, now);
+    const afterFirst = first ? { ...ad, status: first } : ad;
+    const second = computeScheduleReconciliation(afterFirst, now);
+    assert.equal(second, null, `Second pass must be no-op for initial=${ad.status} -> ${first}`);
+  }
+
+  // Verify Worker and Express Preview both reconcile opportunistically on public & admin list/overview routes
+  const workerSrc = fs.readFileSync(path.resolve('worker/advertisements.ts'), 'utf8');
+  const expressSrc = fs.readFileSync(path.resolve('server/advertisementRoutes.ts'), 'utf8');
+
+  assert.equal((workerSrc.match(/reconcileDueAdsInWorker\(/g) || []).length >= 4, true);
+  assert.equal((expressSrc.match(/reconcileDueAdsInExpress\(/g) || []).length >= 4, true);
+  assert.match(workerSrc, /computeScheduleReconciliation\(candidateUpdated, nowMs\)/);
+  assert.match(expressSrc, /computeScheduleReconciliation\(candidateUpdated, nowMs\)/);
+  assert.match(workerSrc, /autoTransitionedTo/);
+  assert.match(expressSrc, /autoTransitionedTo/);
+  assert.match(workerSrc, /handleScheduledAdvertisementExpirations/);
 });

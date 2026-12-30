@@ -114,21 +114,97 @@ export function formatMmk(amount: number): string {
   return `${safe.toLocaleString('en-US')} MMK`;
 }
 
+export const YANGON_OFFSET_MS = 6.5 * 60 * 60 * 1000;
+
+/**
+ * Converts a UTC ISO string into a `YYYY-MM-DDTHH:mm` value in `Asia/Yangon` (UTC+06:30).
+ * Myanmar Standard Time has no daylight saving time, so the offset is always +06:30.
+ */
+export function isoToYangonDatetimeInput(iso?: string | null): string {
+  if (!iso) return '';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  const shifted = new Date(ms + YANGON_OFFSET_MS);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}T${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}`;
+}
+
+/**
+ * Parses a `datetime-local` input value explicitly as `Asia/Yangon` (`+06:30`)
+ * and returns a UTC ISO-8601 timestamp string.
+ */
+export function yangonDatetimeInputToIso(value?: string | null): string | null {
+  const trimmed = (value || '').trim();
+  const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!match) return null;
+  const [, y, m, d, hh, mm, ss = '00'] = match;
+  const utcMs = Date.UTC(
+    Number(y),
+    Number(m) - 1,
+    Number(d),
+    Number(hh),
+    Number(mm),
+    Number(ss)
+  ) - YANGON_OFFSET_MS;
+  if (!Number.isFinite(utcMs)) return null;
+  return new Date(utcMs).toISOString();
+}
+
 export function formatYangonDateTime(iso: string | undefined | null): string {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '—';
   try {
-    return new Intl.DateTimeFormat('en-GB', {
+    return `${new Intl.DateTimeFormat('en-GB', {
       timeZone: 'Asia/Yangon',
       year: 'numeric',
       month: 'short',
       day: '2-digit',
       hour: '2-digit',
       minute: '2-digit',
-    }).format(d);
+      hour12: false,
+    }).format(d)} MMT`;
   } catch {
-    return d.toISOString().slice(0, 16).replace('T', ' ');
+    return `${isoToYangonDatetimeInput(iso).replace('T', ' ')} MMT`;
+  }
+}
+
+export function getAdNextTransitionHint(
+  ad: Pick<
+    Advertisement,
+    'status' | 'approved' | 'paymentStatus' | 'paymentVerified' | 'agreedPriceMmk' | 'amountPaidMmk' | 'startAt' | 'endAt' | 'startAtMs' | 'endAtMs'
+  >,
+  nowMs = Date.now()
+): string {
+  const paidVerified =
+    ad.paymentStatus === 'paid' &&
+    ad.paymentVerified === true &&
+    Number(ad.amountPaidMmk || 0) >= Number(ad.agreedPriceMmk || 0);
+  switch (ad.status) {
+    case 'draft':
+      return 'Submit for admin review';
+    case 'pending_review':
+      return 'Approve or reject';
+    case 'approved':
+      if (!paidVerified) return 'Verify payment to auto-schedule';
+      if (ad.endAtMs > 0 && ad.endAtMs <= nowMs) return 'Ended — extend dates';
+      if (ad.startAtMs > nowMs) return `Auto-schedules for ${formatYangonDateTime(ad.startAt)}`;
+      return 'Ready — auto-activates shortly';
+    case 'scheduled':
+      if (!paidVerified) return 'Verify payment to keep scheduled';
+      return `Auto-starts ${formatYangonDateTime(ad.startAt)}`;
+    case 'active':
+      return `Auto-expires ${formatYangonDateTime(ad.endAt)}`;
+    case 'paused':
+      return 'Paused — manual resume required';
+    case 'expired':
+      return 'Ended — extend dates to relist';
+    case 'rejected':
+      return 'Revise & resubmit for review';
+    case 'archived':
+      return 'Restore to manage';
+    default:
+      return '';
   }
 }
 
@@ -615,6 +691,7 @@ export async function updateAdminAdPayment(
 ): Promise<{
   advertisement: Advertisement;
   autoPaused: boolean;
+  autoTransitionedTo: AdStatus | null;
 }> {
   const headers = await getAuthHeaders(true);
   const res = await safeApiFetch(`/api/admin/ads/${encodeURIComponent(adId)}/payment`, {
@@ -625,6 +702,7 @@ export async function updateAdminAdPayment(
   const data = await parseJsonOrThrow<{
     advertisement?: Advertisement;
     autoPaused?: boolean;
+    autoTransitionedTo?: AdStatus | null;
   }>(res, 'Unable to update payment verification.');
   if (!data.advertisement) {
     throw new Error('Advertisement API returned an unexpected response.');
@@ -632,6 +710,7 @@ export async function updateAdminAdPayment(
   return {
     advertisement: data.advertisement,
     autoPaused: Boolean(data.autoPaused),
+    autoTransitionedTo: data.autoTransitionedTo ?? null,
   };
 }
 

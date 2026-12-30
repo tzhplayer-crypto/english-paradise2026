@@ -37,6 +37,7 @@ import {
   MAX_AD_BANNER_BYTES,
   buildAdvertiserSummary,
   calculateCtr,
+  computeScheduleReconciliation,
   detectPlacementScheduleOverlaps,
   evaluateAdTransition,
   formatYangonDateKey,
@@ -233,6 +234,40 @@ async function listAllStats(saToken: string): Promise<StoredAdvertisementStat[]>
   });
 }
 
+async function reconcileDueAdsInExpress(
+  ads: StoredAdvertisement[],
+  saToken: string,
+  nowMs: number
+): Promise<StoredAdvertisement[]> {
+  const nowIso = new Date(nowMs).toISOString();
+  const updatedAds: StoredAdvertisement[] = [];
+  for (const ad of ads) {
+    const nextStatus = computeScheduleReconciliation(ad, nowMs);
+    if (!nextStatus || nextStatus === ad.status) {
+      updatedAds.push(ad);
+      continue;
+    }
+    try {
+      await fsCommit(
+        [
+          {
+            collection: ADVERTISEMENTS_COLLECTION,
+            docId: ad.id,
+            fields: { status: nextStatus, updatedAt: nowIso },
+            updateMaskPaths: ['status', 'updatedAt'],
+            mustExist: true,
+          },
+        ],
+        saToken
+      );
+      updatedAds.push({ ...ad, status: nextStatus, updatedAt: nowIso });
+    } catch {
+      updatedAds.push(ad);
+    }
+  }
+  return updatedAds;
+}
+
 function parseBannerUploadMiddleware(req: Request, res: Response, next: NextFunction) {
   adBannerUpload.single('file')(req, res, (err: unknown) => {
     if (err) {
@@ -296,8 +331,9 @@ export function registerExpressAdvertisementRoutes(app: Express): void {
         return;
       }
 
-      const allAds = await listAllAdvertisements(saToken);
+      const rawAds = await listAllAdvertisements(saToken);
       const nowMs = Date.now();
+      const allAds = await reconcileDueAdsInExpress(rawAds, saToken, nowMs);
       const eligible = sortPublicAds(
         allAds.filter((ad) => isAdPubliclyEligible(ad, nowMs, placement))
       ).map(toPublicAdvertisement);
@@ -534,11 +570,12 @@ export function registerExpressAdvertisementRoutes(app: Express): void {
   app.get('/api/admin/ads/overview', async (req: Request, res: Response) => {
     try {
       const { saToken } = await requireExpressAdminCaller(req);
-      const [ads, advertisers] = await Promise.all([
+      const [rawAds, advertisers] = await Promise.all([
         listAllAdvertisements(saToken),
         listAllAdvertisers(saToken),
       ]);
       const nowMs = Date.now();
+      const ads = await reconcileDueAdsInExpress(rawAds, saToken, nowMs);
 
       let activeAds = 0;
       let pendingReview = 0;
@@ -711,8 +748,9 @@ export function registerExpressAdvertisementRoutes(app: Express): void {
         Math.min(100, Number.parseInt(String(req.query.pageSize || '12'), 10) || 12)
       );
 
-      const allAds = await listAllAdvertisements(saToken);
+      const rawAds = await listAllAdvertisements(saToken);
       const nowMs = Date.now();
+      const allAds = await reconcileDueAdsInExpress(rawAds, saToken, nowMs);
       const filtered = allAds
         .filter((ad) => {
           if (statusFilter && statusFilter !== 'all') {
@@ -1369,12 +1407,13 @@ export function registerExpressAdvertisementRoutes(app: Express): void {
         return;
       }
 
-      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       const paymentVerified = paymentStatus === 'paid' && verifyPayment;
       const autoPause =
         !paymentVerified && (existing.status === 'active' || existing.status === 'scheduled');
 
-      const updated: StoredAdvertisement = {
+      const candidateUpdated: StoredAdvertisement = {
         ...existing,
         agreedPriceMmk,
         amountPaidMmk,
@@ -1390,6 +1429,14 @@ export function registerExpressAdvertisementRoutes(app: Express): void {
         updatedAt: nowIso,
       };
 
+      const autoTransitionedTo = autoPause
+        ? null
+        : computeScheduleReconciliation(candidateUpdated, nowMs);
+      const updated: StoredAdvertisement =
+        autoTransitionedTo && autoTransitionedTo !== candidateUpdated.status
+          ? { ...candidateUpdated, status: autoTransitionedTo }
+          : candidateUpdated;
+
       await fsCommit(
         [
           {
@@ -1402,7 +1449,12 @@ export function registerExpressAdvertisementRoutes(app: Express): void {
         saToken
       );
 
-      res.json({ ok: true, advertisement: updated, autoPaused: autoPause });
+      res.json({
+        ok: true,
+        advertisement: updated,
+        autoPaused: autoPause,
+        autoTransitionedTo: autoTransitionedTo || null,
+      });
     } catch (err) {
       sendSafeError(res, err, 'Unable to update payment record.');
     }

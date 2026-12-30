@@ -968,6 +968,7 @@ export interface PublicAdvertisement {
   id: string;
   title: string;
   description: string;
+  shortDescription: string;
   adType: AdType;
   sponsorName: string;
   desktopBannerUrl: string;

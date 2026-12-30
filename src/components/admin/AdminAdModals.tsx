@@ -21,8 +21,11 @@ import {
   formatAdStatusLabel,
   formatMmk,
   formatYangonDateTime,
+  getAdNextTransitionHint,
   isSafeAdDestinationUrl,
+  isoToYangonDatetimeInput,
   uploadAdBannerImageKit,
+  yangonDatetimeInputToIso,
   type SaveAdvertisementPayload,
   type SaveAdvertiserPayload,
 } from '../../utils/adsClient';
@@ -35,24 +38,16 @@ import type {
   Advertiser,
 } from '../../types';
 
-function toLocalDatetimeValue(iso?: string): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
 function defaultStartLocal(): string {
   const d = new Date(Date.now() + 60 * 60 * 1000);
   d.setMinutes(0, 0, 0);
-  return toLocalDatetimeValue(d.toISOString());
+  return isoToYangonDatetimeInput(d.toISOString());
 }
 
 function defaultEndLocal(): string {
   const d = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
   d.setMinutes(0, 0, 0);
-  return toLocalDatetimeValue(d.toISOString());
+  return isoToYangonDatetimeInput(d.toISOString());
 }
 
 // ── Campaign Create / Edit Modal ─────────────────────────────────────────────
@@ -81,10 +76,10 @@ export function CampaignFormModal({
     editing?.placements?.length ? editing.placements : ['homepage_promo_card']
   );
   const [startLocal, setStartLocal] = useState(
-    editing?.startAt ? toLocalDatetimeValue(editing.startAt) : defaultStartLocal()
+    editing?.startAt ? isoToYangonDatetimeInput(editing.startAt) : defaultStartLocal()
   );
   const [endLocal, setEndLocal] = useState(
-    editing?.endAt ? toLocalDatetimeValue(editing.endAt) : defaultEndLocal()
+    editing?.endAt ? isoToYangonDatetimeInput(editing.endAt) : defaultEndLocal()
   );
   const [priority, setPriority] = useState(String(editing?.priority ?? 50));
   const [displayOrder, setDisplayOrder] = useState(String(editing?.displayOrder ?? 0));
@@ -173,10 +168,12 @@ export function CampaignFormModal({
       setError('Destination URL must start with https://, http://, or a single "/".');
       return;
     }
-    const startMs = Date.parse(startLocal);
-    const endMs = Date.parse(endLocal);
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
-      setError('End date and time must be after the start date and time.');
+    const startIso = yangonDatetimeInputToIso(startLocal);
+    const endIso = yangonDatetimeInputToIso(endLocal);
+    const startMs = startIso ? Date.parse(startIso) : NaN;
+    const endMs = endIso ? Date.parse(endIso) : NaN;
+    if (!startIso || !endIso || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+      setError('End date and time must be after the start date and time (Asia/Yangon).');
       return;
     }
 
@@ -200,8 +197,8 @@ export function CampaignFormModal({
           mobileBannerHeight,
           destinationUrl: destinationUrl.trim(),
           placements,
-          startAt: new Date(startMs).toISOString(),
-          endAt: new Date(endMs).toISOString(),
+          startAt: startIso,
+          endAt: endIso,
           priority: Math.max(1, Math.min(100, Number(priority) || 50)),
           displayOrder: Math.max(0, Number(displayOrder) || 0),
           ...(editing ? {} : { initialStatus }),
@@ -238,7 +235,7 @@ export function CampaignFormModal({
               {editing ? 'Edit Advertisement Campaign' : 'Create Advertisement Campaign'}
             </h3>
             <p className="text-xs text-[var(--theme-text-secondary)]">
-              Campaigns require explicit admin approval and verified full payment before going live.
+              Approved & payment-verified campaigns automatically schedule and activate at their Asia/Yangon start time, then expire at their end time.
             </p>
           </div>
           <button
@@ -536,7 +533,7 @@ export function CampaignFormModal({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
               <label className="block text-xs font-semibold text-[var(--theme-text-primary)] mb-1.5">
-                Start Date & Time *
+                Start Date & Time (Asia/Yangon) *
               </label>
               <input
                 type="datetime-local"
@@ -548,7 +545,7 @@ export function CampaignFormModal({
             </div>
             <div>
               <label className="block text-xs font-semibold text-[var(--theme-text-primary)] mb-1.5">
-                End Date & Time *
+                End Date & Time (Asia/Yangon) *
               </label>
               <input
                 type="datetime-local"
@@ -1266,11 +1263,24 @@ export function CampaignPreviewModal({
             <div className="aspect-[16/7] w-full overflow-hidden">
               <img src={src} alt={ad.title} className="h-full w-full object-cover" />
             </div>
+            {(ad.title || ad.description) && (
+              <div className="border-t border-[var(--theme-border)] px-4 py-3 space-y-1 bg-[var(--theme-card-bg)]">
+                {ad.title && (
+                  <p className="text-sm font-semibold text-[var(--theme-text-primary)]">{ad.title}</p>
+                )}
+                {ad.description && (
+                  <p className="text-xs leading-relaxed text-[var(--theme-text-secondary)]">{ad.description}</p>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
             <div className="rounded-xl border border-[var(--theme-border)] p-3.5 space-y-1.5">
-              <p className="font-semibold text-[var(--theme-text-primary)]">Schedule & Placement</p>
+              <p className="font-semibold text-[var(--theme-text-primary)]">Schedule & Placement (Asia/Yangon)</p>
+              <p className="text-[var(--theme-text-secondary)]">
+                Next step: <span className="font-medium text-[var(--theme-text-primary)]">{getAdNextTransitionHint(ad)}</span>
+              </p>
               <p className="text-[var(--theme-text-secondary)]">
                 Placements: {ad.placements.map(formatAdPlacementLabel).join(', ')}
               </p>

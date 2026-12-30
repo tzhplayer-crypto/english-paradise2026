@@ -39,6 +39,7 @@ import {
   formatAdStatusLabel,
   formatMmk,
   formatYangonDateTime,
+  getAdNextTransitionHint,
   transitionAdminAd,
   updateAdminAd,
   updateAdminAdPayment,
@@ -293,6 +294,10 @@ export function AdminAdvertisementsPanel({ onToast }: AdminAdvertisementsPanelPr
     });
     if (res.autoPaused) {
       onToast('Payment updated. Campaign was automatically paused pending verification.');
+    } else if (res.autoTransitionedTo === 'active') {
+      onToast('Payment verified. Campaign is approved and within its schedule, so it is now Active.');
+    } else if (res.autoTransitionedTo === 'scheduled') {
+      onToast('Payment verified. Campaign is now Scheduled to auto-start at its Asia/Yangon start time.');
     } else {
       onToast('Payment record saved.');
     }
@@ -523,9 +528,9 @@ export function AdminAdvertisementsPanel({ onToast }: AdminAdvertisementsPanelPr
                   <th className="py-2.5 pr-3 font-semibold">Advertisement Title</th>
                   <th className="py-2.5 pr-3 font-semibold">Advertiser</th>
                   <th className="py-2.5 pr-3 font-semibold">Placement</th>
-                  <th className="py-2.5 pr-3 font-semibold">Campaign Period</th>
+                  <th className="py-2.5 pr-3 font-semibold">Campaign Period (Asia/Yangon)</th>
                   <th className="py-2.5 pr-3 font-semibold">Payment Status</th>
-                  <th className="py-2.5 pr-3 font-semibold">Campaign Status</th>
+                  <th className="py-2.5 pr-3 font-semibold">Campaign Status & Next Step</th>
                   <th className="py-2.5 text-right font-semibold">Actions</th>
                 </tr>
               </thead>
@@ -580,10 +585,13 @@ export function AdminAdvertisementsPanel({ onToast }: AdminAdvertisementsPanelPr
                             {formatMmk(ad.amountPaidMmk)} / {formatMmk(ad.agreedPriceMmk)}
                           </div>
                         </td>
-                        <td className="py-3 pr-3 whitespace-nowrap">
-                          <span className={`inline-block rounded-md border px-2 py-0.5 text-[11px] font-semibold ${STATUS_BADGE_CLASSES[ad.status]}`}>
+                        <td className="py-3 pr-3">
+                          <span className={`inline-block rounded-md border px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap ${STATUS_BADGE_CLASSES[ad.status]}`}>
                             {formatAdStatusLabel(ad.status)}
                           </span>
+                          <div className="mt-1 text-[10px] leading-snug text-[var(--theme-text-secondary)] max-w-[180px]">
+                            {getAdNextTransitionHint(ad)}
+                          </div>
                         </td>
                         <td className="py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1">
@@ -630,7 +638,7 @@ export function AdminAdvertisementsPanel({ onToast }: AdminAdvertisementsPanelPr
                                 <button
                                   type="button"
                                   disabled={isBusy}
-                                  title="Approve campaign"
+                                  title="Approve campaign (auto-schedules/activates if payment is already verified)"
                                   onClick={() => void handleTransition(ad, 'approve')}
                                   className="rounded-lg p-1.5 text-sky-700 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40"
                                 >
@@ -655,7 +663,7 @@ export function AdminAdvertisementsPanel({ onToast }: AdminAdvertisementsPanelPr
                                 <button
                                   type="button"
                                   disabled={isBusy}
-                                  title="Schedule campaign"
+                                  title={ad.status === 'paused' ? 'Resume to schedule' : 'Schedule campaign'}
                                   onClick={() => void handleTransition(ad, 'schedule')}
                                   className="rounded-lg p-1.5 text-indigo-700 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
                                 >
@@ -664,7 +672,7 @@ export function AdminAdvertisementsPanel({ onToast }: AdminAdvertisementsPanelPr
                                 <button
                                   type="button"
                                   disabled={isBusy}
-                                  title="Publish campaign"
+                                  title={ad.status === 'paused' ? 'Resume / activate campaign' : 'Publish / activate campaign'}
                                   onClick={() => void handleTransition(ad, 'publish')}
                                   className="rounded-lg p-1.5 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
                                 >
