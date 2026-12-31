@@ -41,10 +41,14 @@ import {
   setStoredDeviceSessionId,
 } from '../utils/apiClient';
 import {
+  classifyDeviceSessionRequestError,
+  evaluateDeviceSessionVerification,
+  isValidDeviceSessionClaim,
   logoutCurrentDeviceSessionOnServer,
   registerDeviceSessionForUser,
   sendDeviceSessionHeartbeat,
   type DeviceLimitState,
+  type DeviceSessionRegistrationResult,
 } from '../utils/deviceSessionClient';
 import { checkForAppUpdate } from '../utils/appUpdater';
 import {
@@ -145,6 +149,7 @@ interface AppContextValue {
   themeConfig: SiteThemeConfig;
   setThemePreference: (mode: ThemeMode) => Promise<void>;
   authReady: boolean;
+  deviceSessionVerified: boolean;
   firebaseUser: User | null;
   userProfile: UserProfile | null;
   membershipStatus: MembershipStatus;
@@ -760,6 +765,7 @@ export function parseUrlToRoute(pathname: string): AppRoute {
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [route, setRoute] = useState<AppRoute>(() => parseUrlToRoute(window.location.pathname));
   const [authReady, setAuthReady] = useState(false);
+  const [deviceSessionVerified, setDeviceSessionVerified] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [isAdminGrant, setIsAdminGrant] = useState(false);
@@ -1361,7 +1367,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refreshUserAndAdminData = useCallback(async () => {
-    if (!authReady || !firebaseUser) {
+    if (!authReady || !firebaseUser || !deviceSessionVerified) {
       setLessons([]);
       setStudentProgress([]);
       setMySubmissions([]);
@@ -1529,7 +1535,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setAdminDataError('Unable to load dashboard records right now. Please retry in a moment.');
       }
     }
-  }, [authReady, firebaseUser, hasLessonAccess, isAdmin, isTeacher]);
+  }, [authReady, deviceSessionVerified, firebaseUser, hasLessonAccess, isAdmin, isTeacher]);
 
   useEffect(() => {
     setActiveDeviceSessionUidProvider(() => auth.currentUser?.uid || null);
@@ -1552,6 +1558,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setAllSubscriptions([]);
     setIsAdminGrant(false);
     setIsTeacherGrant(false);
+    setDeviceSessionVerified(false);
     setVerifiedEmailClaimUid('');
     setAuthStatusError(null);
     setAdminDataError(null);
@@ -1585,7 +1592,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Real-time Firestore listener on own deviceSessions doc for instant remote sign-out detection
   useEffect(() => {
-    if (!firebaseUser || !authReady || deviceLimitState?.exceeded) return;
+    if (!firebaseUser || !authReady || !deviceSessionVerified || deviceLimitState?.exceeded) return;
     const sessionId = getStoredDeviceSessionId(firebaseUser.uid);
     if (!sessionId) return;
 
@@ -1605,11 +1612,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     );
     return unsub;
-  }, [authReady, deviceLimitState?.exceeded, firebaseUser, handleForcedDeviceSignOut]);
+  }, [authReady, deviceLimitState?.exceeded, deviceSessionVerified, firebaseUser, handleForcedDeviceSignOut]);
 
   // Low-write periodic heartbeat (every 5 minutes when tab is visible)
   useEffect(() => {
-    if (!firebaseUser || !authReady || deviceLimitState?.exceeded) return;
+    if (!firebaseUser || !authReady || !deviceSessionVerified || deviceLimitState?.exceeded) return;
     const uid = firebaseUser.uid;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
@@ -1617,7 +1624,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     }, 5 * 60 * 1000);
     return () => window.clearInterval(timer);
-  }, [authReady, deviceLimitState?.exceeded, firebaseUser]);
+  }, [authReady, deviceLimitState?.exceeded, deviceSessionVerified, firebaseUser]);
 
   const upgradedCustomTokenAttemptRef = useRef<string>('');
   const verifiedAdminUidRef = useRef<string>('');
@@ -1632,6 +1639,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (user: User, forceTokenRefresh = false) => {
       const syncId = ++syncGenerationRef.current;
       const isStaleSync = () => syncGenerationRef.current !== syncId;
+      let awaitingTokenUpgrade = false;
       try {
         if (forceTokenRefresh || !user.emailVerified) {
           await user.reload().catch(() => {});
@@ -1647,51 +1655,102 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             ? tokenResult.claims.deviceSessionId.trim()
             : undefined;
 
-        // Register/verify this device atomically against the 2-device cap before protected calls
-        const reg = await registerDeviceSessionForUser(
-          user.uid,
-          token,
-          boundClaimSessionId
-        ).catch(() => null);
-        if (isStaleSync()) return;
-        if (reg && !reg.ok) {
-          if (reg.code === 'DEVICE_LIMIT_EXCEEDED') {
-            setAuthStatusError(null);
-            setDeviceLimitState({
-              exceeded: true,
-              maxDevices: reg.maxDevices || 2,
-              message: reg.message,
-              activeDevices: reg.activeDevices || [],
-            });
-            setAuthReady(true);
-            return;
-          }
-          if (reg.code === 'DEVICE_SESSION_REVOKED' || reg.code === 'DEVICE_SESSION_INACTIVE') {
-            await handleForcedDeviceSignOut(reg.message);
-            setAuthReady(true);
-            return;
-          }
+        // Register/verify this device atomically against the 2-device cap before protected calls.
+        // Never swallow exceptions into silent success.
+        let reg: DeviceSessionRegistrationResult | null = null;
+        let regErrorCode = '';
+        let regErrorMessage = '';
+        try {
+          reg = await registerDeviceSessionForUser(user.uid, token, boundClaimSessionId);
+        } catch (regErr) {
+          const classified = classifyDeviceSessionRequestError(regErr);
+          regErrorCode = classified.code;
+          regErrorMessage = classified.message;
+          console.warn('[auth] device session registration failed', {
+            code: getAuthErrorCode(regErr) || classified.code,
+          });
         }
+        if (isStaleSync()) return;
+
+        const attemptKey =
+          reg && reg.ok
+            ? `${user.uid}:${reg.sessionId}:${tokenResult.issuedAtTime || tokenResult.authTime || ''}:${tokenResult.signInProvider || ''}`
+            : '';
+        if (reg && reg.ok && tokenResult.claims.deviceSessionId === reg.sessionId) {
+          upgradedCustomTokenAttemptRef.current = '';
+        }
+
+        let outcome = evaluateDeviceSessionVerification({
+          reg,
+          regErrorCode,
+          regErrorMessage,
+          boundClaimSessionId,
+          attemptAlreadyMade: Boolean(attemptKey && upgradedCustomTokenAttemptRef.current === attemptKey),
+        });
 
         // Silently upgrade any unbound token (initial sign-in OR Google re-login while already signed in)
         // to a device-bound Firebase Custom Token so Firestore Security Rules can enforce active device status.
-        if (reg && reg.ok) {
-          if (tokenResult.claims.deviceSessionId === reg.sessionId) {
+        if (outcome.state === 'upgrade_needed') {
+          upgradedCustomTokenAttemptRef.current = attemptKey;
+          try {
+            await signInWithCustomToken(auth, outcome.customToken);
+            // onAuthStateChanged fires immediately with the upgraded token carrying deviceSessionId.
+            // Do NOT mark deviceSessionVerified or authReady yet.
+            awaitingTokenUpgrade = true;
+            return;
+          } catch (upgradeErr) {
             upgradedCustomTokenAttemptRef.current = '';
-          } else if (reg.customToken) {
-            const attemptKey = `${user.uid}:${reg.sessionId}:${tokenResult.issuedAtTime || tokenResult.authTime || ''}:${tokenResult.signInProvider || ''}`;
-            if (upgradedCustomTokenAttemptRef.current !== attemptKey) {
-              upgradedCustomTokenAttemptRef.current = attemptKey;
-              try {
-                await signInWithCustomToken(auth, reg.customToken);
-                // onAuthStateChanged fires immediately with the upgraded token carrying deviceSessionId
-                return;
-              } catch (upgradeErr) {
-                upgradedCustomTokenAttemptRef.current = '';
-                console.warn('Device session token upgrade failed:', upgradeErr);
-              }
-            }
+            console.warn('[auth] device session token upgrade failed', {
+              code: getAuthErrorCode(upgradeErr) || 'upgrade_failed',
+            });
+            outcome = evaluateDeviceSessionVerification({
+              reg,
+              boundClaimSessionId,
+              customTokenUpgradeFailed: true,
+            });
           }
+          if (isStaleSync()) return;
+        }
+
+        if (outcome.state === 'limit_exceeded') {
+          setDeviceSessionVerified(false);
+          setAuthStatusError(null);
+          setDeviceLimitState({
+            exceeded: true,
+            maxDevices: outcome.maxDevices,
+            message: outcome.message,
+            activeDevices: outcome.activeDevices,
+          });
+          setAuthReady(true);
+          return;
+        }
+
+        if (outcome.state === 'revoked') {
+          setDeviceSessionVerified(false);
+          await handleForcedDeviceSignOut(outcome.message);
+          setAuthReady(true);
+          return;
+        }
+
+        if (outcome.state !== 'verified') {
+          // Keep protected Firestore operations blocked and surface a clear retryable state.
+          setDeviceSessionVerified(false);
+          setDeviceLimitState(null);
+          setAuthStatusError(
+            outcome.state === 'error'
+              ? {
+                  code: outcome.code,
+                  httpStatus: outcome.httpStatus,
+                  message: outcome.message,
+                }
+              : {
+                  code: 'DEVICE_SESSION_CLAIM_MISSING',
+                  message:
+                    'Your sign-in session is missing device verification. Please retry or sign out and sign in again.',
+                }
+          );
+          setAuthReady(true);
+          return;
         }
 
         if (auth.currentUser) {
@@ -1700,6 +1759,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             .catch(() => null);
           if (isStaleSync()) return;
           if (latestTokenResult?.token) {
+            const latestClaim =
+              typeof latestTokenResult.claims.deviceSessionId === 'string'
+                ? latestTokenResult.claims.deviceSessionId.trim()
+                : '';
+            if (latestClaim !== outcome.sessionId) {
+              setDeviceSessionVerified(false);
+              setAuthStatusError({
+                code: 'DEVICE_SESSION_CLAIM_MISSING',
+                message:
+                  'Your refreshed sign-in session is missing device verification. Please retry or sign in again.',
+              });
+              setAuthReady(true);
+              return;
+            }
             token = latestTokenResult.token;
             tokenEmailVerified =
               tokenEmailVerified || latestTokenResult.claims.email_verified === true;
@@ -1712,8 +1785,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setVerifiedEmailClaimUid(tokenEmailVerified ? user.uid : '');
         setDeviceLimitState(null);
         setDeviceRevokedNotice(null);
+        setDeviceSessionVerified(true);
 
-        const effectiveSessionId = (reg && reg.ok ? reg.sessionId : boundClaimSessionId) || '';
+        const effectiveSessionId = outcome.sessionId;
         const statusHeaders: Record<string, string> = {
           Authorization: `Bearer ${token}`,
           ...(effectiveSessionId ? { 'X-Device-Session-Id': effectiveSessionId } : {}),
@@ -1903,13 +1977,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (error) {
         console.error('Auth profile sync error:', error);
-        setAuthStatusError({
-          code: 'AUTH_SYNC_ERROR',
-          message:
-            'An error occurred while verifying your account permissions. Please retry or sign in again.',
-        });
-      } finally {
         if (!isStaleSync()) {
+          setDeviceSessionVerified(false);
+          setAuthStatusError({
+            code: 'AUTH_SYNC_ERROR',
+            message:
+              'An error occurred while verifying your account permissions. Please retry or sign in again.',
+          });
+          setAuthReady(true);
+        }
+      } finally {
+        if (!isStaleSync() && !awaitingTokenUpgrade) {
           setAuthReady(true);
         }
       }
@@ -1933,39 +2011,78 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       tokenResult.claims.deviceSessionId.trim()
         ? tokenResult.claims.deviceSessionId.trim()
         : undefined;
-    const reg = await registerDeviceSessionForUser(
-      user.uid,
-      tokenResult.token,
-      boundClaimSessionId
-    );
-    if (reg.ok) {
-      if (tokenResult.claims.deviceSessionId === reg.sessionId) {
+    let reg: DeviceSessionRegistrationResult | null = null;
+    let regErrorCode = '';
+    let regErrorMessage = '';
+    try {
+      reg = await registerDeviceSessionForUser(user.uid, tokenResult.token, boundClaimSessionId);
+    } catch (regErr) {
+      const classified = classifyDeviceSessionRequestError(regErr);
+      regErrorCode = classified.code;
+      regErrorMessage = classified.message;
+      console.warn('[auth] device session retry registration failed', {
+        code: getAuthErrorCode(regErr) || classified.code,
+      });
+    }
+    const attemptKey =
+      reg && reg.ok
+        ? `${user.uid}:${reg.sessionId}:${tokenResult.issuedAtTime || tokenResult.authTime || ''}:${tokenResult.signInProvider || ''}`
+        : '';
+    if (reg && reg.ok && tokenResult.claims.deviceSessionId === reg.sessionId) {
+      upgradedCustomTokenAttemptRef.current = '';
+    }
+    let outcome = evaluateDeviceSessionVerification({
+      reg,
+      regErrorCode,
+      regErrorMessage,
+      boundClaimSessionId,
+      attemptAlreadyMade: Boolean(attemptKey && upgradedCustomTokenAttemptRef.current === attemptKey),
+    });
+    if (outcome.state === 'upgrade_needed') {
+      upgradedCustomTokenAttemptRef.current = attemptKey;
+      try {
+        await signInWithCustomToken(auth, outcome.customToken);
+        return;
+      } catch {
         upgradedCustomTokenAttemptRef.current = '';
-      } else if (reg.customToken) {
-        const attemptKey = `${user.uid}:${reg.sessionId}:${tokenResult.issuedAtTime || tokenResult.authTime || ''}:${tokenResult.signInProvider || ''}`;
-        if (upgradedCustomTokenAttemptRef.current !== attemptKey) {
-          upgradedCustomTokenAttemptRef.current = attemptKey;
-          try {
-            await signInWithCustomToken(auth, reg.customToken);
-            return;
-          } catch {
-            upgradedCustomTokenAttemptRef.current = '';
-          }
-        }
+        outcome = evaluateDeviceSessionVerification({
+          reg,
+          boundClaimSessionId,
+          customTokenUpgradeFailed: true,
+        });
       }
+    }
+    if (outcome.state === 'verified') {
       setDeviceLimitState(null);
       setDeviceRevokedNotice(null);
       setAuthStatusError(null);
       await syncAuthUserSession(user, true);
-    } else if (reg.code === 'DEVICE_LIMIT_EXCEEDED') {
+    } else if (outcome.state === 'limit_exceeded') {
+      setDeviceSessionVerified(false);
       setDeviceLimitState({
         exceeded: true,
-        maxDevices: reg.maxDevices || 2,
-        message: reg.message,
-        activeDevices: reg.activeDevices || [],
+        maxDevices: outcome.maxDevices,
+        message: outcome.message,
+        activeDevices: outcome.activeDevices,
       });
-    } else if (reg.code === 'DEVICE_SESSION_REVOKED' || reg.code === 'DEVICE_SESSION_INACTIVE') {
-      await handleForcedDeviceSignOut(reg.message);
+    } else if (outcome.state === 'revoked') {
+      setDeviceSessionVerified(false);
+      await handleForcedDeviceSignOut(outcome.message);
+    } else {
+      setDeviceSessionVerified(false);
+      setAuthStatusError(
+        outcome.state === 'error'
+          ? {
+              code: outcome.code,
+              httpStatus: outcome.httpStatus,
+              message: outcome.message,
+            }
+          : {
+              code: 'DEVICE_SESSION_CLAIM_MISSING',
+              message:
+                'Your sign-in session is missing device verification. Please retry or sign out and sign in again.',
+            }
+      );
     }
   }, [handleForcedDeviceSignOut, syncAuthUserSession]);
 
@@ -1991,11 +2108,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         verifiedAdminUidRef.current = '';
         pendingSignupDisplayNameRef.current = '';
         setIsTeacherGrant(false);
+        setDeviceSessionVerified(false);
         setAuthReady(true);
         return;
       }
 
       // Reset account-specific state immediately while syncing the active user
+      setDeviceSessionVerified(false);
       if (verifiedAdminUidRef.current && verifiedAdminUidRef.current !== user.uid) {
         verifiedAdminUidRef.current = '';
         setIsAdminGrant(false);
@@ -3369,60 +3488,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      // Ensure the active Firebase Auth token carries a verified `deviceSessionId` claim
-      // required by `hasActiveDeviceSession()` in firestore.rules before attempting write.
-      let activeUser: User = auth.currentUser || firebaseUser;
-      let tokenResult = await activeUser.getIdTokenResult().catch(() => null);
-      let claimSessionId =
-        typeof tokenResult?.claims?.deviceSessionId === 'string' &&
-        /^[a-zA-Z0-9_-]{16,96}$/.test(tokenResult.claims.deviceSessionId.trim())
-          ? tokenResult.claims.deviceSessionId.trim()
-          : '';
+      // Require a verified device-bound session from syncAuthUserSession() and confirm
+      // the live Firebase ID token carries a valid `deviceSessionId` claim before writing.
+      const activeUser: User = auth.currentUser || firebaseUser;
+      const tokenResult = await activeUser.getIdTokenResult().catch(() => null);
+      const claimSessionId = isValidDeviceSessionClaim(tokenResult?.claims?.deviceSessionId)
+        ? tokenResult.claims.deviceSessionId.trim()
+        : '';
 
-      if (!claimSessionId && tokenResult?.token) {
-        const reg = await registerDeviceSessionForUser(activeUser.uid, tokenResult.token).catch(
-          () => null
-        );
-        if (reg && !reg.ok) {
-          if (reg.code === 'DEVICE_LIMIT_EXCEEDED') {
-            setDeviceLimitState({
-              exceeded: true,
-              maxDevices: reg.maxDevices || 2,
-              message: reg.message,
-              activeDevices: reg.activeDevices || [],
-            });
-            throw new Error(reg.message || 'Active device limit reached. Please manage your devices and try again.');
-          }
-          if (reg.code === 'DEVICE_SESSION_REVOKED' || reg.code === 'DEVICE_SESSION_INACTIVE') {
-            await handleForcedDeviceSignOut(reg.message);
-            throw new Error(reg.message || 'This device session is no longer active. Please sign in again.');
-          }
-        }
-        if (reg && reg.ok && reg.customToken) {
-          try {
-            const cred = await signInWithCustomToken(auth, reg.customToken);
-            activeUser = cred.user;
-            tokenResult = await activeUser.getIdTokenResult(true).catch(() => null);
-            claimSessionId =
-              typeof tokenResult?.claims?.deviceSessionId === 'string' &&
-              /^[a-zA-Z0-9_-]{16,96}$/.test(tokenResult.claims.deviceSessionId.trim())
-                ? tokenResult.claims.deviceSessionId.trim()
-                : '';
-          } catch (upgradeErr) {
-            console.warn('[writing] device session token upgrade failed', {
-              code: getAuthErrorCode(upgradeErr) || 'unknown',
-            });
-          }
-        } else if (reg && reg.ok && reg.firestoreSynced === false) {
-          console.warn('[writing] device session Firestore mirror unavailable', {
-            firestoreSynced: false,
-          });
-        }
-      }
-
-      if (!claimSessionId) {
+      if (!deviceSessionVerified || !claimSessionId) {
         throw new Error(
-          'Your active device session could not be verified for writing submissions. Please refresh the page or sign out and sign in again.'
+          'Your device session has not finished verifying yet. Please click Retry at the top of the page or sign out and sign in again.'
         );
       }
 
@@ -3574,7 +3650,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         );
       }
     },
-    [firebaseUser, handleForcedDeviceSignOut, refreshUserAndAdminData, userProfile]
+    [deviceSessionVerified, firebaseUser, refreshUserAndAdminData, userProfile]
   );
 
   const reviewWritingSubmission = useCallback(
@@ -4392,6 +4468,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     themeConfig,
     setThemePreference,
     authReady,
+    deviceSessionVerified,
     firebaseUser,
     userProfile,
     membershipStatus,

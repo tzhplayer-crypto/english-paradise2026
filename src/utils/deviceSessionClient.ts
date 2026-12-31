@@ -129,11 +129,11 @@ export function detectDeviceMetadata(): {
 
 const DEVICE_SESSION_ID_RE = /^[a-zA-Z0-9_-]{16,96}$/;
 
-export async function registerDeviceSessionForUser(
-  uid: string,
-  token: string,
-  boundClaimSessionId?: string | null
-): Promise<
+export function isValidDeviceSessionClaim(raw: unknown): raw is string {
+  return typeof raw === 'string' && DEVICE_SESSION_ID_RE.test(raw.trim());
+}
+
+export type DeviceSessionRegistrationResult =
   | {
       ok: true;
       sessionId: string;
@@ -149,8 +149,170 @@ export async function registerDeviceSessionForUser(
       httpStatus?: number;
       maxDevices?: number;
       activeDevices?: DeviceLimitActiveSummary[];
+    };
+
+export type DeviceSessionVerificationOutcome =
+  | { state: 'verified'; sessionId: string }
+  | { state: 'upgrade_needed'; sessionId: string; customToken: string }
+  | {
+      state: 'limit_exceeded';
+      code: 'DEVICE_LIMIT_EXCEEDED';
+      message: string;
+      maxDevices: number;
+      activeDevices: DeviceLimitActiveSummary[];
     }
-> {
+  | { state: 'revoked'; code: string; message: string }
+  | {
+      state: 'error';
+      code: string;
+      httpStatus?: number;
+      message: string;
+      retryable: true;
+    };
+
+/**
+ * Classifies client-side exceptions thrown during device-session registration
+ * without exposing tokens, secrets, or raw internal stack details.
+ */
+export function classifyDeviceSessionRequestError(err: unknown): {
+  code: 'DEVICE_SESSION_TIMEOUT' | 'DEVICE_SESSION_NETWORK_ERROR' | 'DEVICE_SESSION_CLIENT_ERROR';
+  message: string;
+} {
+  const name = err instanceof Error ? err.name : '';
+  if (name === 'AbortError' || name === 'TimeoutError') {
+    return {
+      code: 'DEVICE_SESSION_TIMEOUT',
+      message: 'The device verification request timed out. Please retry.',
+    };
+  }
+  if (err instanceof TypeError) {
+    return {
+      code: 'DEVICE_SESSION_NETWORK_ERROR',
+      message:
+        'Unable to reach the device verification service. Please check your connection and retry.',
+    };
+  }
+  return {
+    code: 'DEVICE_SESSION_CLIENT_ERROR',
+    message: 'Unable to complete device verification in this browser. Please retry or sign in again.',
+  };
+}
+
+/**
+ * Pure state machine deciding whether the current Firebase session is verified
+ * for protected Firestore reads/writes requiring `hasActiveDeviceSession()`.
+ * Never treats registration failures, missing Firestore sync, missing custom
+ * tokens, or failed token upgrades as ready.
+ */
+export function evaluateDeviceSessionVerification(input: {
+  reg: DeviceSessionRegistrationResult | null;
+  regErrorCode?: string;
+  regErrorMessage?: string;
+  boundClaimSessionId?: string | null;
+  customTokenUpgradeFailed?: boolean;
+  attemptAlreadyMade?: boolean;
+}): DeviceSessionVerificationOutcome {
+  const {
+    reg,
+    regErrorCode,
+    regErrorMessage,
+    boundClaimSessionId,
+    customTokenUpgradeFailed,
+    attemptAlreadyMade,
+  } = input;
+
+  if (!reg) {
+    return {
+      state: 'error',
+      code: regErrorCode || 'DEVICE_SESSION_NETWORK_ERROR',
+      message:
+        regErrorMessage ||
+        'Unable to verify this device session right now. Please check your connection and retry.',
+      retryable: true,
+    };
+  }
+
+  if (!reg.ok) {
+    if (reg.code === 'DEVICE_LIMIT_EXCEEDED') {
+      return {
+        state: 'limit_exceeded',
+        code: 'DEVICE_LIMIT_EXCEEDED',
+        message: reg.message,
+        maxDevices: reg.maxDevices || 2,
+        activeDevices: reg.activeDevices || [],
+      };
+    }
+    if (reg.code === 'DEVICE_SESSION_REVOKED' || reg.code === 'DEVICE_SESSION_INACTIVE') {
+      return {
+        state: 'revoked',
+        code: reg.code,
+        message: reg.message,
+      };
+    }
+    return {
+      state: 'error',
+      code: reg.code || 'DEVICE_SESSION_ERROR',
+      httpStatus: reg.httpStatus,
+      message:
+        reg.message ||
+        'Unable to verify this device session right now. Please retry or sign in again.',
+      retryable: true,
+    };
+  }
+
+  // Explicitly fail when backend reports the Firestore deviceSessions mirror write failed.
+  // Undefined is tolerated for backward compatibility with older deployed API Workers.
+  if (reg.firestoreSynced === false) {
+    return {
+      state: 'error',
+      code: 'DEVICE_SESSION_SYNC_FAILED',
+      message:
+        'Your device session could not be synced to the database yet. Please retry in a moment.',
+      retryable: true,
+    };
+  }
+
+  const safeBoundClaim =
+    typeof boundClaimSessionId === 'string' && isValidDeviceSessionClaim(boundClaimSessionId)
+      ? boundClaimSessionId.trim()
+      : '';
+
+  if (safeBoundClaim && safeBoundClaim === reg.sessionId) {
+    return { state: 'verified', sessionId: reg.sessionId };
+  }
+
+  if (customTokenUpgradeFailed) {
+    return {
+      state: 'error',
+      code: 'DEVICE_SESSION_UPGRADE_FAILED',
+      message:
+        'Unable to finish securing this device session. Please retry or sign out and sign in again.',
+      retryable: true,
+    };
+  }
+
+  if (reg.customToken && !attemptAlreadyMade) {
+    return {
+      state: 'upgrade_needed',
+      sessionId: reg.sessionId,
+      customToken: reg.customToken,
+    };
+  }
+
+  return {
+    state: 'error',
+    code: 'DEVICE_SESSION_CLAIM_MISSING',
+    message:
+      'Your sign-in session is missing device verification. Please retry or sign out and sign in again.',
+    retryable: true,
+  };
+}
+
+export async function registerDeviceSessionForUser(
+  uid: string,
+  token: string,
+  boundClaimSessionId?: string | null
+): Promise<DeviceSessionRegistrationResult> {
   const safeBoundClaim =
     typeof boundClaimSessionId === 'string' && DEVICE_SESSION_ID_RE.test(boundClaimSessionId.trim())
       ? boundClaimSessionId.trim()

@@ -28,7 +28,7 @@
     "APP_URL": "https://english-paradise.tzhplayer6.workers.dev",
     "API_PUBLIC_BASE_URL": "https://english-paradise-api.tzhplayer6.workers.dev",
     "GMAIL_REDIRECT_URI": "https://english-paradise-api.tzhplayer6.workers.dev/api/gmail/oauth/callback",
-    "ALLOWED_ORIGINS": "https://english-paradise.tzhplayer6.workers.dev,http://localhost:3000,http://localhost:5173",
+    "ALLOWED_ORIGINS": "https://english-paradise.tzhplayer6.workers.dev,http://localhost:3000,http://localhost:5173,https://ais-dev-bfz3h372b46rdtp44f3dpg-685392778944.asia-east1.run.app,https://ais-pre-bfz3h372b46rdtp44f3dpg-685392778944.asia-east1.run.app",
     "CFO_AUTO_APPROVAL_ENABLED": "true",
     "CFO_EXPECTED_RECEIVER_NAME": "Thein Zaw Hein",
     "CFO_EXPECTED_RECEIVER_PHONE": "09688453575",

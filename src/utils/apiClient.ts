@@ -1,7 +1,33 @@
+export const PRODUCTION_API_BASE_URL = 'https://english-paradise-api.tzhplayer6.workers.dev';
+export const FRONTEND_APP_ORIGIN = 'https://english-paradise.tzhplayer6.workers.dev';
+
+/**
+ * Normalizes a configured API base URL by trimming whitespace, removing trailing
+ * slashes, and stripping a single trailing `/api` segment to prevent duplicate
+ * `/api/api/...` paths when joined with `/api/...` routes.
+ *
+ * Also corrects a known misconfiguration where `VITE_API_BASE_URL` points to the
+ * frontend static-asset Worker (`english-paradise.tzhplayer6.workers.dev`), which
+ * does not serve `/api/*` routes or CORS headers, to the real API Worker.
+ */
+export function normalizeApiBaseUrl(raw?: string): string {
+  const trimmed = (raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  const withoutApi = trimmed.replace(/\/api$/i, '');
+  try {
+    const parsed = new URL(withoutApi);
+    if (parsed.origin.toLowerCase() === FRONTEND_APP_ORIGIN) {
+      return PRODUCTION_API_BASE_URL;
+    }
+  } catch {
+    // Preserve relative or non-URL values unchanged.
+  }
+  return withoutApi;
+}
+
 /**
  * Returns true when the app is running inside a Google AI Studio Preview host
- * (`ais-dev-*.run.app` or `ais-pre-*.run.app`), where backend API requests must
- * always target the paired same-origin Express server instead of Production.
+ * (`ais-dev-*.run.app` or `ais-pre-*.run.app`).
  */
 export function isAiStudioPreviewHost(hostname: string): boolean {
   const host = hostname.trim().toLowerCase();
@@ -12,22 +38,34 @@ export function isAiStudioPreviewHost(hostname: string): boolean {
 }
 
 /**
- * Returns the configured cross-origin API base URL (without trailing slash),
- * or `''` when using same-origin requests (always `''` on AI Studio Preview).
+ * Returns the configured API base URL (without trailing slash or trailing `/api`).
+ * - Always honors an explicit `import.meta.env.VITE_API_BASE_URL` when set.
+ * - On Google AI Studio Preview hosts (`ais-dev-*.run.app` / `ais-pre-*.run.app`),
+ *   defaults to the Cloudflare API Worker (`PRODUCTION_API_BASE_URL`) because the
+ *   local Express preview server does not host all Worker routes (such as
+ *   `/api/auth/devices/register`).
+ * - On local development hosts with no `VITE_API_BASE_URL`, returns `''` so
+ *   requests stay same-origin (`/api/...`).
  */
 export function getApiBaseUrl(): string {
-  if (typeof window !== 'undefined' && isAiStudioPreviewHost(window.location.hostname)) {
-    return '';
+  const envApiBase =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? (import.meta.env.VITE_API_BASE_URL as string | undefined)
+      : '';
+  const configured = normalizeApiBaseUrl(envApiBase);
+  if (configured) {
+    return configured;
   }
-  return (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (typeof window !== 'undefined' && isAiStudioPreviewHost(window.location.hostname)) {
+    return PRODUCTION_API_BASE_URL;
+  }
+  return '';
 }
 
 /**
- * Resolves backend API paths against an optional `VITE_API_BASE_URL`.
- *
- * Defaults to `''` so existing same-origin `/api/...` requests continue working
- * unchanged on local dev, AI Studio preview, and Cloudflare `/api/*` route bindings.
- * Already-absolute `http://` / `https://` URLs are returned unchanged.
+ * Resolves backend API paths against the active API base URL while avoiding
+ * duplicate `/api` path segments. Already-absolute `http://` / `https://` URLs
+ * are returned unchanged.
  */
 export function resolveApiUrl(path: string): string {
   const trimmed = (path || '').trim();

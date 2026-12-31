@@ -1,4 +1,4 @@
-﻿import tailwindcss from '@tailwindcss/vite';
+import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { randomUUID } from 'node:crypto';
 import fs from 'fs';
@@ -6,26 +6,38 @@ import path from 'path';
 import { defineConfig } from 'vite';
 
 const PRODUCTION_API_BASE_URL = 'https://english-paradise-api.tzhplayer6.workers.dev';
+const FRONTEND_APP_ORIGIN = 'https://english-paradise.tzhplayer6.workers.dev';
+
+function normalizeViteApiBaseUrl(raw?: string): string {
+  const cleaned = (raw || '').trim().replace(/\/+$/, '').replace(/\/api$/i, '');
+  if (!cleaned) return '';
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.origin.toLowerCase() === FRONTEND_APP_ORIGIN) {
+      console.warn(
+        `[English Paradise] VITE_API_BASE_URL pointed to the frontend Worker (${FRONTEND_APP_ORIGIN}); using API Worker (${PRODUCTION_API_BASE_URL}) instead.`
+      );
+      return PRODUCTION_API_BASE_URL;
+    }
+  } catch {
+    // Preserve non-URL values as-is.
+  }
+  return cleaned;
+}
 
 export default defineConfig(({ command, mode }) => {
   const buildId = command === 'build' ? `ep-${Date.now()}-${randomUUID()}` : 'dev';
 
-  const rawApiBase = (process.env.VITE_API_BASE_URL || '').trim();
-  const isLoopbackApiBase =
-    /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(rawApiBase);
-
-  const useSameOriginInDev =
-    command === 'serve' &&
-    !isLoopbackApiBase &&
-    (process.env.DISABLE_HMR === 'true' || Boolean(rawApiBase));
+  const rawApiBase = normalizeViteApiBaseUrl(process.env.VITE_API_BASE_URL);
+  const isAiStudioServePreview = command === 'serve' && process.env.DISABLE_HMR === 'true';
 
   const useDefaultProdApiBase =
-    command === 'build' && mode === 'production' && !rawApiBase;
+    !rawApiBase && ((command === 'build' && mode === 'production') || isAiStudioServePreview);
 
   const defineConfigEntries: Record<string, string> = {
     __APP_BUILD_VERSION__: JSON.stringify(buildId),
-    ...(useSameOriginInDev
-      ? { 'import.meta.env.VITE_API_BASE_URL': JSON.stringify('') }
+    ...(rawApiBase
+      ? { 'import.meta.env.VITE_API_BASE_URL': JSON.stringify(rawApiBase) }
       : useDefaultProdApiBase
         ? { 'import.meta.env.VITE_API_BASE_URL': JSON.stringify(PRODUCTION_API_BASE_URL) }
         : {}),

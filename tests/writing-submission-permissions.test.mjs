@@ -323,11 +323,204 @@ test('6. Authorized teacher/admin review: PRESERVED', () => {
   assert.equal(evalUpdateWritingSubmission(submitted.id, submitted, reviewed, teacherAuth, ctx), true);
 });
 
-test('AppContext and Worker device-session claim safeguard prevent silent permission failures on submit', () => {
-  assert.match(appContextSource, /Ensure the active Firebase Auth token carries a verified `deviceSessionId` claim/);
-  assert.match(appContextSource, /if \(!claimSessionId && tokenResult\?\.token\)/);
+test('AppContext, AppShell, and Worker enforce deviceSessionVerified without redundant submit registration', () => {
+  const appShellSource = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.match(appContextSource, /evaluateDeviceSessionVerification\(/);
+  assert.match(appContextSource, /if \(!authReady \|\| !firebaseUser \|\| !deviceSessionVerified\)/);
+  assert.match(appContextSource, /if \(!deviceSessionVerified \|\| !claimSessionId\)/);
+  assert.match(appContextSource, /awaitingTokenUpgrade = true;/);
+  assert.match(appContextSource, /if \(!isStaleSync\(\) && !awaitingTokenUpgrade\)/);
   assert.match(appContextSource, /already been submitted or reviewed and cannot be overwritten/);
   assert.match(appContextSource, /hasDeviceSessionClaim: Boolean\(claimSessionId\)/);
+  // Ensure submitWritingAssignment does NOT redundantly register device sessions
+  const submitStart = appContextSource.indexOf('const submitWritingAssignment = useCallback');
+  const submitEnd = appContextSource.indexOf('const reviewWritingSubmission = useCallback', submitStart);
+  assert.ok(submitStart > 0 && submitEnd > submitStart);
+  const submitBody = appContextSource.slice(submitStart, submitEnd);
+  assert.equal(submitBody.includes('registerDeviceSessionForUser('), false);
+  // Ensure global student-facing retry banner exists in AppShell
+  assert.match(appShellSource, /firebaseUser && !deviceSessionVerified && authStatusError/);
+  assert.match(appShellSource, /retryAuthStatusSync/);
+  // Ensure Worker and client expose firestoreSynced
   assert.match(deviceRoutesSource, /firestoreSynced: syncedToFirestore/);
   assert.match(deviceClientSource, /firestoreSynced\?: boolean;/);
+  // Ensure syncAuthUserSession no longer swallows registration failures into .catch(() => null)
+  const syncStart = appContextSource.indexOf('const syncAuthUserSession = useCallback');
+  const syncEnd = appContextSource.indexOf('const retryAuthStatusSync = useCallback', syncStart);
+  assert.ok(syncStart > 0 && syncEnd > syncStart);
+  const syncBody = appContextSource.slice(syncStart, syncEnd);
+  assert.match(syncBody, /catch\s*\(regErr\)/);
+  assert.equal(
+    /registerDeviceSessionForUser\([^)]*\)\.catch\(\(\) => null\)/.test(syncBody),
+    false,
+    'syncAuthUserSession must not silently swallow registerDeviceSessionForUser errors into null'
+  );
 });
+
+test('Regression: evaluateDeviceSessionVerification handles API failure, missing claim, upgrade failure, missing/inactive Firestore doc, limit, revocation, and verified flow', async () => {
+  const { evaluateDeviceSessionVerification, isValidDeviceSessionClaim } = await import(
+    '../src/utils/deviceSessionClient.ts'
+  );
+
+  // 1. Registration API network failure (reg === null) -> retryable error, NEVER ready
+  const netFail = evaluateDeviceSessionVerification({
+    reg: null,
+    regErrorMessage: 'Network offline',
+    boundClaimSessionId: undefined,
+  });
+  assert.equal(netFail.state, 'error');
+  assert.equal(netFail.code, 'DEVICE_SESSION_NETWORK_ERROR');
+  assert.equal(netFail.retryable, true);
+
+  // 1b. Registration API HTTP 503 / error JSON -> retryable error, NEVER ready
+  const apiFail = evaluateDeviceSessionVerification({
+    reg: {
+      ok: false,
+      code: 'DEVICE_SESSION_CHECK_UNAVAILABLE',
+      httpStatus: 503,
+      message: 'Service temporarily unavailable',
+    },
+    boundClaimSessionId: undefined,
+  });
+  assert.equal(apiFail.state, 'error');
+  assert.equal(apiFail.code, 'DEVICE_SESSION_CHECK_UNAVAILABLE');
+  assert.equal(apiFail.httpStatus, 503);
+  assert.equal(apiFail.retryable, true);
+
+  // 2. Missing or invalid deviceSessionId claim with no customToken -> retryable error
+  assert.equal(isValidDeviceSessionClaim(undefined), false);
+  assert.equal(isValidDeviceSessionClaim('short'), false);
+  assert.equal(isValidDeviceSessionClaim('bad session id!'), false);
+  assert.equal(isValidDeviceSessionClaim('ds_valid_session_123456789'), true);
+
+  const missingClaim = evaluateDeviceSessionVerification({
+    reg: {
+      ok: true,
+      sessionId: 'ds_valid_session_123456789',
+      maxDevices: 2,
+      activeCount: 1,
+      firestoreSynced: true,
+      customToken: null,
+    },
+    boundClaimSessionId: undefined,
+  });
+  assert.equal(missingClaim.state, 'error');
+  assert.equal(missingClaim.code, 'DEVICE_SESSION_CLAIM_MISSING');
+
+  // 3. Unbound token with customToken triggers upgrade_needed; failed upgrade returns error
+  const needsUpgrade = evaluateDeviceSessionVerification({
+    reg: {
+      ok: true,
+      sessionId: 'ds_valid_session_123456789',
+      maxDevices: 2,
+      activeCount: 1,
+      firestoreSynced: true,
+      customToken: 'signed_custom_token',
+    },
+    boundClaimSessionId: undefined,
+  });
+  assert.equal(needsUpgrade.state, 'upgrade_needed');
+  assert.equal(needsUpgrade.customToken, 'signed_custom_token');
+
+  const upgradeFail = evaluateDeviceSessionVerification({
+    reg: {
+      ok: true,
+      sessionId: 'ds_valid_session_123456789',
+      maxDevices: 2,
+      activeCount: 1,
+      firestoreSynced: true,
+      customToken: 'signed_custom_token',
+    },
+    boundClaimSessionId: undefined,
+    customTokenUpgradeFailed: true,
+  });
+  assert.equal(upgradeFail.state, 'error');
+  assert.equal(upgradeFail.code, 'DEVICE_SESSION_UPGRADE_FAILED');
+
+  const attemptExhausted = evaluateDeviceSessionVerification({
+    reg: {
+      ok: true,
+      sessionId: 'ds_valid_session_123456789',
+      maxDevices: 2,
+      activeCount: 1,
+      firestoreSynced: true,
+      customToken: 'signed_custom_token',
+    },
+    boundClaimSessionId: undefined,
+    attemptAlreadyMade: true,
+  });
+  assert.equal(attemptExhausted.state, 'error');
+  assert.equal(attemptExhausted.code, 'DEVICE_SESSION_CLAIM_MISSING');
+
+  // 4. Missing Firestore deviceSessions mirror (firestoreSynced: false) -> error even if claim matches
+  const syncFail = evaluateDeviceSessionVerification({
+    reg: {
+      ok: true,
+      sessionId: 'ds_valid_session_123456789',
+      maxDevices: 2,
+      activeCount: 1,
+      firestoreSynced: false,
+      customToken: null,
+    },
+    boundClaimSessionId: 'ds_valid_session_123456789',
+  });
+  assert.equal(syncFail.state, 'error');
+  assert.equal(syncFail.code, 'DEVICE_SESSION_SYNC_FAILED');
+
+  // 4b. Firestore rules evaluator denies missing or inactive/revoked deviceSessions doc
+  const missingDocCtx = { deviceSessions: new Map(), teachers: new Set() };
+  assert.equal(evalCreateWritingSubmission(makeValidPayload().id, makeValidPayload(), studentAuth, missingDocCtx), false);
+  const inactiveDocCtx = {
+    deviceSessions: new Map([[STUDENT_SID, { userId: 'dfr0CSYG1gZUGzBFIBrmBq36nnb2', status: 'logged_out' }]]),
+    teachers: new Set(),
+  };
+  assert.equal(evalCreateWritingSubmission(makeValidPayload().id, makeValidPayload(), studentAuth, inactiveDocCtx), false);
+
+  // 5. Successful device-bound session followed by Writing Assignment creation -> verified & ALLOWED
+  const verified = evaluateDeviceSessionVerification({
+    reg: {
+      ok: true,
+      sessionId: STUDENT_SID,
+      maxDevices: 2,
+      activeCount: 1,
+      firestoreSynced: true,
+      customToken: null,
+    },
+    boundClaimSessionId: STUDENT_SID,
+  });
+  assert.equal(verified.state, 'verified');
+  assert.equal(verified.sessionId, STUDENT_SID);
+  assert.equal(evalCreateWritingSubmission(makeValidPayload().id, makeValidPayload(), studentAuth, ctx), true);
+
+  // 6. Two-device limit and remote revocation preserved
+  const limitExceeded = evaluateDeviceSessionVerification({
+    reg: {
+      ok: false,
+      code: 'DEVICE_LIMIT_EXCEEDED',
+      httpStatus: 409,
+      message: 'Maximum 2 devices allowed.',
+      maxDevices: 2,
+      activeDevices: [
+        { deviceName: 'iPhone', deviceType: 'mobile', browserName: 'Safari', lastActiveAt: REQUEST_TIME },
+        { deviceName: 'Windows PC', deviceType: 'desktop', browserName: 'Chrome', lastActiveAt: REQUEST_TIME },
+      ],
+    },
+    boundClaimSessionId: undefined,
+  });
+  assert.equal(limitExceeded.state, 'limit_exceeded');
+  assert.equal(limitExceeded.maxDevices, 2);
+  assert.equal(limitExceeded.activeDevices.length, 2);
+
+  const revoked = evaluateDeviceSessionVerification({
+    reg: {
+      ok: false,
+      code: 'DEVICE_SESSION_REVOKED',
+      httpStatus: 401,
+      message: 'Signed out remotely.',
+    },
+    boundClaimSessionId: STUDENT_SID,
+  });
+  assert.equal(revoked.state, 'revoked');
+  assert.equal(revoked.code, 'DEVICE_SESSION_REVOKED');
+});
+

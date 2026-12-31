@@ -34,6 +34,10 @@ function AppShell() {
     sitePages,
     isAdmin,
     firebaseUser,
+    deviceSessionVerified,
+    authStatusError,
+    retryAuthStatusSync,
+    signOut,
     navigate,
     startupProgress,
     retryStartup,
@@ -199,6 +203,31 @@ function AppShell() {
               className="underline font-semibold hover:opacity-85 shrink-0"
             >
               Dismiss
+            </button>
+          </div>
+        )}
+        {firebaseUser && !deviceSessionVerified && authStatusError && (
+          <div
+            role="alert"
+            className="bg-amber-50 dark:bg-amber-950/70 border-b border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-100 px-4 py-2.5 text-xs font-medium flex flex-wrap items-center justify-center gap-3"
+          >
+            <span>
+              {authStatusError.message}
+              {authStatusError.code ? ` (${authStatusError.code})` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => void retryAuthStatusSync()}
+              className="px-2.5 py-1 rounded-md bg-amber-700 text-white font-semibold hover:bg-amber-800 transition-colors shrink-0"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => void signOut()}
+              className="underline font-semibold hover:opacity-80 shrink-0"
+            >
+              Sign out
             </button>
           </div>
         )}
