@@ -3368,11 +3368,69 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setAuthModalOpen(true);
         return;
       }
+
+      // Ensure the active Firebase Auth token carries a verified `deviceSessionId` claim
+      // required by `hasActiveDeviceSession()` in firestore.rules before attempting write.
+      let activeUser: User = auth.currentUser || firebaseUser;
+      let tokenResult = await activeUser.getIdTokenResult().catch(() => null);
+      let claimSessionId =
+        typeof tokenResult?.claims?.deviceSessionId === 'string' &&
+        /^[a-zA-Z0-9_-]{16,96}$/.test(tokenResult.claims.deviceSessionId.trim())
+          ? tokenResult.claims.deviceSessionId.trim()
+          : '';
+
+      if (!claimSessionId && tokenResult?.token) {
+        const reg = await registerDeviceSessionForUser(activeUser.uid, tokenResult.token).catch(
+          () => null
+        );
+        if (reg && !reg.ok) {
+          if (reg.code === 'DEVICE_LIMIT_EXCEEDED') {
+            setDeviceLimitState({
+              exceeded: true,
+              maxDevices: reg.maxDevices || 2,
+              message: reg.message,
+              activeDevices: reg.activeDevices || [],
+            });
+            throw new Error(reg.message || 'Active device limit reached. Please manage your devices and try again.');
+          }
+          if (reg.code === 'DEVICE_SESSION_REVOKED' || reg.code === 'DEVICE_SESSION_INACTIVE') {
+            await handleForcedDeviceSignOut(reg.message);
+            throw new Error(reg.message || 'This device session is no longer active. Please sign in again.');
+          }
+        }
+        if (reg && reg.ok && reg.customToken) {
+          try {
+            const cred = await signInWithCustomToken(auth, reg.customToken);
+            activeUser = cred.user;
+            tokenResult = await activeUser.getIdTokenResult(true).catch(() => null);
+            claimSessionId =
+              typeof tokenResult?.claims?.deviceSessionId === 'string' &&
+              /^[a-zA-Z0-9_-]{16,96}$/.test(tokenResult.claims.deviceSessionId.trim())
+                ? tokenResult.claims.deviceSessionId.trim()
+                : '';
+          } catch (upgradeErr) {
+            console.warn('[writing] device session token upgrade failed', {
+              code: getAuthErrorCode(upgradeErr) || 'unknown',
+            });
+          }
+        } else if (reg && reg.ok && reg.firestoreSynced === false) {
+          console.warn('[writing] device session Firestore mirror unavailable', {
+            firestoreSynced: false,
+          });
+        }
+      }
+
+      if (!claimSessionId) {
+        throw new Error(
+          'Your active device session could not be verified for writing submissions. Please refresh the page or sign out and sign in again.'
+        );
+      }
+
       const isExistingDraft = Boolean(payload.id && payload.id.trim());
       const id = sanitizeId(
         isExistingDraft
           ? payload.id!.trim()
-          : `ws_${firebaseUser.uid.slice(0, 8)}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+          : `ws_${activeUser.uid.slice(0, 8)}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
       );
       const safeContent = payload.content.trim().slice(0, 20000);
       if (!safeContent) {
@@ -3381,13 +3439,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const wordCount = safeContent.split(/\s+/).length;
       const safeName = (
         userProfile?.displayName ||
-        firebaseUser.displayName ||
-        firebaseUser.email?.split('@')[0] ||
+        activeUser.displayName ||
+        activeUser.email?.split('@')[0] ||
         'Student'
       )
         .trim()
         .slice(0, 120) || 'Student';
-      const safeEmail = (userProfile?.email || firebaseUser.email || '').trim().slice(0, 200);
+      const safeEmail = (userProfile?.email || activeUser.email || '').trim().slice(0, 200);
       if (safeEmail.length < 3) {
         throw new Error('Your account is missing a valid email address. Please sign in again.');
       }
@@ -3419,7 +3477,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (payload.status !== 'submitted') return;
         void (async () => {
           try {
-            const token = await firebaseUser.getIdToken();
+            const token = await activeUser.getIdToken();
             await apiFetch(resolveApiUrl('/api/writing/notify-telegram'), {
               method: 'POST',
               headers: {
@@ -3438,6 +3496,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (isExistingDraft) {
           const existingSnap = await getDoc(ref);
           if (existingSnap.exists()) {
+            const existingStatus = String(existingSnap.data()?.status || '');
+            if (existingStatus !== 'draft' && existingStatus !== 'needs_revision') {
+              throw new Error(
+                'This writing assignment has already been submitted or reviewed and cannot be overwritten.'
+              );
+            }
             await updateDoc(ref, {
               content: safeContent,
               wordCount,
@@ -3475,8 +3539,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           id,
           lessonId: sanitizeId(payload.lessonId),
           lessonTitle: payload.lessonTitle.trim().slice(0, 200) || 'Writing Lesson',
-          studentId: firebaseUser.uid,
-          userId: firebaseUser.uid,
+          studentId: activeUser.uid,
+          userId: activeUser.uid,
           studentName: safeName,
           studentEmail: safeEmail,
           writingType: payload.writingType.trim().slice(0, 80) || 'essay',
@@ -3491,6 +3555,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         notifyWritingTelegramNonFatal();
         await refreshUserAndAdminData();
       } catch (error) {
+        if (
+          error instanceof Error &&
+          error.message.includes('already been submitted or reviewed')
+        ) {
+          throw error;
+        }
+        console.warn('[writing] submission firestore write failed', {
+          code: getAuthErrorCode(error) || 'unknown',
+          operation: isExistingDraft ? 'update' : 'create',
+          hasDeviceSessionClaim: Boolean(claimSessionId),
+          signInProvider: tokenResult?.signInProvider || 'unknown',
+        });
         handleFirestoreError(
           error,
           isExistingDraft ? OperationType.UPDATE : OperationType.CREATE,
@@ -3498,7 +3574,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         );
       }
     },
-    [firebaseUser, refreshUserAndAdminData, userProfile]
+    [firebaseUser, handleForcedDeviceSignOut, refreshUserAndAdminData, userProfile]
   );
 
   const reviewWritingSubmission = useCallback(

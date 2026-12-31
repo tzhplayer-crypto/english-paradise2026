@@ -832,6 +832,7 @@ service cloud.firestore {
       allow create: if isValidId(submissionId)
         && isSignedIn()
         && isValidWritingSubmission(incoming())
+        && incoming().id == submissionId
         && incoming().studentId == request.auth.uid
         && (!('userId' in incoming()) || incoming().userId == request.auth.uid)
         && incoming().status in ['draft', 'submitted']

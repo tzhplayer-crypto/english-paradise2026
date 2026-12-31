@@ -408,6 +408,7 @@ export function registerDeviceSessionRoutes(app: DeviceHonoApp): void {
         ok: true,
         maxDevices: list.maxDevices,
         activeCount: list.sessions.length,
+        firestoreSynced: syncedToFirestore,
         ...(customToken ? { customToken } : {}),
         session: {
           ...result.session,

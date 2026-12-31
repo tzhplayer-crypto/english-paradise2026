@@ -14,6 +14,7 @@ on:
       - 'src/utils/yangonTime.ts'
       - 'src/utils/googleSheetsMapping.ts'
       - 'src/utils/paymentMethods.ts'
+      - 'src/utils/profileName.ts'
       - 'src/types.ts'
       - 'wrangler.jsonc'
       - 'tsconfig.worker.json'

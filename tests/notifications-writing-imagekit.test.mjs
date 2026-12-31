@@ -538,13 +538,13 @@ test('firestore.rules, blueprint, and AppContext fix writingSubmissions permissi
   assert.ok(block.includes("'attachmentFilename'"));
   assert.ok(block.includes("'attachmentStorageProvider'"));
 
-  // AppContext skips getDoc on new submissions and sends both studentId and userId
+  // AppContext verifies deviceSessionId claim, skips getDoc on new submissions, and sends activeUser.uid
   const submitIdx = appContext.indexOf('const submitWritingAssignment = useCallback');
   assert.ok(submitIdx > 0);
-  const submitBlock = appContext.slice(submitIdx, submitIdx + 5200);
+  const submitBlock = appContext.slice(submitIdx, submitIdx + 8500);
   assert.ok(submitBlock.includes('if (isExistingDraft) {'));
-  assert.ok(submitBlock.includes('studentId: firebaseUser.uid'));
-  assert.ok(submitBlock.includes('userId: firebaseUser.uid'));
+  assert.ok(submitBlock.includes('studentId: activeUser.uid'));
+  assert.ok(submitBlock.includes('userId: activeUser.uid'));
 });
 
 test('Post-sign-in notification popup satisfies copy, EN/MY i18n, iOS PWA, denied, and deduplication contracts', () => {

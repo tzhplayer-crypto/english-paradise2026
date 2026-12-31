@@ -417,6 +417,8 @@ export interface SheetTabInspection {
   formulaColumns?: string[];
   mappedFields?: Record<string, string>;
   keyColumn?: string;
+  paymentsColumnJPreserved?: boolean;
+  /** @deprecated Backward-compatible alias for older clients; checks Column J (index 9). */
   paymentsColumnIPreserved?: boolean;
   dataRowCount?: number;
 }
@@ -469,8 +471,10 @@ export async function inspectWorkbookStructure(
         dataRowCount: Math.max(0, values.length - (colMap.headerRowIndex + 1)),
       };
       if (tabName === SHEET_TABS.PAYMENTS) {
-        inspection.paymentsColumnIPreserved =
+        const isColumnJPreserved =
           colMap.fieldToCol.paymentMethod === PAYMENTS_PAYMENT_METHOD_COL_INDEX;
+        inspection.paymentsColumnJPreserved = isColumnJPreserved;
+        inspection.paymentsColumnIPreserved = isColumnJPreserved;
       }
       tabs.push(inspection);
     } else {

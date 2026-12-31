@@ -634,6 +634,9 @@ test('Google Sheets client updates existing rows without duplicates and protects
   assert.equal(info.missingTabs.length, 0);
   const paymentsMeta = info.tabs.find((t) => t.tabName === 'Payments');
   assert.equal(paymentsMeta.paymentsColumnJPreserved, true);
+  assert.equal(paymentsMeta.paymentsColumnIPreserved, true);
+  assert.equal(paymentsMeta.mappedFields?.approvalDate, 'I');
+  assert.equal(paymentsMeta.mappedFields?.paymentMethod, 'J');
 
   // Update existing customer -> MUST target row 2 and skip formula column F!
   const custOutcome = await upsertCustomerToSheet(
@@ -673,6 +676,40 @@ test('Google Sheets client updates existing rows without duplicates and protects
     newStatus: 'approved',
   });
   assert.equal(skipped, 'skipped');
+});
+
+test('inspectWorkbookStructure reports false for both paymentsColumnJPreserved and deprecated alias when Payment Method is not in column J', async () => {
+  const shiftedHeaders = [
+    'Payment ID', 'Customer ID', 'Customer Name', 'Email', 'Plan', 'Amount (MMK)',
+    'Payment Status', 'Payment Date', 'Payment Method', 'Approved Date',
+  ];
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('fields=properties.title')) {
+      return new Response(
+        JSON.stringify({
+          properties: { title: 'Shifted Workbook' },
+          sheets: [
+            'Dashboard', 'Customers', 'Plans', 'Daily Income',
+            'Monthly Summary', 'Yearly', 'Payments', 'Membership History',
+          ].map((title) => ({ properties: { title } })),
+        }),
+        { status: 200 }
+      );
+    }
+    if (decodeURIComponent(u).includes("'Payments'")) {
+      return new Response(JSON.stringify({ values: [shiftedHeaders] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ values: [] }), { status: 200 });
+  };
+
+  const client = createGoogleSheetsClient('sheet_id', 'fake_token', mockFetch);
+  const info = await inspectWorkbookStructure(client);
+  const paymentsMeta = info.tabs.find((t) => t.tabName === 'Payments');
+  assert.equal(paymentsMeta.mappedFields?.paymentMethod, 'I');
+  assert.equal(paymentsMeta.mappedFields?.approvalDate, 'J');
+  assert.equal(paymentsMeta.paymentsColumnJPreserved, false);
+  assert.equal(paymentsMeta.paymentsColumnIPreserved, false);
 });
 
 // ── 7. Outbox Retry/Backoff & Graceful Unconfigured Handling ───────────────

@@ -134,7 +134,14 @@ export async function registerDeviceSessionForUser(
   token: string,
   boundClaimSessionId?: string | null
 ): Promise<
-  | { ok: true; sessionId: string; maxDevices: number; activeCount: number; customToken?: string | null }
+  | {
+      ok: true;
+      sessionId: string;
+      maxDevices: number;
+      activeCount: number;
+      firestoreSynced?: boolean;
+      customToken?: string | null;
+    }
   | {
       ok: false;
       code: string;
@@ -172,6 +179,7 @@ export async function registerDeviceSessionForUser(
       error?: string;
       maxDevices?: number;
       activeCount?: number;
+      firestoreSynced?: boolean;
       customToken?: string | null;
       activeDevices?: DeviceLimitActiveSummary[];
     };
@@ -200,6 +208,9 @@ export async function registerDeviceSessionForUser(
       sessionId,
       maxDevices: Number(data.maxDevices || 2),
       activeCount: Number(data.activeCount || 1),
+      ...(typeof data.firestoreSynced === 'boolean'
+        ? { firestoreSynced: data.firestoreSynced }
+        : {}),
       customToken: typeof data.customToken === 'string' && data.customToken.trim() ? data.customToken : null,
     };
   }

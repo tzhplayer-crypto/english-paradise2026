@@ -126,17 +126,26 @@ export function AdminGoogleSheetsCard({ onToast }: { onToast: (msg: string) => v
       const wb = (data.workbook || {}) as {
         title?: string;
         missingTabs?: string[];
-        tabs?: Array<{ tabName: string; exists: boolean; paymentsColumnIPreserved?: boolean }>;
+        tabs?: Array<{
+          tabName: string;
+          exists: boolean;
+          paymentsColumnJPreserved?: boolean;
+          paymentsColumnIPreserved?: boolean;
+        }>;
       };
       const missing = wb.missingTabs?.length ? `Missing tabs: ${wb.missingTabs.join(', ')}.` : 'All 8 tabs verified.';
       const paymentsTab = wb.tabs?.find((t) => t.tabName === 'Payments');
-      const colINote =
-        paymentsTab?.paymentsColumnIPreserved === true
+      const paymentsColumnJPreserved =
+        typeof paymentsTab?.paymentsColumnJPreserved === 'boolean'
+          ? paymentsTab.paymentsColumnJPreserved
+          : paymentsTab?.paymentsColumnIPreserved;
+      const colJNote =
+        paymentsColumnJPreserved === true
           ? ' Payments column J preserved.'
-          : paymentsTab?.paymentsColumnIPreserved === false
+          : paymentsColumnJPreserved === false
             ? ' Verify Payments column J header.'
             : '';
-      setInspectSummary(`${wb.title || 'Workbook'}: ${missing}${colINote}`);
+      setInspectSummary(`${wb.title || 'Workbook'}: ${missing}${colJNote}`);
       onToast('Google Sheet structure inspected.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Inspection failed.');
