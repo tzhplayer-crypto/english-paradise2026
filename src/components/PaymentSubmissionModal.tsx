@@ -222,8 +222,8 @@ export function PaymentSubmissionModal() {
 
   if (!paymentModalOpen) return null;
 
-  // Automatically retrieved read-only account identity (Firebase Auth first, Firestore profile fallback)
-  const accountName = (firebaseUser?.displayName || userProfile?.displayName || '').trim();
+  // Automatically retrieved read-only account identity (latest saved Firestore profile name first)
+  const accountName = (userProfile?.displayName || firebaseUser?.displayName || '').trim();
   const accountEmail = (firebaseUser?.email || userProfile?.email || '').trim();
   const hasAccountName = accountName.length > 0;
   const hasAccountEmail = EMAIL_RE.test(accountEmail);

@@ -291,7 +291,7 @@ test('Membership purchase form uses read-only account info, BrandLogo header, la
   assert.ok(modal.includes('data-testid="payment-account-email"'), 'Must display auto-loaded account email');
   assert.ok(!modal.includes('id="pay-fullname"'), 'Editable Name input must be removed');
   assert.ok(!modal.includes('id="pay-email"'), 'Editable Email input must be removed');
-  assert.ok(modal.includes('firebaseUser?.displayName || userProfile?.displayName'), 'Must prefer Firebase displayName with Firestore fallback');
+  assert.ok(modal.includes('userProfile?.displayName || firebaseUser?.displayName'), 'Must prefer latest saved Firestore profile displayName with Firebase Auth fallback');
   assert.ok(modal.includes('firebaseUser?.email || userProfile?.email'), 'Must prefer Firebase email with Firestore fallback');
   assert.ok(modal.includes('missingAccountMessage'), 'Must surface clear localized message when account info is missing');
 

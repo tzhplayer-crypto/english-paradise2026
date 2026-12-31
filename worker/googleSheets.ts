@@ -8,6 +8,7 @@ import {
   DEFAULT_GOOGLE_SHEETS_SPREADSHEET_ID,
   GOOGLE_SHEETS_API_SCOPE,
   PAYMENTS_PAYMENT_METHOD_COL_INDEX,
+  sanitizeSheetText,
   SHEET_TABS,
   type DiscoveredSheetColumnMap,
   type MembershipHistoryEventPayload,
@@ -595,6 +596,62 @@ export async function upsertCustomerToSheet(
   const targetRow = existingRow ?? index.nextEmptyRowNumber;
   await upsertRowCells(client, SHEET_TABS.CUSTOMERS, targetRow, writes, index.colMap.formulaColumns);
   return existingRow ? 'updated' : 'created';
+}
+
+export type CustomerNameOnlySheetResult =
+  | 'updated'
+  | 'skipped_not_found'
+  | 'skipped_no_name_col'
+  | 'skipped_formula_col'
+  | 'skipped_invalid';
+
+/**
+ * Updates ONLY the customer's Name cell in an existing `Customers` tab row matched
+ * by permanent Customer ID / Firebase UID.
+ * - Never appends a new row when the UID is absent.
+ * - Never modifies email, status, plan, tier, dates, updatedAt, or any other column.
+ * - Never overwrites a formula column.
+ */
+export async function updateCustomerNameOnlyInSheet(
+  client: SheetsHttpClient,
+  uid: string,
+  displayName: string,
+  opts?: { dryRun?: boolean }
+): Promise<{ status: CustomerNameOnlySheetResult; rowNumber?: number; colLetter?: string }> {
+  const cleanUid = String(uid || '').trim();
+  const cleanName = String(displayName || '').trim();
+  if (!cleanUid || !cleanName) {
+    return { status: 'skipped_invalid' };
+  }
+
+  const index = await loadTabIndex(client, SHEET_TABS.CUSTOMERS);
+  const nameColIndex = index.colMap.fieldToCol.name;
+  if (typeof nameColIndex !== 'number' || nameColIndex < 0) {
+    return { status: 'skipped_no_name_col' };
+  }
+  if (index.colMap.formulaColumns.includes(nameColIndex)) {
+    return { status: 'skipped_formula_col' };
+  }
+
+  const existingRow = index.keyToRowNumber.get(cleanUid);
+  if (!existingRow) {
+    return { status: 'skipped_not_found' };
+  }
+
+  const colLetter = columnIndexToA1(nameColIndex);
+  if (opts?.dryRun) {
+    return { status: 'updated', rowNumber: existingRow, colLetter };
+  }
+
+  const safeValue = sanitizeSheetText(cleanName);
+  await upsertRowCells(
+    client,
+    SHEET_TABS.CUSTOMERS,
+    existingRow,
+    [{ colIndex: nameColIndex, value: safeValue }],
+    index.colMap.formulaColumns
+  );
+  return { status: 'updated', rowNumber: existingRow, colLetter };
 }
 
 export async function upsertPaymentToSheet(

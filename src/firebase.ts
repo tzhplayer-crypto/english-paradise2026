@@ -1,8 +1,11 @@
 import { initializeApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
   getAuth,
   getRedirectResult,
   GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  setPersistence,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -18,6 +21,8 @@ import bundledFirebaseConfig from '../firebase-applet-config.json';
 import { isAiStudioPreviewHost } from './utils/apiClient';
 
 export const GOOGLE_AUTH_TIMEOUT_MS = 25_000;
+export const GOOGLE_REDIRECT_PENDING_KEY = 'ep_google_redirect_pending_at';
+export const GOOGLE_REDIRECT_PENDING_TTL_MS = 10 * 60 * 1000;
 
 export type GoogleSignInMode = 'popup' | 'redirect';
 
@@ -143,6 +148,92 @@ export const FIREBASE_AUTH_DOMAIN = firebaseConfig.authDomain || '';
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
+let authPersistencePromise: Promise<'indexeddb' | 'local' | 'default'> | null = null;
+
+/**
+ * Ensures durable browser persistence on iOS Safari and desktop browsers without
+ * throwing in restricted private/WebView modes. Falls back from IndexedDB to
+ * localStorage-backed persistence when IndexedDB is unavailable.
+ */
+export function ensureAuthPersistence(): Promise<'indexeddb' | 'local' | 'default'> {
+  if (typeof window === 'undefined') {
+    return Promise.resolve('default');
+  }
+  if (authPersistencePromise) {
+    return authPersistencePromise;
+  }
+  authPersistencePromise = (async () => {
+    try {
+      await setPersistence(auth, indexedDBLocalPersistence);
+      return 'indexeddb' as const;
+    } catch {
+      try {
+        await setPersistence(auth, browserLocalPersistence);
+        return 'local' as const;
+      } catch (fallbackErr) {
+        console.warn('[auth] browser persistence fallback failed', {
+          code: getAuthErrorCode(fallbackErr) || 'unknown',
+        });
+        return 'default' as const;
+      }
+    }
+  })();
+  return authPersistencePromise;
+}
+
+if (typeof window !== 'undefined') {
+  void ensureAuthPersistence();
+}
+
+export function isUsingFirstPartyAuthDomain(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = (window.location?.hostname || '').trim().toLowerCase();
+  const domain = FIREBASE_AUTH_DOMAIN.trim().toLowerCase();
+  return Boolean(host && domain && host === domain);
+}
+
+export function markGoogleRedirectPending(nowMs = Date.now()): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(GOOGLE_REDIRECT_PENDING_KEY, String(nowMs));
+  } catch {
+    // Ignore storage errors in restricted WebViews/private mode.
+  }
+}
+
+export function readGoogleRedirectPendingAt(): number | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(GOOGLE_REDIRECT_PENDING_KEY);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function hasRecentGoogleRedirectPending(nowMs = Date.now()): boolean {
+  const startedAt = readGoogleRedirectPendingAt();
+  if (!startedAt) return false;
+  return nowMs - startedAt >= 0 && nowMs - startedAt <= GOOGLE_REDIRECT_PENDING_TTL_MS;
+}
+
+export function clearGoogleRedirectPending(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(GOOGLE_REDIRECT_PENDING_KEY);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+export function consumeGoogleRedirectPending(nowMs = Date.now()): boolean {
+  const isRecent = hasRecentGoogleRedirectPending(nowMs);
+  clearGoogleRedirectPending();
+  return isRecent;
+}
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',
@@ -258,6 +349,9 @@ export function getAuthErrorMessage(error: unknown): string {
       return 'Could not reach Google sign-in services from your current network (timeout or ISP block). Try "Use Redirect Sign-In", switch networks, or sign in with email and password.';
     case 'auth/popup-blocked':
       return 'Your browser blocked the Google sign-in window. Allow popups for this site or tap "Use Redirect Sign-In" below.';
+    case 'auth/web-storage-unsupported':
+    case 'auth/missing-initial-state':
+      return 'Your browser blocked the storage required to finish Google Sign-In (common on iPhone Safari or private browsing). Disable content blockers or "Prevent Cross-Site Tracking" temporarily, or sign in with email and password.';
     case 'auth/popup-closed-by-user':
       return 'The Google sign-in window was closed before finishing. Please try again.';
     case 'auth/redirect-cancelled-by-user':
@@ -313,11 +407,18 @@ export async function signInWithGoogle(options?: {
   const timeoutMs = options?.timeoutMs ?? GOOGLE_AUTH_TIMEOUT_MS;
 
   const task = (async (): Promise<GoogleSignInResult> => {
+    const persistenceMode = await ensureAuthPersistence();
     if (mode === 'redirect') {
+      markGoogleRedirectPending();
+      console.info('[auth] starting google redirect sign-in', {
+        firstPartyAuth: isUsingFirstPartyAuthDomain(),
+        persistenceMode,
+      });
       await signInWithRedirect(auth, googleProvider);
       return { mode: 'redirect', user: null };
     }
 
+    clearGoogleRedirectPending();
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<never>((_, reject) => {
       timeoutHandle = setTimeout(() => {
@@ -349,9 +450,35 @@ export async function signInWithGoogle(options?: {
   return googleSignInInFlight;
 }
 
+export async function completeGoogleRedirectSignInWithMeta(): Promise<{
+  user: User | null;
+  hadPendingRedirect: boolean;
+  persistenceMode: 'indexeddb' | 'local' | 'default';
+}> {
+  const persistenceMode = await ensureAuthPersistence();
+  const hadPendingRedirect = hasRecentGoogleRedirectPending();
+  try {
+    const result = await getRedirectResult(auth);
+    if (result?.user) {
+      clearGoogleRedirectPending();
+      return { user: result.user, hadPendingRedirect, persistenceMode };
+    }
+    return { user: null, hadPendingRedirect, persistenceMode };
+  } catch (error) {
+    clearGoogleRedirectPending();
+    console.warn('[auth] google redirect result error', {
+      code: getAuthErrorCode(error) || 'unknown',
+      hadPendingRedirect,
+      firstPartyAuth: isUsingFirstPartyAuthDomain(),
+      persistenceMode,
+    });
+    throw error;
+  }
+}
+
 export async function completeGoogleRedirectSignIn(): Promise<User | null> {
-  const result = await getRedirectResult(auth);
-  return result?.user ?? null;
+  const { user } = await completeGoogleRedirectSignInWithMeta();
+  return user;
 }
 
 export async function signOutUser() {

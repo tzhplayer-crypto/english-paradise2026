@@ -20,6 +20,7 @@ import {
   inspectGoogleSheetsConfig,
   mintGoogleSheetsAccessToken,
   SheetsApiError,
+  updateCustomerNameOnlyInSheet,
   upsertCustomerToSheet,
   upsertMembershipHistoryEventToSheet,
   upsertPaymentToSheet,
@@ -30,6 +31,8 @@ import {
   enqueueSheetsOutboxAtomic,
   failSheetsOutboxEvent,
   manageSheetsBackfillState,
+  stateKvGet,
+  stateKvSet,
   type SheetsBackfillCursorState,
   type SheetsOutboxItem,
 } from './stateClient.ts';
@@ -135,6 +138,89 @@ export async function enqueueSheetsCustomerSync(
   }
 }
 
+export interface CustomerNameSheetsSyncState {
+  status: 'synced' | 'pending' | 'skipped';
+  displayName: string;
+  eventId?: string;
+  updatedAt: string;
+  message?: string;
+  lastError?: string;
+}
+
+const NAME_SYNC_KV_PREFIX = 'profile_name_sheets_sync:';
+
+export async function getCustomerNameSheetsSyncState(
+  env: WorkerEnv,
+  userId: string
+): Promise<CustomerNameSheetsSyncState | null> {
+  const cleanUid = (userId || '').trim();
+  if (!cleanUid) return null;
+  try {
+    return await stateKvGet<CustomerNameSheetsSyncState>(env, `${NAME_SYNC_KV_PREFIX}${cleanUid}`);
+  } catch {
+    return null;
+  }
+}
+
+export async function setCustomerNameSheetsSyncState(
+  env: WorkerEnv,
+  userId: string,
+  state: CustomerNameSheetsSyncState
+): Promise<void> {
+  const cleanUid = (userId || '').trim();
+  if (!cleanUid) return;
+  try {
+    // Keep status for 30 days so reload shows pending sync banners reliably.
+    await stateKvSet(env, `${NAME_SYNC_KV_PREFIX}${cleanUid}`, state, 30 * 24 * 60 * 60 * 1000);
+  } catch (err) {
+    console.warn('[sheetsOutbox] name sync state write failed (non-blocking)', {
+      reason: err instanceof Error ? err.message.slice(0, 140) : 'Unknown error',
+    });
+  }
+}
+
+/**
+ * Enqueues a name-only Google Sheets Customers update. Always uses the latest
+ * saved Firestore displayName when processed and NEVER appends a duplicate row.
+ */
+export async function enqueueSheetsCustomerNameSync(
+  env: WorkerEnv,
+  params: { userId: string; displayName: string; eventKey?: string; lastError?: string }
+): Promise<{ ok: boolean; eventId: string }> {
+  const cleanUid = (params.userId || '').trim();
+  const cleanKey = (params.eventKey || `${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
+  const eventId = `custname_${cleanUid}_${cleanKey}`.slice(0, 120);
+  if (!cleanUid || cleanUid === 'guest') {
+    return { ok: false, eventId };
+  }
+  try {
+    const res = await enqueueSheetsOutboxAtomic(env, {
+      eventId,
+      entityType: 'user',
+      entityId: cleanUid,
+      operation: 'update_customer_name',
+      payload: {
+        userId: cleanUid,
+        displayName: params.displayName,
+      },
+    });
+    await setCustomerNameSheetsSyncState(env, cleanUid, {
+      status: 'pending',
+      displayName: params.displayName,
+      eventId,
+      updatedAt: new Date().toISOString(),
+      message: 'Your name was saved. Spreadsheet sync is queued and will retry automatically.',
+      ...(params.lastError ? { lastError: params.lastError.slice(0, 220) } : {}),
+    });
+    return { ok: res.ok, eventId };
+  } catch (err) {
+    console.warn('[sheetsOutbox] customer name enqueue failed (non-blocking)', {
+      reason: err instanceof Error ? err.message.slice(0, 140) : 'Unknown error',
+    });
+    return { ok: false, eventId };
+  }
+}
+
 async function processSingleOutboxItem(
   env: WorkerEnv,
   sheetsClient: ReturnType<typeof createGoogleSheetsClient>,
@@ -179,6 +265,41 @@ async function processSingleOutboxItem(
     await upsertCustomerToSheet(sheetsClient, userDoc, userSubs, {
       now: new Date(),
       fallbackPlans: DEFAULT_MEMBERSHIP_PLANS,
+    });
+    return;
+  }
+
+  if (op === 'update_customer_name') {
+    const uid = String(item.payload.userId || item.entityId || '').trim();
+    if (!uid || uid === 'guest') return;
+    // Always read the latest authoritative displayName from Firestore source of truth.
+    const userDoc = await fsGetDoc<UserProfile>(env, 'users', uid, firestoreToken);
+    if (!userDoc) {
+      throw new SheetsApiError(404, `User ${uid} not found in Firestore.`, false);
+    }
+    const latestName = String(userDoc.displayName || item.payload.displayName || '').trim();
+    if (!latestName) {
+      await setCustomerNameSheetsSyncState(env, uid, {
+        status: 'skipped',
+        displayName: '',
+        eventId: item.eventId,
+        updatedAt: new Date().toISOString(),
+        message: 'No display name available to sync.',
+      });
+      return;
+    }
+    const result = await updateCustomerNameOnlyInSheet(sheetsClient, uid, latestName);
+    await setCustomerNameSheetsSyncState(env, uid, {
+      status: result.status === 'updated' ? 'synced' : 'skipped',
+      displayName: latestName,
+      eventId: item.eventId,
+      updatedAt: new Date().toISOString(),
+      message:
+        result.status === 'updated'
+          ? 'Spreadsheet name updated.'
+          : result.status === 'skipped_not_found'
+            ? 'No existing customer row found in spreadsheet (no duplicate row created).'
+            : 'Spreadsheet name column was not writable; skipped safely.',
     });
     return;
   }

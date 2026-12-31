@@ -17,6 +17,7 @@ import {
   registerAdvertisementRoutes,
 } from './advertisements.ts';
 import { registerGoogleSheetsRoutes } from './sheetsRoutes.ts';
+import { registerProfileRoutes } from './profileRoutes.ts';
 import {
   enqueueSheetsSubscriptionSync,
   processDueSheetsOutbox,
@@ -25,6 +26,7 @@ import {
   findNormalizedDuplicateSubscriptions,
   normalizeTransactionIdCanonical,
 } from '../src/utils/membershipRecalc.ts';
+import { resolveAuthoritativeCustomerName } from '../src/utils/profileName.ts';
 import { resolveBusinessPaymentDate } from '../src/utils/yangonTime.ts';
 import {
   buildUnexpectedOcrFailureResult,
@@ -1505,16 +1507,12 @@ app.post('/api/payments/submit', requireAuth, async (c) => {
     // Authoritative customer identity strictly from verified Firebase Auth caller + Firestore profile.
     // Client-submitted fullName/email values are intentionally ignored for security.
     const authoritativeEmail = (caller.email || membership.profile?.email || '').trim().slice(0, 200);
-    const emailLocalPart = authoritativeEmail.includes('@') ? authoritativeEmail.split('@')[0] : '';
-    const tokenName = (caller.name || '').trim();
-    const profileName = (membership.profile?.displayName || '').trim();
-    const hasRealTokenName = Boolean(
-      tokenName && tokenName !== 'Student' && tokenName !== emailLocalPart
-    );
-    const authoritativeName = (
-      (hasRealTokenName ? tokenName : '') ||
-      profileName
-    ).slice(0, 120);
+    // Always prioritize the latest saved Firestore profile name over a potentially stale OAuth token claim.
+    const authoritativeName = resolveAuthoritativeCustomerName({
+      profileName: membership.profile?.displayName,
+      tokenName: caller.name,
+      email: authoritativeEmail,
+    });
 
     const requestedPlanId = isValidFirestoreId(rawPlanId) ? rawPlanId : 'plan_lifetime';
     if (!authoritativeName) {
@@ -5553,6 +5551,7 @@ registerPushRoutes(app);
 registerWritingTelegramRoutes(app);
 registerAdvertisementRoutes(app);
 registerGoogleSheetsRoutes(app, requireAuth);
+registerProfileRoutes(app, requireAuth);
 
 app.onError((err, c) => errorResponse(c, err, 'Request failed.'));
 app.notFound((c) => c.json({ error: 'API route not found.' }, 404));

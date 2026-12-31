@@ -36,6 +36,10 @@ import {
   findNormalizedDuplicateSubscriptions,
   normalizeTransactionIdCanonical,
 } from './src/utils/membershipRecalc.ts';
+import {
+  resolveAuthoritativeCustomerName,
+  validateCustomerDisplayName,
+} from './src/utils/profileName.ts';
 import { resolveBusinessPaymentDate } from './src/utils/yangonTime.ts';
 import {
   DEFAULT_GOOGLE_SHEETS_SPREADSHEET_ID,
@@ -1580,18 +1584,12 @@ export async function createServerApp(): Promise<express.Express> {
         const authoritativeEmail = (caller.email || membership.profile?.email || '')
           .trim()
           .slice(0, 200);
-        const emailLocalPart = authoritativeEmail.includes('@')
-          ? authoritativeEmail.split('@')[0]
-          : '';
-        const tokenName = (caller.name || '').trim();
-        const profileName = (membership.profile?.displayName || '').trim();
-        const hasRealTokenName = Boolean(
-          tokenName && tokenName !== 'Student' && tokenName !== emailLocalPart
-        );
-        const authoritativeName = (
-          (hasRealTokenName ? tokenName : '') ||
-          profileName
-        ).slice(0, 120);
+        // Always prioritize the latest saved Firestore profile name over a potentially stale OAuth token claim.
+        const authoritativeName = resolveAuthoritativeCustomerName({
+          profileName: membership.profile?.displayName,
+          tokenName: caller.name,
+          email: authoritativeEmail,
+        });
 
         if (!authoritativeName) {
           res.status(400).json({
@@ -6339,6 +6337,125 @@ export async function createServerApp(): Promise<express.Express> {
   );
 
   registerExpressAdvertisementRoutes(app);
+
+  // Authenticated self-only customer display name update (Preview server mirror)
+  app.post('/api/profile/display-name', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyBearerRequest(req);
+      const rawBody = (req.body || {}) as Record<string, unknown>;
+      const bodyUid =
+        typeof rawBody.uid === 'string' && rawBody.uid.trim() ? rawBody.uid.trim() : '';
+      const bodyUserId =
+        typeof rawBody.userId === 'string' && rawBody.userId.trim() ? rawBody.userId.trim() : '';
+      if ((bodyUid && bodyUid !== caller.uid) || (bodyUserId && bodyUserId !== caller.uid)) {
+        res.status(403).json({ error: 'You are only allowed to update your own display name.' });
+        return;
+      }
+
+      const validation = validateCustomerDisplayName(rawBody.displayName);
+      if (!validation.ok) {
+        res.status(400).json({ error: validation.error });
+        return;
+      }
+
+      const existing = await fsGetDoc<{ displayName?: string }>(
+        'users',
+        caller.uid,
+        caller.idToken
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Your user profile could not be found.' });
+        return;
+      }
+
+      await fsCommit(
+        [
+          {
+            collection: 'users',
+            docId: caller.uid,
+            fields: { displayName: validation.value },
+            updateMaskPaths: ['displayName'],
+            serverTimestampFields: ['updatedAt'],
+            mustExist: true,
+          },
+        ],
+        caller.idToken
+      );
+
+      res.json({
+        ok: true,
+        uid: caller.uid,
+        displayName: validation.value,
+        previousDisplayName: (existing.displayName || '').trim(),
+        updatedAt: new Date().toISOString(),
+        sheetsSync: {
+          status: 'pending',
+          displayName: validation.value,
+          updatedAt: new Date().toISOString(),
+          message:
+            'Your name was saved to your account. Live Google Sheets sync runs on the Cloudflare API Worker.',
+        },
+      });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Unable to update your display name.',
+      });
+    }
+  });
+
+  app.get('/api/profile/display-name/sync-status', async (req: Request, res: Response) => {
+    try {
+      await verifyBearerRequest(req);
+      res.json({ ok: true, sheetsSync: null });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Unable to load spreadsheet sync status.',
+      });
+    }
+  });
+
+  app.post('/api/profile/display-name/retry-sync', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyBearerRequest(req);
+      const rawBody = (req.body || {}) as Record<string, unknown>;
+      const bodyUid =
+        typeof rawBody.uid === 'string' && rawBody.uid.trim() ? rawBody.uid.trim() : '';
+      const bodyUserId =
+        typeof rawBody.userId === 'string' && rawBody.userId.trim() ? rawBody.userId.trim() : '';
+      if ((bodyUid && bodyUid !== caller.uid) || (bodyUserId && bodyUserId !== caller.uid)) {
+        res.status(403).json({ error: 'You are only allowed to retry sync for your own account.' });
+        return;
+      }
+      const existing = await fsGetDoc<{ displayName?: string }>(
+        'users',
+        caller.uid,
+        caller.idToken
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Your user profile could not be found.' });
+        return;
+      }
+      const latestName = String(existing.displayName || '').trim();
+      res.json({
+        ok: true,
+        displayName: latestName,
+        sheetsSync: {
+          status: 'pending',
+          displayName: latestName,
+          updatedAt: new Date().toISOString(),
+          message:
+            'Your name is saved. Live Google Sheets sync runs on the Cloudflare API Worker.',
+        },
+      });
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Unable to retry spreadsheet sync.',
+      });
+    }
+  });
 
   app.all('/api/*', (req: Request, res: Response) => {
     res.status(404).json({

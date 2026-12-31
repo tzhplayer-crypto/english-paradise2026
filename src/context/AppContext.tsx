@@ -55,11 +55,13 @@ import {
 } from '../utils/startupProgress';
 import {
   auth,
-  completeGoogleRedirectSignIn,
+  clearGoogleRedirectPending,
+  completeGoogleRedirectSignInWithMeta,
   db,
   getAuthErrorCode,
   getAuthErrorMessage,
   handleFirestoreError,
+  isUsingFirstPartyAuthDomain,
   OperationType,
   shouldPreferRedirectAuth,
   signInWithGoogle,
@@ -236,13 +238,44 @@ interface AppContextValue {
   deleteMediaItem: (mediaId: string) => Promise<void>;
   recordProgress: (entry: Omit<StudentProgress, 'id' | 'userId' | 'updatedAt'>) => Promise<void>;
   updateStudentProfile: (updates: {
-    displayName: string;
+    displayName?: string;
     photoURL?: string;
     bio?: string;
     learningGoal?: string;
     preferredModule?: SkillModule | '';
     currentLevel?: string;
   }) => Promise<void>;
+  changeCustomerDisplayName: (newDisplayName: string) => Promise<{
+    displayName: string;
+    updatedAt: string;
+    sheetsSync: {
+      status: 'synced' | 'pending' | 'skipped';
+      displayName: string;
+      eventId?: string;
+      updatedAt: string;
+      message?: string;
+      lastError?: string;
+    };
+  }>;
+  retryCustomerNameSheetsSync: () => Promise<{
+    displayName: string;
+    sheetsSync: {
+      status: 'synced' | 'pending' | 'skipped';
+      displayName: string;
+      eventId?: string;
+      updatedAt: string;
+      message?: string;
+      lastError?: string;
+    };
+  }>;
+  getCustomerNameSyncStatus: () => Promise<{
+    status: 'synced' | 'pending' | 'skipped';
+    displayName: string;
+    eventId?: string;
+    updatedAt: string;
+    message?: string;
+    lastError?: string;
+  } | null>;
   toggleBookmarkLesson: (lesson: {
     id: string;
     module: SkillModule;
@@ -1590,6 +1623,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const verifiedAdminUidRef = useRef<string>('');
   const syncGenerationRef = useRef<number>(0);
   const pendingSignupDisplayNameRef = useRef<string>('');
+  const redirectCheckStartedRef = useRef<boolean>(false);
+  const redirectSyncedUidRef = useRef<string>('');
   const [newlyRegisteredUid, setNewlyRegisteredUid] = useState<string | null>(null);
   const clearNewlyRegisteredUid = useCallback(() => setNewlyRegisteredUid(null), []);
 
@@ -1982,19 +2017,56 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [authReady, refreshUserAndAdminData]);
 
   useEffect(() => {
+    if (redirectCheckStartedRef.current) return;
+    redirectCheckStartedRef.current = true;
     let active = true;
-    completeGoogleRedirectSignIn()
-      .then((redirectUser) => {
-        if (!active || !redirectUser) return;
-        setRedirectAuthError(null);
-        setAuthModalOpen(false);
-        void syncAuthUserSession(redirectUser, true);
+
+    completeGoogleRedirectSignInWithMeta()
+      .then(async ({ user: redirectUser, hadPendingRedirect, persistenceMode }) => {
+        if (!active) return;
+        if (redirectUser) {
+          setRedirectAuthError(null);
+          setAuthModalOpen(false);
+          if (redirectSyncedUidRef.current !== redirectUser.uid) {
+            redirectSyncedUidRef.current = redirectUser.uid;
+            await syncAuthUserSession(redirectUser, true);
+          }
+          return;
+        }
+
+        if (!hadPendingRedirect) return;
+
+        // Wait for Auth state restoration before treating a null redirect result
+        // as an iOS Safari ITP / storage-blocked silent failure.
+        if (typeof auth.authStateReady === 'function') {
+          await auth.authStateReady().catch(() => undefined);
+        }
+        if (!active) return;
+
+        clearGoogleRedirectPending();
+        if (auth.currentUser) {
+          setRedirectAuthError(null);
+          setAuthModalOpen(false);
+          return;
+        }
+
+        console.warn('[auth] redirect returned without user session', {
+          firstPartyAuth: isUsingFirstPartyAuthDomain(),
+          persistenceMode,
+        });
+        setRedirectAuthError(
+          'Google Sign-In returned without keeping your session (this commonly happens on iPhone Safari when cross-site storage is blocked or the login was cancelled). Please try again, disable content blockers temporarily, or sign in with email and password.'
+        );
+        setAuthModalOpen(true);
       })
       .catch((error) => {
         if (!active) return;
         const code = getAuthErrorCode(error);
         if (code === 'auth/no-auth-event') return;
-        console.warn('Google redirect sign-in returned an error:', error);
+        console.warn('[auth] google redirect sign-in failed', {
+          code: code || 'unknown',
+          firstPartyAuth: isUsingFirstPartyAuthDomain(),
+        });
         setRedirectAuthError(getAuthErrorMessage(error));
         setAuthModalOpen(true);
       });
@@ -2700,7 +2772,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const updateStudentProfile = useCallback(
     async (updates: {
-      displayName: string;
+      displayName?: string;
       photoURL?: string;
       bio?: string;
       learningGoal?: string;
@@ -2711,7 +2783,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setAuthModalOpen(true);
         return;
       }
-      const cleanName = updates.displayName.trim().slice(0, 120);
+      const nextNameRaw =
+        typeof updates.displayName === 'string'
+          ? updates.displayName
+          : userProfile.displayName;
+      const cleanName = nextNameRaw.trim().slice(0, 120);
       if (!cleanName) {
         throw new Error('Display name cannot be empty.');
       }
@@ -2723,13 +2799,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         .slice(0, 80);
 
       const firestoreUpdates: Record<string, unknown> = {
-        displayName: cleanName,
         photoURL: cleanPhoto,
         bio: cleanBio,
         learningGoal: cleanGoal,
         currentLevel: cleanLevel,
         updatedAt: serverTimestamp(),
       };
+      if (typeof updates.displayName === 'string' && updates.displayName.trim()) {
+        firestoreUpdates.displayName = cleanName;
+      }
       const validMod =
         updates.preferredModule &&
         ['listening', 'reading', 'speaking', 'writing', 'grammar'].includes(updates.preferredModule)
@@ -2742,17 +2820,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       try {
         await updateDoc(doc(db, 'users', firebaseUser.uid), firestoreUpdates);
         if (cleanPhoto.startsWith('http://') || cleanPhoto.startsWith('https://')) {
-          await updateProfile(firebaseUser, { displayName: cleanName, photoURL: cleanPhoto }).catch(
-            () => null
-          );
-        } else {
+          await updateProfile(firebaseUser, {
+            ...(typeof updates.displayName === 'string' ? { displayName: cleanName } : {}),
+            photoURL: cleanPhoto,
+          }).catch(() => null);
+        } else if (typeof updates.displayName === 'string') {
           await updateProfile(firebaseUser, { displayName: cleanName }).catch(() => null);
         }
         setUserProfile((prev) =>
           prev
             ? {
                 ...prev,
-                displayName: cleanName,
+                ...(typeof updates.displayName === 'string' ? { displayName: cleanName } : {}),
                 photoURL: cleanPhoto,
                 bio: cleanBio,
                 learningGoal: cleanGoal,
@@ -2767,6 +2846,138 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [firebaseUser, userProfile]
   );
+
+  const changeCustomerDisplayName = useCallback(
+    async (newDisplayName: string) => {
+      if (!firebaseUser || !userProfile) {
+        setAuthModalOpen(true);
+        throw new Error('Please sign in to update your display name.');
+      }
+      const token = await firebaseUser.getIdToken();
+      const res = await apiFetch(resolveApiUrl('/api/profile/display-name'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ displayName: newDisplayName }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        displayName?: string;
+        updatedAt?: string;
+        sheetsSync?: {
+          status: 'synced' | 'pending' | 'skipped';
+          displayName: string;
+          eventId?: string;
+          updatedAt: string;
+          message?: string;
+          lastError?: string;
+        };
+      };
+      if (!res.ok || !data.ok || !data.displayName) {
+        throw new Error(data.error || 'Unable to update your display name.');
+      }
+
+      const savedName = data.displayName;
+      // Keep Firebase Auth profile and ID token claims synchronized without losing the Firestore save.
+      await updateProfile(firebaseUser, { displayName: savedName }).catch((err) => {
+        console.warn('[profile] Firebase Auth displayName refresh failed (non-fatal)', {
+          code: getAuthErrorCode(err) || 'unknown',
+        });
+      });
+      await firebaseUser.getIdToken(true).catch(() => null);
+
+      setUserProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              displayName: savedName,
+            }
+          : prev
+      );
+
+      return {
+        displayName: savedName,
+        updatedAt: data.updatedAt || new Date().toISOString(),
+        sheetsSync: data.sheetsSync || {
+          status: 'synced' as const,
+          displayName: savedName,
+          updatedAt: new Date().toISOString(),
+        },
+      };
+    },
+    [firebaseUser, userProfile]
+  );
+
+  const retryCustomerNameSheetsSync = useCallback(async () => {
+    if (!firebaseUser) {
+      setAuthModalOpen(true);
+      throw new Error('Please sign in to retry spreadsheet sync.');
+    }
+    const token = await firebaseUser.getIdToken();
+    const res = await apiFetch(resolveApiUrl('/api/profile/display-name/retry-sync'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({}),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      displayName?: string;
+      sheetsSync?: {
+        status: 'synced' | 'pending' | 'skipped';
+        displayName: string;
+        eventId?: string;
+        updatedAt: string;
+        message?: string;
+        lastError?: string;
+      };
+    };
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'Unable to retry spreadsheet sync.');
+    }
+    return {
+      displayName: data.displayName || userProfile?.displayName || '',
+      sheetsSync: data.sheetsSync || {
+        status: 'pending' as const,
+        displayName: data.displayName || userProfile?.displayName || '',
+        updatedAt: new Date().toISOString(),
+      },
+    };
+  }, [firebaseUser, userProfile?.displayName]);
+
+  const getCustomerNameSyncStatus = useCallback(async () => {
+    if (!firebaseUser) return null;
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await apiFetch(resolveApiUrl('/api/profile/display-name/sync-status'), {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!res.ok) return null;
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        sheetsSync?: {
+          status: 'synced' | 'pending' | 'skipped';
+          displayName: string;
+          eventId?: string;
+          updatedAt: string;
+          message?: string;
+          lastError?: string;
+        } | null;
+      };
+      return data.sheetsSync ?? null;
+    } catch {
+      return null;
+    }
+  }, [firebaseUser]);
 
   const toggleBookmarkLesson = useCallback(
     async (lesson: {
@@ -3377,8 +3588,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const cleanPaymentDate = (payload.paymentDate || '').trim().slice(0, 40);
       const cleanIdempotencyKey = (payload.idempotencyKey || '').trim().slice(0, 80);
       const authenticatedFullName = (
-        firebaseUser.displayName ||
         userProfile?.displayName ||
+        firebaseUser.displayName ||
         payload.fullName ||
         ''
       )
@@ -3784,7 +3995,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       await submitLifetimePayment({
         plan,
-        fullName: firebaseUser.displayName || userProfile.displayName,
+        fullName: userProfile.displayName || firebaseUser.displayName || '',
         email: firebaseUser.email || userProfile.email,
         transactionId: (paymentReference || '').trim() || undefined,
       });
@@ -4184,6 +4395,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     deleteMediaItem,
     recordProgress,
     updateStudentProfile,
+    changeCustomerDisplayName,
+    retryCustomerNameSheetsSync,
+    getCustomerNameSyncStatus,
     toggleBookmarkLesson,
     saveMaterialItem,
     deleteSavedMaterial,

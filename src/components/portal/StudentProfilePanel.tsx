@@ -1,7 +1,11 @@
-import React, { useEffect, useState } from 'react';
-import { Camera, Check, Loader2, Trash2, User } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { AlertCircle, Camera, Check, Loader2, Pencil, RefreshCw, Trash2, User, X } from 'lucide-react';
 import { timestampToMillis, useApp } from '../../context/AppContext';
 import { sanitizeDisplayUrl, uploadScopedFile, validateImageFile } from '../../utils/mediaUpload';
+import {
+  MAX_DISPLAY_NAME_LENGTH,
+  validateCustomerDisplayName,
+} from '../../utils/profileName';
 import { ManageDevicesSection } from './ManageDevicesSection';
 import type { SkillModule } from '../../types';
 
@@ -28,9 +32,11 @@ export function StudentProfilePanel() {
     allowedModules,
     levels,
     updateStudentProfile,
+    changeCustomerDisplayName,
+    retryCustomerNameSheetsSync,
+    getCustomerNameSyncStatus,
   } = useApp();
 
-  const [displayName, setDisplayName] = useState(userProfile?.displayName || '');
   const [photoURL, setPhotoURL] = useState(userProfile?.photoURL || '');
   const [currentLevel, setCurrentLevel] = useState(userProfile?.currentLevel || 'Beginner');
   const [preferredModule, setPreferredModule] = useState<SkillModule | ''>(
@@ -39,6 +45,21 @@ export function StudentProfilePanel() {
   const [learningGoal, setLearningGoal] = useState(userProfile?.learningGoal || '');
   const [bio, setBio] = useState(userProfile?.bio || '');
 
+  // Dedicated Edit Name workflow state
+  const [isEditingName, setIsEditingName] = useState(false);
+  const [draftName, setDraftName] = useState(userProfile?.displayName || '');
+  const [pendingConfirmName, setPendingConfirmName] = useState<string | null>(null);
+  const [nameSaving, setNameSaving] = useState(false);
+  const [nameErrorMsg, setNameErrorMsg] = useState('');
+  const [nameStatusMsg, setNameStatusMsg] = useState('');
+  const [sheetsSyncState, setSheetsSyncState] = useState<{
+    status: 'synced' | 'pending' | 'skipped';
+    displayName: string;
+    message?: string;
+  } | null>(null);
+  const [retryingSync, setRetryingSync] = useState(false);
+  const nameSubmitInFlightRef = useRef(false);
+
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
@@ -46,13 +67,44 @@ export function StudentProfilePanel() {
 
   useEffect(() => {
     if (!userProfile) return;
-    setDisplayName(userProfile.displayName || '');
     setPhotoURL(userProfile.photoURL || '');
     setCurrentLevel(userProfile.currentLevel || 'Beginner');
     setPreferredModule(userProfile.preferredModule || '');
     setLearningGoal(userProfile.learningGoal || '');
     setBio(userProfile.bio || '');
-  }, [userProfile]);
+    if (!isEditingName) {
+      setDraftName(userProfile.displayName || '');
+    }
+  }, [userProfile, isEditingName]);
+
+  useEffect(() => {
+    if (!firebaseUser?.uid) return;
+    let active = true;
+    void getCustomerNameSyncStatus().then((status) => {
+      if (!active || !status) return;
+      if (status.status === 'pending') {
+        setSheetsSyncState({
+          status: status.status,
+          displayName: status.displayName,
+          message: status.message,
+        });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [firebaseUser?.uid, getCustomerNameSyncStatus]);
+
+  useEffect(() => {
+    if (!pendingConfirmName) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !nameSubmitInFlightRef.current) {
+        setPendingConfirmName(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingConfirmName]);
 
   if (!firebaseUser || !userProfile) return null;
 
@@ -61,7 +113,8 @@ export function StudentProfilePanel() {
     isActive && (userProfile.lifetimeAccess || !userProfile.membershipExpiresAt)
   );
   const safeAvatarUrl = sanitizeDisplayUrl(photoURL);
-  const initials = (displayName || userProfile.email || 'S')
+  const savedDisplayName = userProfile.displayName || '';
+  const initials = (savedDisplayName || userProfile.email || 'S')
     .trim()
     .slice(0, 2)
     .toUpperCase();
@@ -116,7 +169,6 @@ export function StudentProfilePanel() {
       const uploaded = await uploadScopedFile(file, 'avatar');
       setPhotoURL(uploaded.url);
       await updateStudentProfile({
-        displayName: displayName.trim() || userProfile.displayName,
         photoURL: uploaded.url,
         bio,
         learningGoal,
@@ -138,7 +190,6 @@ export function StudentProfilePanel() {
     try {
       setPhotoURL('');
       await updateStudentProfile({
-        displayName: displayName.trim() || userProfile.displayName,
         photoURL: '',
         bio,
         learningGoal,
@@ -153,18 +204,103 @@ export function StudentProfilePanel() {
     }
   };
 
+  const handleStartEditName = () => {
+    setNameErrorMsg('');
+    setNameStatusMsg('');
+    setDraftName(savedDisplayName);
+    setIsEditingName(true);
+  };
+
+  const handleCancelEditName = () => {
+    if (nameSubmitInFlightRef.current) return;
+    setNameErrorMsg('');
+    setDraftName(savedDisplayName);
+    setPendingConfirmName(null);
+    setIsEditingName(false);
+  };
+
+  const handleRequestNameConfirmation = () => {
+    setNameErrorMsg('');
+    setNameStatusMsg('');
+    const result = validateCustomerDisplayName(draftName);
+    if (!result.ok) {
+      setNameErrorMsg(result.error);
+      return;
+    }
+    if (result.value === savedDisplayName.trim()) {
+      setNameErrorMsg('Please enter a different name than your current saved name.');
+      return;
+    }
+    setDraftName(result.value);
+    setPendingConfirmName(result.value);
+  };
+
+  const handleConfirmNameChange = async () => {
+    if (!pendingConfirmName || nameSubmitInFlightRef.current) return;
+    nameSubmitInFlightRef.current = true;
+    setNameSaving(true);
+    setNameErrorMsg('');
+    setNameStatusMsg('');
+    try {
+      const outcome = await changeCustomerDisplayName(pendingConfirmName);
+      setPendingConfirmName(null);
+      setIsEditingName(false);
+      setDraftName(outcome.displayName);
+      setSheetsSyncState({
+        status: outcome.sheetsSync.status,
+        displayName: outcome.sheetsSync.displayName,
+        message: outcome.sheetsSync.message,
+      });
+      if (outcome.sheetsSync.status === 'pending') {
+        setNameStatusMsg('Your display name was saved to your account.');
+      } else {
+        setNameStatusMsg(
+          outcome.sheetsSync.message || 'Your display name has been updated.'
+        );
+      }
+    } catch (err) {
+      setPendingConfirmName(null);
+      setNameErrorMsg(
+        err instanceof Error ? err.message : 'Unable to update your display name.'
+      );
+    } finally {
+      nameSubmitInFlightRef.current = false;
+      setNameSaving(false);
+    }
+  };
+
+  const handleRetrySheetsSync = async () => {
+    if (retryingSync) return;
+    setRetryingSync(true);
+    setNameErrorMsg('');
+    try {
+      const outcome = await retryCustomerNameSheetsSync();
+      setSheetsSyncState({
+        status: outcome.sheetsSync.status,
+        displayName: outcome.sheetsSync.displayName,
+        message: outcome.sheetsSync.message,
+      });
+      if (outcome.sheetsSync.status !== 'pending') {
+        setNameStatusMsg(
+          outcome.sheetsSync.message || 'Spreadsheet sync completed successfully.'
+        );
+      }
+    } catch (err) {
+      setNameErrorMsg(
+        err instanceof Error ? err.message : 'Unable to retry spreadsheet sync.'
+      );
+    } finally {
+      setRetryingSync(false);
+    }
+  };
+
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
     setStatusMsg('');
-    if (!displayName.trim()) {
-      setErrorMsg('Please enter your student name.');
-      return;
-    }
     setSaving(true);
     try {
       await updateStudentProfile({
-        displayName,
         photoURL,
         bio,
         learningGoal,
@@ -188,7 +324,7 @@ export function StudentProfilePanel() {
             {safeAvatarUrl ? (
               <img
                 src={safeAvatarUrl}
-                alt={displayName || 'Student profile avatar'}
+                alt={savedDisplayName || 'Student profile avatar'}
                 referrerPolicy="no-referrer"
                 className="w-24 h-24 rounded-2xl object-cover border border-[var(--theme-border)] bg-[var(--theme-hover-bg)]"
               />
@@ -280,36 +416,126 @@ export function StudentProfilePanel() {
           Update your profile details, preferred study focus, and personal learning goal. Email and membership tier are managed by administrators.
         </p>
 
-        <form onSubmit={handleSaveProfile} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label htmlFor="profile-name" className="block text-xs font-semibold text-[var(--theme-text-primary)] mb-1.5">
-                Student Name
-              </label>
-              <input
-                id="profile-name"
-                type="text"
-                maxLength={120}
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                required
-                className="w-full min-h-[44px] px-3.5 py-2 text-sm bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] border border-[var(--theme-border)] rounded-lg focus:border-blue-500 focus:outline-none"
-              />
+        {/* Dedicated Display Name Editor with Confirmation */}
+        <div className="mb-6 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-hover-bg)]/40 p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-[var(--theme-text-secondary)]">
+                Student Display Name
+              </div>
+              {!isEditingName && (
+                <div className="text-sm font-semibold text-[var(--theme-text-primary)] mt-0.5 break-words">
+                  {savedDisplayName || 'Not set'}
+                </div>
+              )}
             </div>
+            {!isEditingName && (
+              <button
+                type="button"
+                onClick={handleStartEditName}
+                className="min-h-[38px] px-3.5 py-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-card-bg)] hover:bg-[var(--theme-hover-bg)] text-xs font-semibold text-[var(--theme-text-primary)] inline-flex items-center justify-center gap-1.5 transition-colors shrink-0"
+              >
+                <Pencil className="w-3.5 h-3.5 shrink-0" />
+                <span>Edit Name</span>
+              </button>
+            )}
+          </div>
 
-            <div>
-              <label htmlFor="profile-email" className="block text-xs font-semibold text-[var(--theme-text-primary)] mb-1.5">
-                Email Address (Read-only)
-              </label>
-              <input
-                id="profile-email"
-                type="email"
-                value={userProfile.email}
-                readOnly
-                disabled
-                className="w-full min-h-[44px] px-3.5 py-2 text-sm bg-[var(--theme-hover-bg)] text-[var(--theme-text-secondary)] border border-[var(--theme-border)] rounded-lg cursor-not-allowed"
-              />
+          {isEditingName && (
+            <div className="space-y-3 pt-1">
+              <div>
+                <label htmlFor="profile-name-edit" className="sr-only">
+                  New Display Name
+                </label>
+                <input
+                  id="profile-name-edit"
+                  type="text"
+                  maxLength={MAX_DISPLAY_NAME_LENGTH}
+                  value={draftName}
+                  onChange={(e) => {
+                    setDraftName(e.target.value);
+                    if (nameErrorMsg) setNameErrorMsg('');
+                  }}
+                  disabled={nameSaving}
+                  placeholder="Enter your full display name"
+                  autoFocus
+                  className="w-full min-h-[44px] px-3.5 py-2 text-sm bg-[var(--theme-input-bg)] text-[var(--theme-text-primary)] border border-[var(--theme-border)] rounded-lg focus:border-blue-500 focus:outline-none"
+                />
+                <p className="text-[11px] text-[var(--theme-text-secondary)] mt-1.5">
+                  Future payment receipts will use your new name. Past payment records keep their original transaction-time name.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleRequestNameConfirmation}
+                  disabled={nameSaving}
+                  className="min-h-[40px] px-4 py-2 rounded-lg bg-[var(--theme-button-bg)] hover:opacity-90 text-[var(--theme-button-text)] text-xs font-semibold disabled:opacity-60 transition-opacity"
+                >
+                  Save New Name
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCancelEditName}
+                  disabled={nameSaving}
+                  className="min-h-[40px] px-4 py-2 rounded-lg border border-[var(--theme-border)] hover:bg-[var(--theme-hover-bg)] text-xs font-semibold text-[var(--theme-text-primary)] disabled:opacity-60 transition-colors"
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
+          )}
+
+          {nameErrorMsg && (
+            <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/45 border border-rose-200 dark:border-rose-800/70 text-xs text-rose-800 dark:text-rose-200">
+              {nameErrorMsg}
+            </div>
+          )}
+          {nameStatusMsg && (
+            <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 text-xs text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
+              <Check className="w-3.5 h-3.5 shrink-0" />
+              <span>{nameStatusMsg}</span>
+            </div>
+          )}
+          {sheetsSyncState?.status === 'pending' && (
+            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-900 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                <span>
+                  {sheetsSyncState.message ||
+                    'Your name was saved to your account, but spreadsheet sync is pending.'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleRetrySheetsSync}
+                disabled={retryingSync}
+                className="min-h-[34px] px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-amber-900/40 hover:bg-amber-100/70 dark:hover:bg-amber-900/60 text-xs font-semibold text-amber-900 dark:text-amber-100 inline-flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-60"
+              >
+                {retryingSync ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{retryingSync ? 'Retrying...' : 'Retry Sync'}</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        <form onSubmit={handleSaveProfile} className="space-y-4">
+          <div>
+            <label htmlFor="profile-email" className="block text-xs font-semibold text-[var(--theme-text-primary)] mb-1.5">
+              Email Address (Read-only)
+            </label>
+            <input
+              id="profile-email"
+              type="email"
+              value={userProfile.email}
+              readOnly
+              disabled
+              className="w-full min-h-[44px] px-3.5 py-2 text-sm bg-[var(--theme-hover-bg)] text-[var(--theme-text-secondary)] border border-[var(--theme-border)] rounded-lg cursor-not-allowed"
+            />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -411,6 +637,71 @@ export function StudentProfilePanel() {
       <div className="lg:col-span-12">
         <ManageDevicesSection />
       </div>
+
+      {/* Confirmation Modal for Display Name Change */}
+      {pendingConfirmName && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-sm p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-name-title"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-[var(--theme-border)] bg-[var(--theme-card-bg)] p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <h3
+                id="confirm-name-title"
+                className="text-base font-semibold text-[var(--theme-text-primary)]"
+              >
+                Confirm Display Name Change
+              </h3>
+              <button
+                type="button"
+                onClick={() => !nameSaving && setPendingConfirmName(null)}
+                disabled={nameSaving}
+                aria-label="Close confirmation dialog"
+                className="p-1 rounded-lg text-[var(--theme-text-secondary)] hover:bg-[var(--theme-hover-bg)] disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="text-sm text-[var(--theme-text-secondary)] space-y-2">
+              <p>
+                Update your account display name from{' '}
+                <span className="font-semibold text-[var(--theme-text-primary)]">
+                  &ldquo;{savedDisplayName || 'Not set'}&rdquo;
+                </span>{' '}
+                to{' '}
+                <span className="font-semibold text-[var(--theme-text-primary)]">
+                  &ldquo;{pendingConfirmName}&rdquo;
+                </span>
+                ?
+              </p>
+              <p className="text-xs">
+                Your email, UID, and membership status will stay unchanged. Past payment records will keep their original name, while new payments will use your updated name.
+              </p>
+            </div>
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingConfirmName(null)}
+                disabled={nameSaving}
+                className="min-h-[40px] px-4 py-2 rounded-lg border border-[var(--theme-border)] hover:bg-[var(--theme-hover-bg)] text-xs font-semibold text-[var(--theme-text-primary)] disabled:opacity-60"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmNameChange}
+                disabled={nameSaving}
+                className="min-h-[40px] px-4 py-2 rounded-lg bg-[var(--theme-button-bg)] hover:opacity-90 text-[var(--theme-button-text)] text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60"
+              >
+                {nameSaving && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+                <span>{nameSaving ? 'Saving...' : 'Confirm Change'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
