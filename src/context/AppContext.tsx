@@ -34,6 +34,7 @@ import {
   clearStoredDeviceSessionId,
   DEVICE_SESSION_REVOKED_EVENT,
   DEVICE_SESSION_STORAGE_PREFIX,
+  getDeviceSessionHeaders,
   getStoredDeviceSessionId,
   installDeviceSessionFetchInterceptor,
   resolveApiUrl,
@@ -3552,18 +3553,28 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const notifyWritingTelegramNonFatal = () => {
         if (payload.status !== 'submitted') return;
         void (async () => {
-          try {
-            const token = await activeUser.getIdToken();
-            await apiFetch(resolveApiUrl('/api/writing/notify-telegram'), {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${token}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({ submissionId: id }),
-            });
-          } catch {
-            // Non-fatal: the writing submission is already persisted in Firestore.
+          const url = resolveApiUrl('/api/writing/notify-telegram');
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              const token = await activeUser.getIdToken();
+              const res = await apiFetch(url, {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  'Content-Type': 'application/json',
+                  ...getDeviceSessionHeaders(activeUser.uid),
+                },
+                body: JSON.stringify({ submissionId: id }),
+              });
+              if (res.ok || (res.status < 500 && res.status !== 429)) {
+                return;
+              }
+            } catch {
+              // Retry once on transient network interruption; Firestore save already succeeded.
+            }
+            if (attempt === 0) {
+              await new Promise((resolve) => window.setTimeout(resolve, 1200));
+            }
           }
         })();
       };

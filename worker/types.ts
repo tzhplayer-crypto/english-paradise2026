@@ -35,6 +35,10 @@ export interface WorkerEnv {
   TELEGRAM_CHAT_ID?: string;
   TELEGRAM_WRITING_GROUP_ID?: string;
 
+  // External Telegram AI Writing Coach Worker Bridge (server-to-server secrets/vars)
+  WRITING_COACH_WORKER_URL?: string;
+  WRITING_COACH_SHARED_SECRET?: string;
+
   // CFO Google Apps Script & Auto Approval
     // Android KPay Notification Listener authentication
   PAYMENT_LISTENER_SECRET?: string;

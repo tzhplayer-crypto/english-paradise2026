@@ -8,6 +8,10 @@ import {
 } from './pushRoutes.ts';
 import { registerWritingTelegramRoutes } from './writingTelegramRoutes.ts';
 import {
+  processDueWritingCoachJobs,
+  registerWritingCoachRoutes,
+} from './writingCoachBridge.ts';
+import {
   enforceDeviceSessionForRequest,
   registerDeviceSessionRoutes,
 } from './deviceSessionRoutes.ts';
@@ -5549,6 +5553,7 @@ registerOtpRoutes(app);
 registerDeviceSessionRoutes(app);
 registerPushRoutes(app);
 registerWritingTelegramRoutes(app);
+registerWritingCoachRoutes(app);
 registerAdvertisementRoutes(app);
 registerGoogleSheetsRoutes(app, requireAuth);
 registerProfileRoutes(app, requireAuth);
@@ -5569,6 +5574,7 @@ export default {
         handleScheduledPaymentAiRetries(env),
         handleScheduledAdvertisementExpirations(env),
         processDueSheetsOutbox(env, { limit: 10 }),
+        processDueWritingCoachJobs(env, { limit: 10 }),
       ])
     );
   },

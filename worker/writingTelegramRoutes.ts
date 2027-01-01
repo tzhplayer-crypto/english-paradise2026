@@ -13,6 +13,10 @@ import {
   getWorkerWritingTelegramStatus,
   listWritingTelegramLogsWorker,
 } from './writingTelegram.ts';
+import {
+  dispatchWritingSubmissionToCoach,
+  resolveWritingCoachConfig,
+} from './writingCoachBridge.ts';
 import type { WritingSubmissionForTelegram } from '../server/writingTelegram.ts';
 
 import { enforceDeviceSessionForRequest } from './deviceSessionRoutes.ts';
@@ -95,15 +99,47 @@ export function registerWritingTelegramRoutes(app: Hono<WritingTgHonoEnv>) {
         );
       }
 
-      const outcome = await deliverWritingSubmissionToTelegramWorker(c.env, {
+      const normalizedSubmission = {
         ...submission,
         id: submission.id || submissionId,
-      });
+      };
+
+      // When the existing external Telegram AI Writing Coach Worker is configured,
+      // route through the authenticated Coach bridge (it evaluates via WRITING_QUEUE + Gemini
+      // and publishes writing + feedback to the existing Coach group without duplicating messages).
+      const coachCfg = resolveWritingCoachConfig(c.env);
+      if (coachCfg.configured) {
+        const coachOutcome = await dispatchWritingSubmissionToCoach(c.env, normalizedSubmission);
+        return c.json(
+          {
+            ok: coachOutcome.ok,
+            status: coachOutcome.status,
+            coachStatus: coachOutcome.job.status,
+            routedTo: 'writing_coach',
+            idempotencyKey: coachOutcome.job.idempotencyKey,
+            duplicatePrevented: Boolean(coachOutcome.duplicatePrevented),
+            attachmentPresent: coachOutcome.job.attachmentPresent,
+            attachmentProcessable: coachOutcome.job.attachmentProcessable,
+            ...(coachOutcome.job.attachmentReason
+              ? { attachmentReason: coachOutcome.job.attachmentReason }
+              : {}),
+            telegramPublished: coachOutcome.job.telegramPublished,
+            ...(coachOutcome.job.nextRetryAt ? { nextRetryAt: coachOutcome.job.nextRetryAt } : {}),
+            ...(coachOutcome.error ? { error: coachOutcome.error } : {}),
+          },
+          coachOutcome.status === 'locked' ? 409 : 200
+        );
+      }
+
+      // Preserve existing direct Writing Telegram delivery when Coach Worker env vars are not yet set.
+      const outcome = await deliverWritingSubmissionToTelegramWorker(c.env, normalizedSubmission);
 
       return c.json(
         {
           ok: outcome.ok,
           status: outcome.status,
+          coachStatus: 'unconfigured',
+          routedTo: 'writing_telegram',
           duplicatePrevented: Boolean(outcome.duplicatePrevented),
           textStatus: outcome.log.textStatus,
           attachmentStatus: outcome.log.attachmentStatus,
