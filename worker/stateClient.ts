@@ -601,3 +601,314 @@ export async function manageSheetsBackfillState(
   return data.state ?? null;
 }
 
+// --- Atomic Website AI Writing Daily Quota & Durable Queue ---
+
+export type WritingAiJobStatus = 'pending' | 'processing' | 'completed' | 'needs_attention';
+
+export interface WritingDailyQuotaStatus {
+  yangonDate: string;
+  limit: number;
+  used: number;
+  remaining: number;
+  submissionIds?: string[];
+}
+
+export interface WritingAiJobRecord {
+  jobId: string;
+  submissionId: string;
+  idempotencyKey: string;
+  studentId: string;
+  studentName: string;
+  assignmentTitle: string;
+  yangonDate: string;
+  status: WritingAiJobStatus;
+  attempts: number;
+  maxAttempts: number;
+  nextRetryAt: number;
+  leaseExpiresAt: number | null;
+  processingStartedAt: number | null;
+  lastErrorCode?: string;
+  lastErrorCategory?: string;
+  lastErrorMessage?: string;
+  lastHttpStatus: number | null;
+  hasCachedFeedback: boolean;
+  cachedFeedback?: unknown;
+  modelUsed?: string;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+export interface WritingAiQueueCounts {
+  pending: number;
+  processing: number;
+  completed: number;
+  needs_attention: number;
+}
+
+export async function getWritingDailyQuotaAtomic(
+  env: WorkerEnv,
+  params: { studentId: string; yangonDate: string; maxPerDay?: number }
+): Promise<WritingDailyQuotaStatus> {
+  const { status, data } = await callDo<WritingDailyQuotaStatus & { ok?: boolean; error?: string }>(
+    env,
+    '/writing/quota/status',
+    params
+  );
+  if (status >= 400 || !data.ok) {
+    throw new Error(data.error || 'Unable to check daily writing quota.');
+  }
+  return {
+    yangonDate: data.yangonDate,
+    limit: Number(data.limit || params.maxPerDay || 2),
+    used: Number(data.used || 0),
+    remaining: Math.max(0, Number(data.remaining ?? 0)),
+    submissionIds: Array.isArray(data.submissionIds) ? data.submissionIds : [],
+  };
+}
+
+export async function reserveWritingDailyQuotaAtomic(
+  env: WorkerEnv,
+  params: { studentId: string; yangonDate: string; submissionId: string; maxPerDay?: number }
+): Promise<
+  | ({ ok: true; reserved: boolean; alreadyReserved: boolean } & WritingDailyQuotaStatus)
+  | ({ ok: false; status: number; code: string; error: string } & WritingDailyQuotaStatus)
+> {
+  const { status, data } = await callDo<
+    WritingDailyQuotaStatus & {
+      ok?: boolean;
+      reserved?: boolean;
+      alreadyReserved?: boolean;
+      code?: string;
+      error?: string;
+    }
+  >(env, '/writing/quota/reserve', params);
+  const quota: WritingDailyQuotaStatus = {
+    yangonDate: data.yangonDate || params.yangonDate,
+    limit: Number(data.limit || params.maxPerDay || 2),
+    used: Number(data.used || 0),
+    remaining: Math.max(0, Number(data.remaining ?? 0)),
+  };
+  if (status >= 400 || !data.ok) {
+    return {
+      ok: false,
+      status,
+      code: data.code || 'DAILY_LIMIT_REACHED',
+      error: data.error || 'Daily writing submission limit reached.',
+      ...quota,
+    };
+  }
+  return {
+    ok: true,
+    reserved: Boolean(data.reserved),
+    alreadyReserved: Boolean(data.alreadyReserved),
+    ...quota,
+  };
+}
+
+export async function releaseWritingDailyQuotaAtomic(
+  env: WorkerEnv,
+  params: { studentId: string; yangonDate: string; submissionId: string; maxPerDay?: number }
+): Promise<{ ok: boolean; released: boolean } & WritingDailyQuotaStatus> {
+  const { data } = await callDo<
+    WritingDailyQuotaStatus & { ok?: boolean; released?: boolean }
+  >(env, '/writing/quota/release', params);
+  return {
+    ok: Boolean(data.ok),
+    released: Boolean(data.released),
+    yangonDate: data.yangonDate || params.yangonDate,
+    limit: Number(data.limit || params.maxPerDay || 2),
+    used: Number(data.used || 0),
+    remaining: Math.max(0, Number(data.remaining ?? 0)),
+  };
+}
+
+export async function enqueueWritingAiJobAtomic(
+  env: WorkerEnv,
+  params: {
+    submissionId: string;
+    idempotencyKey: string;
+    studentId: string;
+    studentName: string;
+    assignmentTitle: string;
+    yangonDate: string;
+    maxAttempts?: number;
+    nowMs?: number;
+  }
+): Promise<{ ok: boolean; enqueued: boolean; deduplicated: boolean; job: WritingAiJobRecord }> {
+  const { status, data } = await callDo<{
+    ok?: boolean;
+    enqueued?: boolean;
+    deduplicated?: boolean;
+    job?: WritingAiJobRecord;
+    error?: string;
+  }>(env, '/writing/queue/enqueue', params);
+  if (status >= 400 || !data.ok || !data.job) {
+    throw new Error(data.error || 'Unable to enqueue writing AI job.');
+  }
+  return {
+    ok: true,
+    enqueued: Boolean(data.enqueued),
+    deduplicated: Boolean(data.deduplicated),
+    job: data.job,
+  };
+}
+
+export async function claimWritingAiJobsBatch(
+  env: WorkerEnv,
+  options?: { limit?: number; leaseMs?: number; nowMs?: number }
+): Promise<{ reclaimedCount: number; items: WritingAiJobRecord[] }> {
+  const { status, data } = await callDo<{
+    ok?: boolean;
+    reclaimedCount?: number;
+    items?: WritingAiJobRecord[];
+  }>(env, '/writing/queue/claim', options || {});
+  if (status >= 400 || !data.ok) return { reclaimedCount: 0, items: [] };
+  return {
+    reclaimedCount: Number(data.reclaimedCount || 0),
+    items: Array.isArray(data.items) ? data.items : [],
+  };
+}
+
+export async function claimWritingAiJobOne(
+  env: WorkerEnv,
+  params: { submissionId: string; leaseMs?: number; nowMs?: number }
+): Promise<{
+  ok: boolean;
+  claimed: boolean;
+  alreadyCompleted?: boolean;
+  busy?: boolean;
+  job?: WritingAiJobRecord;
+}> {
+  const { status, data } = await callDo<{
+    ok?: boolean;
+    claimed?: boolean;
+    alreadyCompleted?: boolean;
+    busy?: boolean;
+    job?: WritingAiJobRecord;
+  }>(env, '/writing/queue/claim-one', params);
+  if (status >= 400 || !data.ok) return { ok: false, claimed: false };
+  return {
+    ok: true,
+    claimed: Boolean(data.claimed),
+    alreadyCompleted: Boolean(data.alreadyCompleted),
+    busy: Boolean(data.busy),
+    job: data.job,
+  };
+}
+
+export async function cacheWritingAiFeedbackAtomic(
+  env: WorkerEnv,
+  params: { submissionId: string; feedback: unknown; modelUsed: string; nowMs?: number }
+): Promise<boolean> {
+  const { status, data } = await callDo<{ ok?: boolean }>(
+    env,
+    '/writing/queue/cache-feedback',
+    params
+  );
+  return status < 400 && Boolean(data.ok);
+}
+
+export async function completeWritingAiJobAtomic(
+  env: WorkerEnv,
+  params: { submissionId: string; modelUsed?: string; nowMs?: number }
+): Promise<WritingAiJobRecord | null> {
+  const { status, data } = await callDo<{ ok?: boolean; job?: WritingAiJobRecord | null }>(
+    env,
+    '/writing/queue/complete',
+    params
+  );
+  if (status >= 400 || !data.ok) return null;
+  return data.job ?? null;
+}
+
+export async function failWritingAiJobAtomic(
+  env: WorkerEnv,
+  params: {
+    submissionId: string;
+    errorCode: string;
+    errorCategory: string;
+    errorMessage: string;
+    httpStatus?: number | null;
+    retryable: boolean;
+    retryAfterMs?: number | null;
+    forceNeedsAttention?: boolean;
+    nowMs?: number;
+  }
+): Promise<{ status: WritingAiJobStatus; attempts: number; nextRetryAt: number | null; job: WritingAiJobRecord | null }> {
+  const { data } = await callDo<{
+    ok?: boolean;
+    status?: WritingAiJobStatus;
+    attempts?: number;
+    nextRetryAt?: number | null;
+    job?: WritingAiJobRecord | null;
+  }>(env, '/writing/queue/fail', params);
+  return {
+    status: data.status || 'needs_attention',
+    attempts: Number(data.attempts || 0),
+    nextRetryAt: data.nextRetryAt ?? null,
+    job: data.job ?? null,
+  };
+}
+
+export async function getWritingAiJobAtomic(
+  env: WorkerEnv,
+  submissionId: string,
+  includeCachedFeedback = false
+): Promise<WritingAiJobRecord | null> {
+  const { status, data } = await callDo<{ ok?: boolean; found?: boolean; job?: WritingAiJobRecord | null }>(
+    env,
+    '/writing/queue/get',
+    { submissionId, includeCachedFeedback }
+  );
+  if (status >= 400 || !data.ok || !data.found) return null;
+  return data.job ?? null;
+}
+
+export async function listWritingAiJobsAtomic(
+  env: WorkerEnv,
+  params?: { status?: string; studentId?: string; limit?: number }
+): Promise<{ counts: WritingAiQueueCounts; jobs: WritingAiJobRecord[] }> {
+  const { data } = await callDo<{
+    ok?: boolean;
+    counts?: WritingAiQueueCounts;
+    jobs?: WritingAiJobRecord[];
+  }>(env, '/writing/queue/list', params || {});
+  return {
+    counts: data.counts || {
+      pending: 0,
+      processing: 0,
+      completed: 0,
+      needs_attention: 0,
+    },
+    jobs: Array.isArray(data.jobs) ? data.jobs : [],
+  };
+}
+
+export async function retryWritingAiJobAtomic(
+  env: WorkerEnv,
+  params: { submissionId: string; nowMs?: number }
+): Promise<
+  | { ok: true; requeued: true; job: WritingAiJobRecord }
+  | { ok: false; status: number; code?: string; error: string; job?: WritingAiJobRecord }
+> {
+  const { status, data } = await callDo<{
+    ok?: boolean;
+    requeued?: boolean;
+    code?: string;
+    error?: string;
+    job?: WritingAiJobRecord;
+  }>(env, '/writing/queue/retry', params);
+  if (status >= 400 || !data.ok || !data.job) {
+    return {
+      ok: false,
+      status,
+      code: data.code,
+      error: data.error || 'Unable to retry writing AI job.',
+      job: data.job,
+    };
+  }
+  return { ok: true, requeued: true, job: data.job };
+}
+
+

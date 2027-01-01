@@ -14,7 +14,6 @@ import {
   MessageSquare,
   PenTool,
   RotateCcw,
-  Send,
   Sparkles,
   Trash2,
   Upload,
@@ -31,6 +30,11 @@ import {
   type WritingAttachmentUploadResult,
 } from '../utils/mediaUpload';
 import { apiFetch, resolveApiUrl, resolveMediaUrl } from '../utils/apiClient';
+import {
+  getEffectiveWritingAiStatus,
+  WritingAiFeedbackCard,
+  WritingAiStatusBadge,
+} from '../components/writing/WritingAiFeedbackCard';
 import type { Lesson, LessonPreview, SkillModule, WritingSubmission } from '../types';
 
 const MODULE_META: Record<
@@ -78,6 +82,7 @@ export function ModulePage({
     studentProgress,
     savedMaterials,
     mySubmissions,
+    writingQuota,
     myPurchaseRequests,
     firebaseUser,
     userProfile,
@@ -97,6 +102,8 @@ export function ModulePage({
     toggleBookmarkLesson,
     saveMaterialItem,
     submitWritingAssignment,
+    refreshWritingQuota,
+    refreshWritingSubmissions,
   } = useApp();
   const { language, t, translateCms } = useLanguage();
 
@@ -411,7 +418,7 @@ export function ModulePage({
       }
       setWritingStatusMsg(
         status === 'submitted'
-          ? 'Assignment submitted! An authorized teacher will review your writing and post rubric feedback.'
+          ? 'Submitted! Your assignment is queued for AI feedback and saved to your history below.'
           : 'Draft saved to your submission history.'
       );
       if (status === 'submitted') {
@@ -426,6 +433,36 @@ export function ModulePage({
   };
 
   const wordCount = writingDraft.trim() ? writingDraft.trim().split(/\s+/).length : 0;
+  const charCount = writingDraft.length;
+  const dailyQuotaReached = Boolean(writingQuota && writingQuota.remaining <= 0);
+  const hasActiveAiWritingJob = useMemo(
+    () =>
+      mySubmissions.some((sub) => {
+        const st = getEffectiveWritingAiStatus(sub);
+        return st === 'pending' || st === 'processing';
+      }),
+    [mySubmissions]
+  );
+
+  useEffect(() => {
+    if (module !== 'writing' || !firebaseUser) return;
+    void refreshWritingQuota();
+    void refreshWritingSubmissions();
+  }, [module, firebaseUser, refreshWritingQuota, refreshWritingSubmissions]);
+
+  useEffect(() => {
+    if (module !== 'writing' || !firebaseUser || !hasActiveAiWritingJob) return;
+    let polls = 0;
+    const timer = window.setInterval(() => {
+      if (polls >= 24) {
+        window.clearInterval(timer);
+        return;
+      }
+      polls += 1;
+      void refreshWritingSubmissions();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [module, firebaseUser, hasActiveAiWritingJob, refreshWritingSubmissions]);
 
   return (
     <main className="max-w-[1280px] mx-auto px-4 sm:px-6 py-6 sm:py-10 min-w-0">
@@ -1101,16 +1138,19 @@ export function ModulePage({
                           Submit Your Writing Assignment
                         </h3>
                         <p className="text-xs text-[var(--theme-text-secondary)]">
-                          Write directly below or attach a supporting document for teacher rubric grading.
+                          {writingQuota
+                            ? `${writingQuota.remaining} / ${writingQuota.limit} AI checks remaining today · Myanmar Time (${writingQuota.yangonDate})`
+                            : 'Write directly below to receive AI feedback on this website (up to 2 submissions per day, Myanmar Time).'}
                         </p>
                       </div>
                       <span className="text-xs font-mono-tabular text-[var(--theme-text-secondary)]">
-                        {wordCount} words
+                        {wordCount} words · {charCount.toLocaleString()} / 12,000 chars
                       </span>
                     </div>
 
                     <textarea
                       rows={10}
+                      maxLength={12000}
                       value={writingDraft}
                       onChange={(e) => setWritingDraft(e.target.value)}
                       placeholder="Begin drafting your paragraph, formal email, or essay here..."
@@ -1243,13 +1283,21 @@ export function ModulePage({
                           </button>
                           <button
                             type="button"
-                            disabled={submittingWriting || uploadingDoc}
+                            disabled={submittingWriting || uploadingDoc || dailyQuotaReached}
                             onClick={() => handleWritingSubmit('submitted')}
                             className="flex-1 sm:flex-initial min-h-[44px] px-5 py-2.5 text-xs font-semibold bg-[var(--theme-button-bg)] hover:opacity-90 text-[var(--theme-button-text)] rounded-lg inline-flex items-center justify-center gap-2 disabled:opacity-60"
                           >
-                            <Send className="w-3.5 h-3.5 shrink-0" />
+                            {submittingWriting ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            ) : (
+                              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                            )}
                             <span>
-                              {submittingWriting ? 'Submitting...' : 'Submit for Teacher Review'}
+                              {submittingWriting
+                                ? 'Submitting...'
+                                : dailyQuotaReached
+                                  ? 'Daily Limit Reached (2/2)'
+                                  : 'Check Your Assignments with AI'}
                             </span>
                           </button>
                         </div>
@@ -1285,11 +1333,16 @@ export function ModulePage({
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <div>
-                                <div className="text-sm font-semibold text-[var(--theme-text-primary)]">
-                                  {sub.lessonTitle}
+                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                                  <div className="text-sm font-semibold text-[var(--theme-text-primary)]">
+                                    {sub.lessonTitle}
+                                  </div>
+                                  <WritingAiStatusBadge submission={sub} />
                                 </div>
                                 <div className="text-xs text-[var(--theme-text-secondary)] font-mono-tabular">
-                                  {sub.wordCount} words · Status: {sub.status.replace('_', ' ')}
+                                  {sub.wordCount} words
+                                  {sub.yangonDate ? ` · ${sub.yangonDate} (MMT)` : ''}
+                                  {` · Status: ${sub.status.replace('_', ' ')}`}
                                 </div>
                               </div>
                               {sub.overallScore !== undefined && (
@@ -1329,6 +1382,8 @@ export function ModulePage({
                                   )}
                               </button>
                             )}
+
+                            <WritingAiFeedbackCard submission={sub} />
 
                             {sub.teacherFeedback && (
                               <div className="p-4 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 space-y-2">

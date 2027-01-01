@@ -356,7 +356,11 @@ export function resolveHrefToRoute(rawHref: string | undefined | null): Resolved
   if (clean === 'portal' || clean.startsWith('portal/')) {
     const sub = clean.split('/')[1];
     const validTab =
-      sub === 'progress' || sub === 'saved' || sub === 'notifications' || sub === 'profile'
+      sub === 'progress' ||
+      sub === 'writing' ||
+      sub === 'saved' ||
+      sub === 'notifications' ||
+      sub === 'profile'
         ? sub
         : undefined;
     return {

@@ -12,6 +12,10 @@ import {
   registerWritingCoachRoutes,
 } from './writingCoachBridge.ts';
 import {
+  processDueWritingAiJobs,
+  registerWritingAiRoutes,
+} from './writingAiRoutes.ts';
+import {
   enforceDeviceSessionForRequest,
   registerDeviceSessionRoutes,
 } from './deviceSessionRoutes.ts';
@@ -514,7 +518,7 @@ app.use('*', async (c, next) => {
         headers: {
           'Access-Control-Allow-Origin': origin,
           'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Requested-With, X-Device-Session-Id',
+          'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Requested-With, X-Device-Session-Id, X-Idempotency-Key',
           'Access-Control-Allow-Credentials': 'true',
           'Access-Control-Max-Age': '86400',
           Vary: 'Origin',
@@ -5554,6 +5558,7 @@ registerDeviceSessionRoutes(app);
 registerPushRoutes(app);
 registerWritingTelegramRoutes(app);
 registerWritingCoachRoutes(app);
+registerWritingAiRoutes(app);
 registerAdvertisementRoutes(app);
 registerGoogleSheetsRoutes(app, requireAuth);
 registerProfileRoutes(app, requireAuth);
@@ -5574,6 +5579,7 @@ export default {
         handleScheduledPaymentAiRetries(env),
         handleScheduledAdvertisementExpirations(env),
         processDueSheetsOutbox(env, { limit: 10 }),
+        processDueWritingAiJobs(env, { maxJobs: 4, concurrency: 2 }),
         processDueWritingCoachJobs(env, { limit: 10 }),
       ])
     );

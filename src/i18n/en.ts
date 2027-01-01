@@ -330,6 +330,7 @@ export const EN_MESSAGES = {
   'portal.statusRejected': 'Payment Rejected',
   'portal.statusInactive': 'Inactive',
   'portal.tabProgress': 'Learning Progress',
+  'portal.tabWriting': 'Writing & AI',
   'portal.tabSaved': 'My Saved Lessons',
   'portal.tabNotifications': 'Notifications',
   'portal.tabProfile': 'Student Profile',

@@ -337,6 +337,7 @@ export const MY_MESSAGES: Record<TranslationKey, string> = {
   'portal.statusRejected': 'ငွေပေးချေမှု ငြင်းပယ်ခံရသည်',
   'portal.statusInactive': 'မဖွင့်ရသေးပါ',
   'portal.tabProgress': 'သင်ယူမှု တိုးတက်မှု',
+  'portal.tabWriting': 'အရေးအသားနှင့် AI',
   'portal.tabSaved': 'သိမ်းထားသော သင်ခန်းစာများ',
   'portal.tabNotifications': 'အသိပေးချက်များ',
   'portal.tabProfile': 'ကျောင်းသား ကိုယ်ရေးအချက်အလက်',

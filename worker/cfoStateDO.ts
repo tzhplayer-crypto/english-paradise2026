@@ -105,6 +105,40 @@ export class CfoStateDurableObject {
         completed_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_sheets_outbox_status_retry ON sheets_sync_outbox(status, next_retry_at);
+      CREATE TABLE IF NOT EXISTS writing_daily_quotas (
+        student_id TEXT NOT NULL,
+        yangon_date TEXT NOT NULL,
+        reserved_count INTEGER NOT NULL DEFAULT 0,
+        reserved_ids_json TEXT NOT NULL DEFAULT '[]',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (student_id, yangon_date)
+      );
+      CREATE TABLE IF NOT EXISTS writing_ai_jobs (
+        job_id TEXT PRIMARY KEY,
+        submission_id TEXT NOT NULL UNIQUE,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        student_id TEXT NOT NULL,
+        student_name TEXT NOT NULL,
+        assignment_title TEXT NOT NULL,
+        yangon_date TEXT NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 6,
+        next_retry_at INTEGER NOT NULL,
+        lease_expires_at INTEGER,
+        processing_started_at INTEGER,
+        last_error_code TEXT,
+        last_error_category TEXT,
+        last_error_message TEXT,
+        last_http_status INTEGER,
+        cached_feedback_json TEXT,
+        model_used TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        completed_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_writing_ai_jobs_status_retry ON writing_ai_jobs(status, next_retry_at);
+      CREATE INDEX IF NOT EXISTS idx_writing_ai_jobs_student ON writing_ai_jobs(student_id, created_at DESC);
     `);
     this.initialized = true;
   }
@@ -1539,6 +1573,681 @@ export class CfoStateDurableObject {
           }
         }
         return this.json({ ok: true, state });
+      }
+
+      // --- Atomic Website AI Writing Daily Quota (2 per student per Asia/Yangon day) ---
+      const parseReservedIds = (raw: unknown): string[] => {
+        try {
+          const parsed = JSON.parse(String(raw || '[]'));
+          return Array.isArray(parsed)
+            ? parsed.filter((x): x is string => typeof x === 'string' && x.length > 0)
+            : [];
+        } catch {
+          return [];
+        }
+      };
+
+      const formatWritingJobRow = (r: Record<string, unknown>, includeCachedFeedback = false) => {
+        let cachedFeedback: unknown = undefined;
+        if (includeCachedFeedback && r.cached_feedback_json) {
+          try {
+            cachedFeedback = JSON.parse(String(r.cached_feedback_json));
+          } catch {
+            cachedFeedback = undefined;
+          }
+        }
+        return {
+          jobId: String(r.job_id),
+          submissionId: String(r.submission_id),
+          idempotencyKey: String(r.idempotency_key),
+          studentId: String(r.student_id),
+          studentName: String(r.student_name),
+          assignmentTitle: String(r.assignment_title),
+          yangonDate: String(r.yangon_date),
+          status: String(r.status),
+          attempts: Number(r.attempts || 0),
+          maxAttempts: Number(r.max_attempts || 6),
+          nextRetryAt: Number(r.next_retry_at || 0),
+          leaseExpiresAt: r.lease_expires_at ? Number(r.lease_expires_at) : null,
+          processingStartedAt: r.processing_started_at ? Number(r.processing_started_at) : null,
+          lastErrorCode: r.last_error_code ? String(r.last_error_code) : undefined,
+          lastErrorCategory: r.last_error_category ? String(r.last_error_category) : undefined,
+          lastErrorMessage: r.last_error_message ? String(r.last_error_message) : undefined,
+          lastHttpStatus:
+            r.last_http_status !== null && r.last_http_status !== undefined
+              ? Number(r.last_http_status)
+              : null,
+          hasCachedFeedback: Boolean(r.cached_feedback_json),
+          ...(includeCachedFeedback && cachedFeedback !== undefined ? { cachedFeedback } : {}),
+          modelUsed: r.model_used ? String(r.model_used) : undefined,
+          createdAt: Number(r.created_at || 0),
+          updatedAt: Number(r.updated_at || 0),
+          completedAt: r.completed_at ? Number(r.completed_at) : null,
+        };
+      };
+
+      if (path === '/writing/quota/status' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          studentId?: string;
+          yangonDate?: string;
+          maxPerDay?: number;
+        };
+        const studentId = typeof body.studentId === 'string' ? body.studentId.trim() : '';
+        const yangonDate = typeof body.yangonDate === 'string' ? body.yangonDate.trim() : '';
+        const limit = Math.max(1, Math.min(20, Math.floor(Number(body.maxPerDay || 2))));
+        if (!studentId || !/^\d{4}-\d{2}-\d{2}$/.test(yangonDate)) {
+          return this.json({ ok: false, error: 'Invalid quota parameters.' }, 400);
+        }
+        const rows = sql
+          .exec(
+            'SELECT reserved_ids_json FROM writing_daily_quotas WHERE student_id = ? AND yangon_date = ?',
+            studentId,
+            yangonDate
+          )
+          .toArray();
+        const ids = rows.length > 0 ? parseReservedIds(rows[0].reserved_ids_json) : [];
+        const used = ids.length;
+        return this.json({
+          ok: true,
+          yangonDate,
+          limit,
+          used,
+          remaining: Math.max(0, limit - used),
+          submissionIds: ids,
+        });
+      }
+
+      if (path === '/writing/quota/reserve' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          studentId?: string;
+          yangonDate?: string;
+          submissionId?: string;
+          maxPerDay?: number;
+        };
+        const studentId = typeof body.studentId === 'string' ? body.studentId.trim() : '';
+        const yangonDate = typeof body.yangonDate === 'string' ? body.yangonDate.trim() : '';
+        const submissionId = typeof body.submissionId === 'string' ? body.submissionId.trim() : '';
+        const limit = Math.max(1, Math.min(20, Math.floor(Number(body.maxPerDay || 2))));
+        if (!studentId || !submissionId || !/^\d{4}-\d{2}-\d{2}$/.test(yangonDate)) {
+          return this.json({ ok: false, error: 'Invalid quota reservation parameters.' }, 400);
+        }
+        const rows = sql
+          .exec(
+            'SELECT reserved_ids_json FROM writing_daily_quotas WHERE student_id = ? AND yangon_date = ?',
+            studentId,
+            yangonDate
+          )
+          .toArray();
+        const ids = rows.length > 0 ? parseReservedIds(rows[0].reserved_ids_json) : [];
+        if (ids.includes(submissionId)) {
+          return this.json({
+            ok: true,
+            reserved: false,
+            alreadyReserved: true,
+            yangonDate,
+            limit,
+            used: ids.length,
+            remaining: Math.max(0, limit - ids.length),
+          });
+        }
+        if (ids.length >= limit) {
+          return this.json(
+            {
+              ok: false,
+              code: 'DAILY_LIMIT_REACHED',
+              error: `Daily limit reached. You can submit up to ${limit} writing assignments per day (Myanmar time).`,
+              yangonDate,
+              limit,
+              used: ids.length,
+              remaining: 0,
+            },
+            429
+          );
+        }
+        const nextIds = [...ids, submissionId];
+        sql.exec(
+          `INSERT INTO writing_daily_quotas (student_id, yangon_date, reserved_count, reserved_ids_json, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(student_id, yangon_date) DO UPDATE SET
+             reserved_count = excluded.reserved_count,
+             reserved_ids_json = excluded.reserved_ids_json,
+             updated_at = excluded.updated_at`,
+          studentId,
+          yangonDate,
+          nextIds.length,
+          JSON.stringify(nextIds),
+          now
+        );
+        return this.json({
+          ok: true,
+          reserved: true,
+          alreadyReserved: false,
+          yangonDate,
+          limit,
+          used: nextIds.length,
+          remaining: Math.max(0, limit - nextIds.length),
+        });
+      }
+
+      if (path === '/writing/quota/release' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          studentId?: string;
+          yangonDate?: string;
+          submissionId?: string;
+          maxPerDay?: number;
+        };
+        const studentId = typeof body.studentId === 'string' ? body.studentId.trim() : '';
+        const yangonDate = typeof body.yangonDate === 'string' ? body.yangonDate.trim() : '';
+        const submissionId = typeof body.submissionId === 'string' ? body.submissionId.trim() : '';
+        const limit = Math.max(1, Math.min(20, Math.floor(Number(body.maxPerDay || 2))));
+        if (!studentId || !submissionId || !/^\d{4}-\d{2}-\d{2}$/.test(yangonDate)) {
+          return this.json({ ok: false, error: 'Invalid quota release parameters.' }, 400);
+        }
+        const rows = sql
+          .exec(
+            'SELECT reserved_ids_json FROM writing_daily_quotas WHERE student_id = ? AND yangon_date = ?',
+            studentId,
+            yangonDate
+          )
+          .toArray();
+        if (rows.length === 0) {
+          return this.json({ ok: true, released: false, yangonDate, limit, used: 0, remaining: limit });
+        }
+        const ids = parseReservedIds(rows[0].reserved_ids_json);
+        const nextIds = ids.filter((id) => id !== submissionId);
+        const released = nextIds.length !== ids.length;
+        if (released) {
+          sql.exec(
+            'UPDATE writing_daily_quotas SET reserved_count = ?, reserved_ids_json = ?, updated_at = ? WHERE student_id = ? AND yangon_date = ?',
+            nextIds.length,
+            JSON.stringify(nextIds),
+            now,
+            studentId,
+            yangonDate
+          );
+        }
+        return this.json({
+          ok: true,
+          released,
+          yangonDate,
+          limit,
+          used: nextIds.length,
+          remaining: Math.max(0, limit - nextIds.length),
+        });
+      }
+
+      // --- Durable Website AI Writing Evaluation Queue ---
+      if (path === '/writing/queue/enqueue' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          submissionId?: string;
+          idempotencyKey?: string;
+          studentId?: string;
+          studentName?: string;
+          assignmentTitle?: string;
+          yangonDate?: string;
+          maxAttempts?: number;
+          nowMs?: number;
+        };
+        const submissionId = typeof body.submissionId === 'string' ? body.submissionId.trim().slice(0, 128) : '';
+        const idempotencyKey =
+          typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()
+            ? body.idempotencyKey.trim().slice(0, 180)
+            : `ep-ai-writing:${submissionId}`;
+        const studentId = typeof body.studentId === 'string' ? body.studentId.trim().slice(0, 128) : '';
+        const studentName = typeof body.studentName === 'string' ? body.studentName.trim().slice(0, 120) : 'Student';
+        const assignmentTitle =
+          typeof body.assignmentTitle === 'string'
+            ? body.assignmentTitle.trim().slice(0, 240)
+            : 'Writing Assignment';
+        const yangonDate =
+          typeof body.yangonDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.yangonDate.trim())
+            ? body.yangonDate.trim()
+            : '';
+        const maxAttempts = Math.max(1, Math.min(12, Math.floor(Number(body.maxAttempts || 6))));
+        const tsNow = typeof body.nowMs === 'number' && Number.isFinite(body.nowMs) ? Math.floor(body.nowMs) : now;
+
+        if (!submissionId || !studentId || !yangonDate) {
+          return this.json({ ok: false, error: 'Missing required writing job fields.' }, 400);
+        }
+
+        const existingRows = sql
+          .exec(
+            'SELECT * FROM writing_ai_jobs WHERE submission_id = ? OR idempotency_key = ? LIMIT 1',
+            submissionId,
+            idempotencyKey
+          )
+          .toArray();
+        if (existingRows.length > 0) {
+          return this.json({
+            ok: true,
+            enqueued: false,
+            deduplicated: true,
+            job: formatWritingJobRow(existingRows[0], false),
+          });
+        }
+
+        const jobId = `wai_${submissionId}`.slice(0, 160);
+        sql.exec(
+          `INSERT INTO writing_ai_jobs (
+            job_id, submission_id, idempotency_key, student_id, student_name, assignment_title,
+            yangon_date, status, attempts, max_attempts, next_retry_at, lease_expires_at,
+            processing_started_at, last_error_code, last_error_category, last_error_message,
+            last_http_status, cached_feedback_json, model_used, created_at, updated_at, completed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL)`,
+          jobId,
+          submissionId,
+          idempotencyKey,
+          studentId,
+          studentName,
+          assignmentTitle,
+          yangonDate,
+          maxAttempts,
+          tsNow,
+          tsNow,
+          tsNow
+        );
+        const inserted = sql.exec('SELECT * FROM writing_ai_jobs WHERE job_id = ?', jobId).toArray();
+        return this.json({
+          ok: true,
+          enqueued: true,
+          deduplicated: false,
+          job: formatWritingJobRow(inserted[0], false),
+        });
+      }
+
+      if (path === '/writing/queue/claim' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          limit?: number;
+          leaseMs?: number;
+          nowMs?: number;
+        };
+        const limit = Math.max(1, Math.min(20, Math.floor(Number(body.limit || 4))));
+        const leaseMs = Math.max(10_000, Math.min(5 * 60_000, Math.floor(Number(body.leaseMs || 120_000))));
+        const tsNow = typeof body.nowMs === 'number' && Number.isFinite(body.nowMs) ? Math.floor(body.nowMs) : now;
+
+        // Reclaim stale processing jobs whose lease expired (Worker restart / timeout recovery).
+        const staleRows = sql
+          .exec(
+            `SELECT job_id, attempts, max_attempts, cached_feedback_json
+             FROM writing_ai_jobs
+             WHERE status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`,
+            tsNow
+          )
+          .toArray();
+        for (const stale of staleRows) {
+          const jid = String(stale.job_id);
+          const attempts = Number(stale.attempts || 0);
+          const maxAttempts = Number(stale.max_attempts || 6);
+          const hasCached = Boolean(stale.cached_feedback_json);
+          if (!hasCached && attempts >= maxAttempts) {
+            sql.exec(
+              `UPDATE writing_ai_jobs
+               SET status = 'needs_attention', lease_expires_at = NULL,
+                   last_error_code = 'STALE_LEASE_EXHAUSTED',
+                   last_error_category = 'network_timeout',
+                   last_error_message = 'Processing lease expired after reaching maximum retry attempts.',
+                   updated_at = ?
+               WHERE job_id = ?`,
+              tsNow,
+              jid
+            );
+          } else {
+            sql.exec(
+              `UPDATE writing_ai_jobs
+               SET status = 'pending', lease_expires_at = NULL, next_retry_at = ?,
+                   last_error_code = 'STALE_LEASE_RECOVERED',
+                   last_error_category = 'network_timeout',
+                   last_error_message = 'Recovered interrupted processing job.',
+                   updated_at = ?
+               WHERE job_id = ?`,
+              tsNow,
+              tsNow,
+              jid
+            );
+          }
+        }
+
+        // Prioritize jobs with cached Gemini feedback so Firestore save retries never wait behind fresh calls.
+        const rows = sql
+          .exec(
+            `SELECT * FROM writing_ai_jobs
+             WHERE status = 'pending' AND next_retry_at <= ?
+             ORDER BY (CASE WHEN cached_feedback_json IS NOT NULL THEN 0 ELSE 1 END) ASC, created_at ASC
+             LIMIT ?`,
+            tsNow,
+            limit
+          )
+          .toArray();
+
+        const claimed = [];
+        for (const row of rows) {
+          const jid = String(row.job_id);
+          sql.exec(
+            `UPDATE writing_ai_jobs
+             SET status = 'processing', lease_expires_at = ?, processing_started_at = ?, updated_at = ?
+             WHERE job_id = ? AND status = 'pending'`,
+            tsNow + leaseMs,
+            tsNow,
+            tsNow,
+            jid
+          );
+          const fresh = sql.exec('SELECT * FROM writing_ai_jobs WHERE job_id = ?', jid).toArray();
+          if (fresh.length > 0 && String(fresh[0].status) === 'processing') {
+            claimed.push(formatWritingJobRow(fresh[0], true));
+          }
+        }
+
+        return this.json({ ok: true, reclaimedCount: staleRows.length, items: claimed });
+      }
+
+      if (path === '/writing/queue/claim-one' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          submissionId?: string;
+          leaseMs?: number;
+          nowMs?: number;
+        };
+        const submissionId = typeof body.submissionId === 'string' ? body.submissionId.trim() : '';
+        const leaseMs = Math.max(10_000, Math.min(5 * 60_000, Math.floor(Number(body.leaseMs || 120_000))));
+        const tsNow = typeof body.nowMs === 'number' && Number.isFinite(body.nowMs) ? Math.floor(body.nowMs) : now;
+        if (!submissionId) return this.json({ ok: false, error: 'Missing submissionId.' }, 400);
+
+        const rows = sql
+          .exec('SELECT * FROM writing_ai_jobs WHERE submission_id = ? LIMIT 1', submissionId)
+          .toArray();
+        if (rows.length === 0) return this.json({ ok: false, error: 'Job not found.' }, 404);
+        const row = rows[0];
+        const status = String(row.status);
+        const leaseExp = row.lease_expires_at ? Number(row.lease_expires_at) : 0;
+        if (status === 'completed') {
+          return this.json({ ok: true, claimed: false, alreadyCompleted: true, job: formatWritingJobRow(row, false) });
+        }
+        if (status === 'processing' && leaseExp > tsNow) {
+          return this.json({ ok: true, claimed: false, busy: true, job: formatWritingJobRow(row, false) });
+        }
+        if (status !== 'pending' && status !== 'processing') {
+          return this.json({ ok: true, claimed: false, job: formatWritingJobRow(row, false) });
+        }
+
+        sql.exec(
+          `UPDATE writing_ai_jobs
+           SET status = 'processing', lease_expires_at = ?, processing_started_at = ?, updated_at = ?
+           WHERE submission_id = ?`,
+          tsNow + leaseMs,
+          tsNow,
+          tsNow,
+          submissionId
+        );
+        const fresh = sql
+          .exec('SELECT * FROM writing_ai_jobs WHERE submission_id = ? LIMIT 1', submissionId)
+          .toArray();
+        return this.json({ ok: true, claimed: true, job: formatWritingJobRow(fresh[0], true) });
+      }
+
+      if (path === '/writing/queue/cache-feedback' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          submissionId?: string;
+          feedback?: unknown;
+          modelUsed?: string;
+          nowMs?: number;
+        };
+        const submissionId = typeof body.submissionId === 'string' ? body.submissionId.trim() : '';
+        const modelUsed = typeof body.modelUsed === 'string' ? body.modelUsed.trim().slice(0, 80) : '';
+        const tsNow = typeof body.nowMs === 'number' && Number.isFinite(body.nowMs) ? Math.floor(body.nowMs) : now;
+        if (!submissionId || !body.feedback || typeof body.feedback !== 'object') {
+          return this.json({ ok: false, error: 'Invalid cached feedback payload.' }, 400);
+        }
+        const feedbackJson = JSON.stringify(body.feedback);
+        if (feedbackJson.length > 96_000) {
+          return this.json({ ok: false, error: 'Cached feedback payload too large.' }, 400);
+        }
+        sql.exec(
+          `UPDATE writing_ai_jobs
+           SET cached_feedback_json = ?, model_used = ?, updated_at = ?
+           WHERE submission_id = ? AND status != 'completed'`,
+          feedbackJson,
+          modelUsed || null,
+          tsNow,
+          submissionId
+        );
+        return this.json({ ok: true, submissionId });
+      }
+
+      if (path === '/writing/queue/complete' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          submissionId?: string;
+          modelUsed?: string;
+          nowMs?: number;
+        };
+        const submissionId = typeof body.submissionId === 'string' ? body.submissionId.trim() : '';
+        const modelUsed = typeof body.modelUsed === 'string' ? body.modelUsed.trim().slice(0, 80) : '';
+        const tsNow = typeof body.nowMs === 'number' && Number.isFinite(body.nowMs) ? Math.floor(body.nowMs) : now;
+        if (!submissionId) return this.json({ ok: false, error: 'Missing submissionId.' }, 400);
+        sql.exec(
+          `UPDATE writing_ai_jobs
+           SET status = 'completed', lease_expires_at = NULL,
+               last_error_code = NULL, last_error_category = NULL, last_error_message = NULL,
+               cached_feedback_json = NULL,
+               model_used = COALESCE(NULLIF(?, ''), model_used),
+               completed_at = ?, updated_at = ?
+           WHERE submission_id = ?`,
+          modelUsed,
+          tsNow,
+          tsNow,
+          submissionId
+        );
+        const fresh = sql
+          .exec('SELECT * FROM writing_ai_jobs WHERE submission_id = ? LIMIT 1', submissionId)
+          .toArray();
+        return this.json({
+          ok: true,
+          submissionId,
+          job: fresh.length > 0 ? formatWritingJobRow(fresh[0], false) : null,
+        });
+      }
+
+      if (path === '/writing/queue/fail' && request.method === 'POST') {
+        const body = (await request.json()) as {
+          submissionId?: string;
+          errorCode?: string;
+          errorCategory?: string;
+          errorMessage?: string;
+          httpStatus?: number | null;
+          retryable?: boolean;
+          retryAfterMs?: number | null;
+          forceNeedsAttention?: boolean;
+          nowMs?: number;
+        };
+        const submissionId = typeof body.submissionId === 'string' ? body.submissionId.trim() : '';
+        if (!submissionId) return this.json({ ok: false, error: 'Missing submissionId.' }, 400);
+        const tsNow = typeof body.nowMs === 'number' && Number.isFinite(body.nowMs) ? Math.floor(body.nowMs) : now;
+
+        const rows = sql
+          .exec('SELECT * FROM writing_ai_jobs WHERE submission_id = ? LIMIT 1', submissionId)
+          .toArray();
+        if (rows.length === 0) return this.json({ ok: false, error: 'Job not found.' }, 404);
+        const row = rows[0];
+        if (String(row.status) === 'completed') {
+          return this.json({ ok: true, status: 'completed', job: formatWritingJobRow(row, false) });
+        }
+
+        const nextAttempts = Number(row.attempts || 0) + 1;
+        const maxAttempts = Number(row.max_attempts || 6);
+        const retryable = Boolean(body.retryable) && !body.forceNeedsAttention;
+        const exhausted = nextAttempts >= maxAttempts;
+        const nextStatus = retryable && !exhausted ? 'pending' : 'needs_attention';
+        const backoffSchedule = [60_000, 120_000, 300_000, 900_000, 1_800_000, 3_600_000];
+        const scheduledMs = backoffSchedule[Math.min(backoffSchedule.length - 1, Math.max(0, nextAttempts - 1))];
+        const retryAfterMs =
+          typeof body.retryAfterMs === 'number' && Number.isFinite(body.retryAfterMs) && body.retryAfterMs > 0
+            ? Math.max(30_000, Math.min(24 * 60 * 60 * 1000, Math.floor(body.retryAfterMs)))
+            : 0;
+        const waitMs = nextStatus === 'pending' ? Math.max(scheduledMs, retryAfterMs) : 0;
+        const nextRetryAt = nextStatus === 'pending' ? tsNow + waitMs : tsNow;
+        const safeCode = String(body.errorCode || 'AI_ERROR').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+        const safeCat = String(body.errorCategory || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
+        const safeMsg = String(body.errorMessage || 'AI evaluation failed.')
+          .replace(/[\r\n\0]+/g, ' ')
+          .slice(0, 360);
+        const httpStatus =
+          typeof body.httpStatus === 'number' && Number.isFinite(body.httpStatus)
+            ? Math.floor(body.httpStatus)
+            : null;
+
+        sql.exec(
+          `UPDATE writing_ai_jobs
+           SET status = ?, attempts = ?, next_retry_at = ?, lease_expires_at = NULL,
+               last_error_code = ?, last_error_category = ?, last_error_message = ?,
+               last_http_status = ?, updated_at = ?
+           WHERE submission_id = ?`,
+          nextStatus,
+          nextAttempts,
+          nextRetryAt,
+          safeCode,
+          safeCat,
+          safeMsg,
+          httpStatus,
+          tsNow,
+          submissionId
+        );
+        const fresh = sql
+          .exec('SELECT * FROM writing_ai_jobs WHERE submission_id = ? LIMIT 1', submissionId)
+          .toArray();
+        return this.json({
+          ok: true,
+          status: nextStatus,
+          attempts: nextAttempts,
+          nextRetryAt: nextStatus === 'pending' ? nextRetryAt : null,
+          job: formatWritingJobRow(fresh[0], false),
+        });
+      }
+
+      if (path === '/writing/queue/get' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          submissionId?: string;
+          includeCachedFeedback?: boolean;
+        };
+        const submissionId = typeof body.submissionId === 'string' ? body.submissionId.trim() : '';
+        if (!submissionId) return this.json({ ok: false, error: 'Missing submissionId.' }, 400);
+        const rows = sql
+          .exec('SELECT * FROM writing_ai_jobs WHERE submission_id = ? LIMIT 1', submissionId)
+          .toArray();
+        if (rows.length === 0) return this.json({ ok: true, found: false, job: null });
+        return this.json({
+          ok: true,
+          found: true,
+          job: formatWritingJobRow(rows[0], Boolean(body.includeCachedFeedback)),
+        });
+      }
+
+      if (path === '/writing/queue/list' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          status?: string;
+          studentId?: string;
+          limit?: number;
+        };
+        const limit = Math.max(1, Math.min(200, Math.floor(Number(body.limit || 50))));
+        const countRows = sql
+          .exec('SELECT status, COUNT(*) as cnt FROM writing_ai_jobs GROUP BY status')
+          .toArray();
+        const counts: Record<string, number> = {
+          pending: 0,
+          processing: 0,
+          completed: 0,
+          needs_attention: 0,
+        };
+        for (const r of countRows) {
+          counts[String(r.status)] = Number(r.cnt || 0);
+        }
+
+        let jobRows: Record<string, unknown>[];
+        const statusFilter = typeof body.status === 'string' ? body.status.trim() : '';
+        const studentFilter = typeof body.studentId === 'string' ? body.studentId.trim() : '';
+        if (studentFilter) {
+          jobRows = sql
+            .exec(
+              'SELECT * FROM writing_ai_jobs WHERE student_id = ? ORDER BY created_at DESC LIMIT ?',
+              studentFilter,
+              limit
+            )
+            .toArray();
+        } else if (
+          statusFilter === 'pending' ||
+          statusFilter === 'processing' ||
+          statusFilter === 'completed' ||
+          statusFilter === 'needs_attention'
+        ) {
+          jobRows = sql
+            .exec(
+              'SELECT * FROM writing_ai_jobs WHERE status = ? ORDER BY updated_at DESC LIMIT ?',
+              statusFilter,
+              limit
+            )
+            .toArray();
+        } else if (statusFilter === 'active') {
+          jobRows = sql
+            .exec(
+              "SELECT * FROM writing_ai_jobs WHERE status IN ('pending', 'processing', 'needs_attention') ORDER BY updated_at DESC LIMIT ?",
+              limit
+            )
+            .toArray();
+        } else {
+          jobRows = sql
+            .exec('SELECT * FROM writing_ai_jobs ORDER BY updated_at DESC LIMIT ?', limit)
+            .toArray();
+        }
+
+        return this.json({
+          ok: true,
+          counts,
+          jobs: jobRows.map((r) => formatWritingJobRow(r, false)),
+        });
+      }
+
+      if (path === '/writing/queue/retry' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as {
+          submissionId?: string;
+          nowMs?: number;
+        };
+        const submissionId = typeof body.submissionId === 'string' ? body.submissionId.trim() : '';
+        const tsNow = typeof body.nowMs === 'number' && Number.isFinite(body.nowMs) ? Math.floor(body.nowMs) : now;
+        if (!submissionId) return this.json({ ok: false, error: 'Missing submissionId.' }, 400);
+        const rows = sql
+          .exec('SELECT * FROM writing_ai_jobs WHERE submission_id = ? LIMIT 1', submissionId)
+          .toArray();
+        if (rows.length === 0) return this.json({ ok: false, error: 'Job not found.' }, 404);
+        const row = rows[0];
+        if (String(row.status) === 'completed') {
+          return this.json(
+            {
+              ok: false,
+              code: 'ALREADY_COMPLETED',
+              error: 'This submission already has completed AI feedback and will not be re-evaluated.',
+              job: formatWritingJobRow(row, false),
+            },
+            409
+          );
+        }
+        const attempts = Number(row.attempts || 0);
+        const maxAttempts = Number(row.max_attempts || 6);
+        const nextMaxAttempts = attempts >= maxAttempts ? attempts + 3 : maxAttempts;
+        // Preserve cached_feedback_json so a Firestore-only retry never re-calls Gemini.
+        sql.exec(
+          `UPDATE writing_ai_jobs
+           SET status = 'pending', max_attempts = ?, next_retry_at = ?, lease_expires_at = NULL, updated_at = ?
+           WHERE submission_id = ?`,
+          nextMaxAttempts,
+          tsNow,
+          tsNow,
+          submissionId
+        );
+        const fresh = sql
+          .exec('SELECT * FROM writing_ai_jobs WHERE submission_id = ? LIMIT 1', submissionId)
+          .toArray();
+        return this.json({
+          ok: true,
+          requeued: true,
+          job: formatWritingJobRow(fresh[0], false),
+        });
       }
 
       return this.json({ ok: false, error: 'not_found' }, 404);

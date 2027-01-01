@@ -5,6 +5,7 @@ import {
   Clock,
   LineChart,
   Lock,
+  PenTool,
   Shield,
   User,
   XCircle,
@@ -13,12 +14,13 @@ import { timestampToMillis, useApp } from '../context/AppContext';
 import { useLanguage } from '../context/LanguageContext';
 import { sanitizeDisplayUrl } from '../utils/mediaUpload';
 import { LearningProgressPanel } from '../components/portal/LearningProgressPanel';
+import { WritingAssignmentsPanel } from '../components/portal/WritingAssignmentsPanel';
 import { SavedLessonsPanel } from '../components/portal/SavedLessonsPanel';
 import { NotificationsPanel } from '../components/portal/NotificationsPanel';
 import { StudentProfilePanel } from '../components/portal/StudentProfilePanel';
 import { SponsoredAdSlot } from '../components/ads/SponsoredAdSlot';
 
-type PortalTab = 'progress' | 'saved' | 'notifications' | 'profile';
+type PortalTab = 'progress' | 'writing' | 'saved' | 'notifications' | 'profile';
 
 export function StudentPortalPage({ initialTab }: { initialTab?: PortalTab }) {
   const {
@@ -97,6 +99,7 @@ export function StudentPortalPage({ initialTab }: { initialTab?: PortalTab }) {
     badge?: number;
   }[] = [
     { id: 'progress', label: t('portal.tabProgress'), icon: LineChart },
+    { id: 'writing', label: t('portal.tabWriting'), icon: PenTool },
     { id: 'saved', label: t('portal.tabSaved'), icon: Bookmark, badge: savedMaterials.length || undefined },
     {
       id: 'notifications',
@@ -299,6 +302,7 @@ export function StudentPortalPage({ initialTab }: { initialTab?: PortalTab }) {
 
       {/* Active Student Portal Section */}
       {tab === 'progress' && <LearningProgressPanel />}
+      {tab === 'writing' && <WritingAssignmentsPanel />}
       {tab === 'saved' && <SavedLessonsPanel />}
       {tab === 'notifications' && <NotificationsPanel />}
       {tab === 'profile' && <StudentProfilePanel />}

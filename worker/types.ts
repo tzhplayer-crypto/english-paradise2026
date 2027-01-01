@@ -65,8 +65,12 @@ export interface WorkerEnv {
   IMAGEKIT_PRIVATE_KEY?: string;
   // Gemini OCR (Secret)
   GEMINI_API_KEY?: string;
+  GEMINI_API_KEYS?: string;
   GEMINI_OCR_AUTO_APPROVAL_ENABLED?: string;
   GEMINI_OCR_MODEL?: string;
+  // Website AI Writing Evaluation (uses mandatory gemini-3.5-flash-lite)
+  GEMINI_WRITING_MODEL?: string;
+  WRITING_AI_DAILY_LIMIT?: string;
   // Payment AI Retry Queue configuration (optional non-secret vars)
   PAYMENT_AI_RETRY_BACKOFF_MS?: string;
   PAYMENT_AI_QUOTA_RETRY_MS?: string;

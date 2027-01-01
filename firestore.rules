@@ -253,7 +253,17 @@ service cloud.firestore {
 
     function isValidWritingSubmission(data) {
       return data.keys().hasAll(['id', 'lessonId', 'lessonTitle', 'studentId', 'studentName', 'studentEmail', 'writingType', 'promptTitle', 'content', 'wordCount', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'lessonId', 'lessonTitle', 'studentId', 'userId', 'studentName', 'studentEmail', 'writingType', 'promptTitle', 'content', 'wordCount', 'attachmentUrl', 'attachmentFilename', 'attachmentMimeType', 'attachmentSizeBytes', 'attachmentStorageProvider', 'status', 'teacherFeedback', 'overallScore', 'rubricScores', 'reviewedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'lessonId', 'lessonTitle', 'studentId', 'userId', 'studentName', 'studentEmail',
+          'writingType', 'promptTitle', 'content', 'wordCount',
+          'attachmentUrl', 'attachmentFilename', 'attachmentMimeType', 'attachmentSizeBytes', 'attachmentStorageProvider',
+          'status', 'source', 'yangonDate',
+          'aiStatus', 'aiFeedback', 'aiCorrectedVersion', 'aiExplanationsBurmese', 'aiCoherenceComment',
+          'aiStrengths', 'aiImprovementPriorities', 'aiIsIeltsTask', 'aiIeltsNote', 'aiNeedsClearerSubmission',
+          'aiModel', 'aiAttemptCount', 'aiMaxAttempts', 'aiErrorCode', 'aiErrorMessage', 'aiNextRetryAt', 'aiCompletedAt',
+          'teacherFeedback', 'overallScore', 'rubricScores', 'reviewedBy',
+          'createdAt', 'updatedAt'
+        ])
         && isValidId(data.id)
         && isValidId(data.lessonId)
         && data.lessonTitle is string && data.lessonTitle.size() >= 1 && data.lessonTitle.size() <= 200
@@ -271,6 +281,25 @@ service cloud.firestore {
         && (!('attachmentSizeBytes' in data) || (data.attachmentSizeBytes is number && data.attachmentSizeBytes >= 0 && data.attachmentSizeBytes <= 26214400))
         && (!('attachmentStorageProvider' in data) || data.attachmentStorageProvider in ['imagekit', 'cloudflare-r2', 'server-private'])
         && data.status in ['draft', 'submitted', 'reviewed', 'needs_revision']
+        && (!('source' in data) || data.source in ['web', 'telegram'])
+        && (!('yangonDate' in data) || (data.yangonDate is string && data.yangonDate.size() <= 16))
+        && (!('aiStatus' in data) || data.aiStatus in ['pending', 'processing', 'completed', 'needs_attention'])
+        && (!('aiFeedback' in data) || (data.aiFeedback is string && data.aiFeedback.size() <= 16000))
+        && (!('aiCorrectedVersion' in data) || (data.aiCorrectedVersion is string && data.aiCorrectedVersion.size() <= 16000))
+        && (!('aiExplanationsBurmese' in data) || (data.aiExplanationsBurmese is string && data.aiExplanationsBurmese.size() <= 12000))
+        && (!('aiCoherenceComment' in data) || (data.aiCoherenceComment is string && data.aiCoherenceComment.size() <= 4000))
+        && (!('aiStrengths' in data) || (data.aiStrengths is list && data.aiStrengths.size() <= 10 && (data.aiStrengths.size() == 0 || data.aiStrengths[0] is string)))
+        && (!('aiImprovementPriorities' in data) || (data.aiImprovementPriorities is list && data.aiImprovementPriorities.size() <= 10 && (data.aiImprovementPriorities.size() == 0 || data.aiImprovementPriorities[0] is string)))
+        && (!('aiIsIeltsTask' in data) || data.aiIsIeltsTask is bool)
+        && (!('aiIeltsNote' in data) || (data.aiIeltsNote is string && data.aiIeltsNote.size() <= 2000))
+        && (!('aiNeedsClearerSubmission' in data) || data.aiNeedsClearerSubmission is bool)
+        && (!('aiModel' in data) || (data.aiModel is string && data.aiModel.size() <= 80))
+        && (!('aiAttemptCount' in data) || (data.aiAttemptCount is number && data.aiAttemptCount >= 0 && data.aiAttemptCount <= 50))
+        && (!('aiMaxAttempts' in data) || (data.aiMaxAttempts is number && data.aiMaxAttempts >= 1 && data.aiMaxAttempts <= 50))
+        && (!('aiErrorCode' in data) || (data.aiErrorCode is string && data.aiErrorCode.size() <= 80))
+        && (!('aiErrorMessage' in data) || (data.aiErrorMessage is string && data.aiErrorMessage.size() <= 400))
+        && (!('aiNextRetryAt' in data) || (data.aiNextRetryAt is string && data.aiNextRetryAt.size() <= 64))
+        && (!('aiCompletedAt' in data) || (data.aiCompletedAt is string && data.aiCompletedAt.size() <= 64))
         && (!('teacherFeedback' in data) || (data.teacherFeedback is string && data.teacherFeedback.size() <= 5000))
         && (!('overallScore' in data) || (data.overallScore is number && data.overallScore >= 0 && data.overallScore <= 100))
         && (!('rubricScores' in data) || data.rubricScores is map)
@@ -840,6 +869,12 @@ service cloud.firestore {
         && !('overallScore' in incoming())
         && !('rubricScores' in incoming())
         && !('reviewedBy' in incoming())
+        && !incoming().keys().hasAny([
+          'source', 'yangonDate',
+          'aiStatus', 'aiFeedback', 'aiCorrectedVersion', 'aiExplanationsBurmese', 'aiCoherenceComment',
+          'aiStrengths', 'aiImprovementPriorities', 'aiIsIeltsTask', 'aiIeltsNote', 'aiNeedsClearerSubmission',
+          'aiModel', 'aiAttemptCount', 'aiMaxAttempts', 'aiErrorCode', 'aiErrorMessage', 'aiNextRetryAt', 'aiCompletedAt'
+        ])
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(submissionId)

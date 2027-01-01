@@ -172,6 +172,15 @@ export interface WritingRubricScores {
   grammar: number;
 }
 
+export type WritingAiStatus = 'pending' | 'processing' | 'completed' | 'needs_attention';
+
+export interface WritingDailyQuota {
+  yangonDate: string;
+  limit: number;
+  used: number;
+  remaining: number;
+}
+
 export interface WritingSubmission {
   id: string;
   lessonId: string;
@@ -190,6 +199,25 @@ export interface WritingSubmission {
   attachmentSizeBytes?: number;
   attachmentStorageProvider?: 'imagekit' | 'cloudflare-r2' | 'server-private';
   status: 'draft' | 'submitted' | 'reviewed' | 'needs_revision';
+  source?: 'web' | 'telegram';
+  yangonDate?: string;
+  aiStatus?: WritingAiStatus;
+  aiFeedback?: string;
+  aiCorrectedVersion?: string;
+  aiExplanationsBurmese?: string;
+  aiCoherenceComment?: string;
+  aiStrengths?: string[];
+  aiImprovementPriorities?: string[];
+  aiIsIeltsTask?: boolean;
+  aiIeltsNote?: string;
+  aiNeedsClearerSubmission?: boolean;
+  aiModel?: string;
+  aiAttemptCount?: number;
+  aiMaxAttempts?: number;
+  aiErrorCode?: string;
+  aiErrorMessage?: string;
+  aiNextRetryAt?: string;
+  aiCompletedAt?: string;
   teacherFeedback?: string;
   overallScore?: number;
   rubricScores?: WritingRubricScores;
@@ -692,7 +720,7 @@ export type AppRoute =
   | { name: 'membership' }
   | { name: 'about' }
   | { name: 'contact' }
-  | { name: 'portal'; tab?: 'progress' | 'saved' | 'notifications' | 'profile' }
+  | { name: 'portal'; tab?: 'progress' | 'writing' | 'saved' | 'notifications' | 'profile' }
   | { name: 'admin'; tab?: string }
   | { name: 'editor'; pageId?: string }
   | { name: 'custom-page'; slug: string };

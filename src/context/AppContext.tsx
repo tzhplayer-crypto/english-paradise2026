@@ -131,6 +131,7 @@ import type {
   ThemePalette,
   UserProfile,
   UserRole,
+  WritingDailyQuota,
   WritingRubricScores,
   WritingSubmission,
 } from '../types';
@@ -208,6 +209,7 @@ interface AppContextValue {
   siteSettings: SiteSettings;
   studentProgress: StudentProgress[];
   mySubmissions: WritingSubmission[];
+  writingQuota: WritingDailyQuota | null;
   myPurchaseRequests: MembershipSubscription[];
   allSubmissions: WritingSubmission[];
   allUsers: UserProfile[];
@@ -220,6 +222,8 @@ interface AppContextValue {
   unreadNotificationsCount: number;
   refreshPublicData: () => Promise<void>;
   refreshUserAndAdminData: () => Promise<void>;
+  refreshWritingQuota: () => Promise<WritingDailyQuota | null>;
+  refreshWritingSubmissions: () => Promise<void>;
   syncDefaultsToDatabase: () => Promise<void>;
   saveSitePage: (page: SitePage) => Promise<void>;
   saveBurmeseContent: (store: BurmeseContentStore) => Promise<void>;
@@ -324,7 +328,13 @@ interface AppContextValue {
     attachmentSizeBytes?: number;
     attachmentStorageProvider?: 'imagekit' | 'cloudflare-r2' | 'server-private';
     status: 'draft' | 'submitted';
-  }) => Promise<void>;
+    idempotencyKey?: string;
+  }) => Promise<{
+    submissionId?: string;
+    aiStatus?: string;
+    deduplicated?: boolean;
+    quota?: WritingDailyQuota;
+  } | void>;
   reviewWritingSubmission: (
     submissionId: string,
     review: {
@@ -750,6 +760,7 @@ export function parseUrlToRoute(pathname: string): AppRoute {
   if (first === 'portal') {
     const validTab =
       second === 'progress' ||
+      second === 'writing' ||
       second === 'saved' ||
       second === 'notifications' ||
       second === 'profile'
@@ -831,6 +842,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const [studentProgress, setStudentProgress] = useState<StudentProgress[]>([]);
   const [mySubmissions, setMySubmissions] = useState<WritingSubmission[]>([]);
+  const [writingQuota, setWritingQuota] = useState<WritingDailyQuota | null>(null);
   const [myPurchaseRequests, setMyPurchaseRequests] = useState<MembershipSubscription[]>([]);
   const [allSubmissions, setAllSubmissions] = useState<WritingSubmission[]>([]);
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
@@ -1372,6 +1384,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setLessons([]);
       setStudentProgress([]);
       setMySubmissions([]);
+      setWritingQuota(null);
       setMyPurchaseRequests([]);
       setAllSubmissions([]);
       setAllUsers([]);
@@ -3483,6 +3496,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       attachmentSizeBytes?: number;
       attachmentStorageProvider?: 'imagekit' | 'cloudflare-r2' | 'server-private';
       status: 'draft' | 'submitted';
+      idempotencyKey?: string;
     }) => {
       if (!firebaseUser) {
         setAuthModalOpen(true);
@@ -3512,6 +3526,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const safeContent = payload.content.trim().slice(0, 20000);
       if (!safeContent) {
         throw new Error('Please write your response before saving or submitting.');
+      }
+      if (payload.status === 'submitted' && safeContent.length > 12000) {
+        throw new Error(
+          'Your writing exceeds the 12,000-character limit for AI feedback. Please shorten it and try again.'
+        );
       }
       const wordCount = safeContent.split(/\s+/).length;
       const safeName = (
@@ -3549,36 +3568,59 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      const ref = doc(db, 'writingSubmissions', id);
-      const notifyWritingTelegramNonFatal = () => {
-        if (payload.status !== 'submitted') return;
-        void (async () => {
-          const url = resolveApiUrl('/api/writing/notify-telegram');
-          for (let attempt = 0; attempt < 2; attempt += 1) {
-            try {
-              const token = await activeUser.getIdToken();
-              const res = await apiFetch(url, {
-                method: 'POST',
-                headers: {
-                  Authorization: `Bearer ${token}`,
-                  'Content-Type': 'application/json',
-                  ...getDeviceSessionHeaders(activeUser.uid),
-                },
-                body: JSON.stringify({ submissionId: id }),
-              });
-              if (res.ok || (res.status < 500 && res.status !== 429)) {
-                return;
-              }
-            } catch {
-              // Retry once on transient network interruption; Firestore save already succeeded.
-            }
-            if (attempt === 0) {
-              await new Promise((resolve) => window.setTimeout(resolve, 1200));
-            }
-          }
-        })();
-      };
+      if (payload.status === 'submitted') {
+        const idempotencyKey = (
+          payload.idempotencyKey || `web_${id}_${safeContent.length}`
+        )
+          .trim()
+          .slice(0, 120);
+        const token = await activeUser.getIdToken();
+        const res = await apiFetch(resolveApiUrl('/api/writing/submissions'), {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': idempotencyKey,
+            ...getDeviceSessionHeaders(activeUser.uid),
+          },
+          body: JSON.stringify({
+            submissionId: id,
+            idempotencyKey,
+            lessonId: sanitizeId(payload.lessonId),
+            lessonTitle: payload.lessonTitle.trim().slice(0, 200) || 'Writing Lesson',
+            writingType: payload.writingType.trim().slice(0, 80) || 'essay',
+            promptTitle: payload.promptTitle.trim().slice(0, 240) || 'Writing Assignment',
+            content: safeContent,
+            ...attachmentFields,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          submissionId?: string;
+          aiStatus?: string;
+          deduplicated?: boolean;
+          quota?: WritingDailyQuota;
+        };
+        if (!res.ok) {
+          if (data?.quota) setWritingQuota(data.quota);
+          throw new Error(
+            data?.error || 'Unable to submit your writing assignment right now. Please try again.'
+          );
+        }
+        if (data?.quota) {
+          setWritingQuota(data.quota);
+        }
+        await refreshUserAndAdminData();
+        return {
+          submissionId: data?.submissionId || id,
+          aiStatus: data?.aiStatus || 'pending',
+          deduplicated: Boolean(data?.deduplicated),
+          quota: data?.quota,
+        };
+      }
 
+      const ref = doc(db, 'writingSubmissions', id);
       try {
         if (isExistingDraft) {
           const existingSnap = await getDoc(ref);
@@ -3616,7 +3658,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
               status: payload.status,
               updatedAt: serverTimestamp(),
             });
-            notifyWritingTelegramNonFatal();
             await refreshUserAndAdminData();
             return;
           }
@@ -3639,7 +3680,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-        notifyWritingTelegramNonFatal();
         await refreshUserAndAdminData();
       } catch (error) {
         if (
@@ -3663,6 +3703,61 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [deviceSessionVerified, firebaseUser, refreshUserAndAdminData, userProfile]
   );
+
+  const refreshWritingQuota = useCallback(async (): Promise<WritingDailyQuota | null> => {
+    const activeUser = auth.currentUser || firebaseUser;
+    if (!activeUser || !deviceSessionVerified) {
+      setWritingQuota(null);
+      return null;
+    }
+    try {
+      const token = await activeUser.getIdToken();
+      const res = await apiFetch(resolveApiUrl('/api/writing/quota'), {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...getDeviceSessionHeaders(activeUser.uid),
+        },
+      });
+      if (!res.ok) return null;
+      const data = (await res.json().catch(() => ({}))) as {
+        quota?: WritingDailyQuota;
+      };
+      if (data?.quota) {
+        setWritingQuota(data.quota);
+        return data.quota;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }, [deviceSessionVerified, firebaseUser]);
+
+  const refreshWritingSubmissions = useCallback(async (): Promise<void> => {
+    const activeUser = auth.currentUser || firebaseUser;
+    if (!activeUser || !deviceSessionVerified) return;
+    try {
+      const token = await activeUser.getIdToken();
+      const res = await apiFetch(resolveApiUrl('/api/writing/submissions'), {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...getDeviceSessionHeaders(activeUser.uid),
+        },
+      });
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => ({}))) as {
+        submissions?: WritingSubmission[];
+        quota?: WritingDailyQuota;
+      };
+      if (Array.isArray(data?.submissions)) {
+        setMySubmissions(data.submissions);
+      }
+      if (data?.quota) {
+        setWritingQuota(data.quota);
+      }
+    } catch {
+      // Keep current submission list on transient refresh failure.
+    }
+  }, [deviceSessionVerified, firebaseUser]);
 
   const reviewWritingSubmission = useCallback(
     async (
@@ -4530,6 +4625,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     siteSettings,
     studentProgress,
     mySubmissions,
+    writingQuota,
     myPurchaseRequests,
     allSubmissions,
     allUsers,
@@ -4542,6 +4638,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     unreadNotificationsCount,
     refreshPublicData,
     refreshUserAndAdminData,
+    refreshWritingQuota,
+    refreshWritingSubmissions,
     syncDefaultsToDatabase,
     saveSitePage,
     saveBurmeseContent,

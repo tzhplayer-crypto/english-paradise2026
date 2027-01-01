@@ -836,12 +836,9 @@ test('Firestore rules, blueprint, env example, and frontend wiring satisfy Writi
   assert.equal(writingTgServer.includes('TELEGRAM_GROUP_ID'), false);
   assert.equal(writingTgServer.includes('TELEGRAM_CHAT_ID'), false);
 
-  // AppContext fires notification AFTER Firestore writes, non-fatally, only when submitted
-  assert.ok(appContext.includes('/api/writing/notify-telegram'));
-  assert.ok(appContext.includes("if (payload.status !== 'submitted') return;"));
-  const updatePos = appContext.indexOf('await updateDoc(ref, {');
-  const setPos = appContext.indexOf('await setDoc(ref, {');
-  assert.ok(updatePos > 0 && setPos > 0);
-  const notifyCalls = [...appContext.matchAll(/notifyWritingTelegramNonFatal\(\);/g)];
-  assert.equal(notifyCalls.length, 2);
+  // Website writing submissions now route through /api/writing/submissions (website-only AI queue)
+  // and must NOT depend on /api/writing/notify-telegram.
+  assert.ok(appContext.includes("resolveApiUrl('/api/writing/submissions')"));
+  assert.equal(appContext.includes('/api/writing/notify-telegram'), false);
+  assert.equal(appContext.includes('notifyWritingTelegramNonFatal'), false);
 });

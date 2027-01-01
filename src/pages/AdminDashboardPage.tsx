@@ -43,6 +43,7 @@ import { AdminAdvertisementsPanel } from '../components/admin/AdminAdvertisement
 import { AdminStudentDevicesModal } from '../components/admin/AdminStudentDevicesModal';
 import { PaymentAiRetryQueueCard } from '../components/admin/PaymentAiRetryQueueCard';
 import { AdminGoogleSheetsCard } from '../components/admin/AdminGoogleSheetsCard';
+import { AdminWritingAiQueuePanel } from '../components/admin/AdminWritingAiQueuePanel';
 import { SectionManagerPanel } from '../components/admin/SectionManagerPanel';
 import { BilingualContentEditorPanel } from '../components/admin/BilingualContentEditorPanel';
 import { NavigationManagerPanel } from '../components/admin/NavigationManagerPanel';
@@ -2131,6 +2132,7 @@ export function AdminDashboardPage({ initialTab }: { initialTab?: string }) {
       {/* TAB 4: WRITING REVIEW */}
       {tab === 'writing' && (
         <div className="space-y-4">
+          <AdminWritingAiQueuePanel />
           {writingTgStatus && (
             <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[var(--theme-card-bg)] border border-[var(--theme-border)] text-xs">
               <div className="flex items-center gap-2 text-[var(--theme-text-secondary)]">
